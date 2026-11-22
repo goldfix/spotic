@@ -50,6 +50,9 @@ void platform_net_cleanup(void);
  *
  * The socket is left in blocking mode with SO_RCVTIMEO / SO_SNDTIMEO configured
  * to `timeout_ms`, so subsequent send/recv calls fail instead of hanging forever.
+ * `timeout_ms` is a single deadline shared by all addresses a hostname resolves
+ * to (e.g. "localhost" -> ::1 then 127.0.0.1). Name resolution itself is a
+ * blocking OS call and is not covered by the deadline; IP literals skip it.
  *
  * @param host Null-terminated IPv4/IPv6 literal or hostname (untrusted input).
  * @param port TCP port in range [1, 65535].
@@ -120,12 +123,14 @@ uint64_t platform_now_ms(void);
 int platform_read_file(const char *path, char *buf, size_t cap, size_t *out_len);
 
 /**
- * @brief Creates `path` and every missing parent directory.
+ * @brief Creates `path` and every missing parent directory (`mkdir -p`).
  *
  * Used to provision Soloist's working directories (`~/.spotic/data` and
  * `~/.spotic/cache`) before the first run. An already existing directory is not
- * an error; the final path is verified to be a directory. POSIX directories are
- * created with mode 0700 (owner-only), which is appropriate for player state.
+ * an error; the final path is verified to be a directory. Parent components are
+ * created best-effort (roots like "C:" cannot be created), so only the final
+ * component decides the result. POSIX directories are created with mode 0700
+ * (owner-only), which is appropriate for player state.
  *
  * @param path Null-terminated absolute or relative directory path (may use '/'
  *             separators; '\\' is also accepted on Windows).

@@ -30,6 +30,11 @@ typedef struct {
 /**
  * @brief Connects to `host`:`port` and performs the RFC 6455 client handshake.
  *
+ * The server reply must be `101` with `Upgrade: websocket`, a `Connection`
+ * header containing "upgrade" and the exact `Sec-WebSocket-Accept` hash.
+ * `host` must not contain whitespace or control characters (header-injection
+ * defence); it is rejected before any socket is opened.
+ *
  * On success `ws->is_open` is true and the TCP socket carries WebSocket frames.
  * On failure the underlying socket is closed and `ws->is_open` stays false.
  *
@@ -58,8 +63,14 @@ int ws_send_text(spotic_ws_t *ws, const char *text, size_t len);
  * echoing the payload, Pong is ignored, Close terminates the session. Fragmented
  * text messages are reassembled up to SPOTIC_MAX_WS_FRAME_BYTES.
  *
+ * The session is failed (-1) on RFC 6455 violations: masked server frames, RSV
+ * bits, oversized or fragmented control frames, binary frames, and any frame or
+ * reassembled message above SPOTIC_MAX_WS_FRAME_BYTES.
+ *
  * On success a null-terminated buffer is allocated and returned in `*out_text`;
- * the caller MUST release it with free().
+ * the caller MUST release it with free(). On every other outcome `*out_text` is
+ * set to NULL and `*out_len` to 0 (when provided), so it is always safe to
+ * free() unconditionally.
  *
  * @param ws Connected WebSocket context.
  * @param out_text Output receiving the heap-allocated null-terminated payload.

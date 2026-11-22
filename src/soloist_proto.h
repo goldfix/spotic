@@ -17,6 +17,12 @@
 /** Capacity of soloist_auth_state_t::device_name, including the terminator. */
 #define SOLOIST_DEVICE_NAME_CAP 128U
 
+/** Capacity of soloist_event_t::command, including the terminator. */
+#define SOLOIST_COMMAND_NAME_CAP 32U
+
+/** Capacity of soloist_event_t::message, including the terminator. */
+#define SOLOIST_MESSAGE_CAP 256U
+
 /** Maximum number of unrelated events tolerated while awaiting a reply. */
 #define SOLOIST_MAX_PENDING_EVENTS 64U
 
@@ -40,6 +46,38 @@ typedef struct {
     bool is_active;
     char device_name[SOLOIST_DEVICE_NAME_CAP];
 } soloist_auth_state_t;
+
+/** Classification of a single server event (see soloist_parse_event()). */
+typedef enum {
+    SOLOIST_EVENT_INVALID = 0,   /**< Not a JSON object with a string `type`, or a malformed known event. */
+    SOLOIST_EVENT_OTHER,         /**< Well-formed event that spotic does not act on (playback_state, ...). */
+    SOLOIST_EVENT_AUTH_STATE,    /**< `auth_state`; see soloist_event_t::auth. */
+    SOLOIST_EVENT_COMMAND_RESULT,/**< `command_result`; see soloist_event_t::command. */
+    SOLOIST_EVENT_ERROR          /**< `error`; see soloist_event_t::message. */
+} soloist_event_kind_t;
+
+/** Parsed view of one server event. Only the field matching `kind` is meaningful. */
+typedef struct {
+    soloist_event_kind_t kind;
+    soloist_auth_state_t auth;
+    char command[SOLOIST_COMMAND_NAME_CAP];
+    char message[SOLOIST_MESSAGE_CAP];
+} soloist_event_t;
+
+/**
+ * @brief Parses and classifies one JSON text frame received from Soloist.
+ *
+ * Pure function: no I/O and no global state. The input is untrusted. Strings
+ * are copied into the fixed-size fields of `out` and truncated on overflow;
+ * control characters in `error` messages are replaced by '?' so a hostile or
+ * buggy server cannot inject terminal escape sequences through spotic's output.
+ *
+ * @param json Frame payload (not required to be null-terminated); may be NULL.
+ * @param len Payload length in bytes.
+ * @param out Caller-allocated output, zeroed on entry; must not be NULL.
+ * @return The event kind (also stored in `out->kind`).
+ */
+soloist_event_kind_t soloist_parse_event(const char *json, size_t len, soloist_event_t *out);
 
 /**
  * @brief Serializes a Soloist command into a heap-allocated JSON string.
@@ -66,14 +104,16 @@ const char *soloist_command_name(soloist_cmd_type_t cmd);
 /**
  * @brief Reads server events until `auth_state` is received and parsed.
  *
- * Unrelated events received before `auth_state` are ignored. The call is bounded
- * both by the socket timeout and by SOLOIST_MAX_PENDING_EVENTS.
+ * Unrelated events received before `auth_state` are ignored, including frames
+ * that are not valid JSON. The call is bounded both by the socket timeout and
+ * by SOLOIST_MAX_PENDING_EVENTS.
  *
  * @param ws Connected WebSocket session.
  * @param out_auth Caller-allocated output; zeroed before parsing. On success it
  *                 describes Soloist's login/device state.
- * @return SOLOIST_OK on success, SOLOIST_ERR_IO on socket failure/timeout,
- *         SOLOIST_ERR_PROTOCOL on malformed or missing `auth_state`.
+ * @return SOLOIST_OK on success, SOLOIST_ERR_IO on socket failure/timeout or
+ *         server Close, SOLOIST_ERR_PROTOCOL if no valid `auth_state` arrived
+ *         within SOLOIST_MAX_PENDING_EVENTS frames.
  */
 int soloist_wait_auth_state(spotic_ws_t *ws, soloist_auth_state_t *out_auth);
 
@@ -81,7 +121,8 @@ int soloist_wait_auth_state(spotic_ws_t *ws, soloist_auth_state_t *out_auth);
  * @brief Sends a command and waits for the matching `command_result` or `error`.
  *
  * Asynchronous state broadcasts (`playback_state`, `playback_changed`,
- * `track_changed`, `position_sync`, ...) are read and ignored while waiting.
+ * `track_changed`, `position_sync`, ...) and malformed frames are read and
+ * ignored while waiting, up to SOLOIST_MAX_PENDING_EVENTS frames.
  *
  * @param ws Connected and authenticated WebSocket session.
  * @param cmd Command to execute.
@@ -90,7 +131,8 @@ int soloist_wait_auth_state(spotic_ws_t *ws, soloist_auth_state_t *out_auth);
  * @param err_cap Size of `err_buf` in bytes; ignored when `err_buf` is NULL.
  * @return SOLOIST_OK when `command_result` matched, SOLOIST_ERR_SERVER when
  *         Soloist returned an `error` event, SOLOIST_ERR_IO on socket failure,
- *         SOLOIST_ERR_PROTOCOL on malformed replies or reply timeout.
+ *         timeout or server Close, SOLOIST_ERR_PROTOCOL when no matching reply
+ *         arrived within SOLOIST_MAX_PENDING_EVENTS frames.
  */
 int soloist_execute_command(spotic_ws_t *ws, soloist_cmd_type_t cmd,
                             const char *canonical_uri, char *err_buf, size_t err_cap);

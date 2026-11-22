@@ -6,6 +6,14 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_C_EXTENSIONS OFF)
 
 option(SPOTIC_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" ON)
+option(SPOTIC_STATIC_MSVC_RUNTIME "Link the MSVC C runtime statically (no VC redist / ucrtbased.dll needed)" ON)
+
+# Must be set before any target is created (CMP0091). Static CRT keeps the
+# debug binary runnable outside a Visual Studio / MSVC environment, where
+# ucrtbased.dll is not on PATH.
+if(MSVC AND SPOTIC_STATIC_MSVC_RUNTIME)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 # ASan/UBSan are enabled by default for Debug builds on GCC/Clang (MSVC has no
 # equivalent sanitizer runtime here), and can always be overridden explicitly.
@@ -95,7 +103,11 @@ else()
         -Wstrict-prototypes
         -Wmissing-prototypes
     )
-    if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    # -Wnull-dereference is listed for both GCC and Clang in AGENTS.md; probe it
+    # so an older Clang that lacks it cannot turn into a hard error under -Werror.
+    include(CheckCCompilerFlag)
+    check_c_compiler_flag(-Wnull-dereference SPOTIC_HAS_WNULL_DEREFERENCE)
+    if(SPOTIC_HAS_WNULL_DEREFERENCE)
         list(APPEND SPOTIC_WARNING_FLAGS -Wnull-dereference)
     endif()
     if(SPOTIC_WARNINGS_AS_ERRORS)
@@ -108,26 +120,40 @@ else()
     target_compile_options(spotic_cjson PRIVATE -w)
 endif()
 
-if(SPOTIC_ENABLE_SANITIZERS AND NOT MSVC)
-    add_compile_options(-O1 -g3 -fno-omit-frame-pointer -fsanitize=address,undefined)
-    add_link_options(-fsanitize=address,undefined)
-endif()
+# Sanitizers and release hardening (AGENTS.md section 5) are attached per target:
+# add_compile_options() would silently skip every target created above it.
+# MSVC hardening (/GS, /guard:cf) is already handled in the block above.
+if(NOT MSVC)
+    foreach(target spotic_cjson spotic_core spotic test_c_units)
+        if(SPOTIC_ENABLE_SANITIZERS)
+            target_compile_options(${target} PRIVATE -O1 -g3 -fno-omit-frame-pointer
+                                   -fsanitize=address,undefined)
+            target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+        endif()
 
-# Release hardening (AGENTS.md section 5). MSVC hardening is handled above via
-# /GS and /guard:cf; CMake already supplies /O2 for Release builds.
-if(NOT MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
-    add_compile_options(-O2 -DNDEBUG -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE)
-    if(APPLE)
-        add_link_options(-pie)
-    elseif(UNIX)
-        add_link_options(-pie -Wl,-z,relro,-z,now)
-    endif()
+        # -U first: some distributions predefine _FORTIFY_SOURCE and a plain -D
+        # would trigger a redefinition warning (fatal under -Werror).
+        target_compile_options(${target} PRIVATE
+            $<$<CONFIG:Release>:-O2>
+            $<$<CONFIG:Release>:-DNDEBUG>
+            $<$<CONFIG:Release>:-U_FORTIFY_SOURCE>
+            $<$<CONFIG:Release>:-D_FORTIFY_SOURCE=2>
+            $<$<CONFIG:Release>:-fstack-protector-strong>
+            $<$<CONFIG:Release>:-fPIE>)
+        if(APPLE)
+            target_link_options(${target} PRIVATE $<$<CONFIG:Release>:-pie>)
+        elseif(UNIX)
+            target_link_options(${target} PRIVATE $<$<CONFIG:Release>:-pie>
+                                $<$<CONFIG:Release>:-Wl,-z,relro,-z,now>)
+        endif()
+    endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-include(CTest)
-if(BUILD_TESTING)
-    add_test(NAME spotic_c_units COMMAND test_c_units)
-endif()
+enable_testing()
+add_test(NAME spotic_c_units COMMAND test_c_units)
+# Scratch files used by the filesystem unit tests stay inside the build tree.
+set_tests_properties(spotic_c_units PROPERTIES
+    ENVIRONMENT "SPOTIC_TEST_TMPDIR=${CMAKE_BINARY_DIR}/unit-fs")

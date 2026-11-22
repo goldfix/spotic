@@ -25,6 +25,8 @@
 #define WS_ACCEPT_KEY_LEN 28U
 #define WS_CLIENT_KEY_LEN 24U
 #define WS_MAX_CLIENT_KEY_INPUT 512U
+/** Enough for realistic Upgrade/Connection values such as "keep-alive, Upgrade". */
+#define WS_HEADER_VALUE_CAP 128U
 
 /* ------------------------------------------------------------------- SHA-1 */
 
@@ -305,10 +307,13 @@ static int ws_parse_status_code(const char *head)
            (int)(cursor[2] - '0');
 }
 
-static int ws_read_http_head(spotic_socket_t sock, char *buf, size_t cap, size_t *out_len)
+static int ws_read_http_head(spotic_socket_t sock, char *buf, size_t cap)
 {
     size_t len = 0U;
 
+    /* Deliberately one byte at a time: the context has no read buffer, and
+     * Soloist may send auth_state in the same TCP segment as the 101 response.
+     * Over-reading would swallow the first WebSocket frame. */
     while (len + 1U < cap) {
         uint8_t ch = 0U;
 
@@ -318,11 +323,50 @@ static int ws_read_http_head(spotic_socket_t sock, char *buf, size_t cap, size_t
         buf[len++] = (char)ch;
         if (len >= 4U && memcmp(buf + len - 4U, "\r\n\r\n", 4U) == 0) {
             buf[len] = '\0';
-            *out_len = len;
             return 0;
         }
     }
     return -1;
+}
+
+/** Case-insensitive substring search for short ASCII needles. */
+static int ws_contains_token(const char *haystack, const char *needle)
+{
+    const size_t hay_len = strlen(haystack);
+    const size_t needle_len = strlen(needle);
+    size_t i;
+
+    for (i = 0U; i + needle_len <= hay_len; ++i) {
+        if (ws_ascii_case_equal(haystack + i, needle, needle_len) != 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/**
+ * RFC 6455 4.2.2: the response must be 101 with `Upgrade: websocket`, a
+ * `Connection` header containing "upgrade" and the matching accept hash.
+ */
+static int ws_validate_upgrade_response(const char *head, const char *expected_accept)
+{
+    char value[WS_HEADER_VALUE_CAP];
+
+    if (ws_parse_status_code(head) != 101) {
+        return -1;
+    }
+    if (ws_copy_header(head, "Upgrade", value, sizeof(value)) != 0 ||
+        ws_contains_token(value, "websocket") == 0) {
+        return -1;
+    }
+    if (ws_copy_header(head, "Connection", value, sizeof(value)) != 0 ||
+        ws_contains_token(value, "upgrade") == 0) {
+        return -1;
+    }
+    if (ws_copy_header(head, "Sec-WebSocket-Accept", value, sizeof(value)) != 0) {
+        return -1;
+    }
+    return (strcmp(value, expected_accept) == 0) ? 0 : -1;
 }
 
 /* --------------------------------------------------------------- framing */
@@ -423,9 +467,7 @@ static int ws_read_frame(spotic_ws_t *ws, uint8_t *out_opcode, bool *out_fin,
 {
     uint8_t header[2];
     uint8_t extended[8];
-    uint8_t mask[4];
     uint64_t payload_len;
-    bool masked;
     bool fin;
     uint8_t opcode;
     uint8_t *payload = NULL;
@@ -440,10 +482,12 @@ static int ws_read_frame(spotic_ws_t *ws, uint8_t *out_opcode, bool *out_fin,
     if ((header[0] & 0x70U) != 0U) {
         return -1; /* RSV bits must be zero: no extensions were negotiated. */
     }
+    if ((header[1] & 0x80U) != 0U) {
+        return -1; /* RFC 6455 5.1: a client MUST fail on a masked server frame. */
+    }
 
     fin = (header[0] & 0x80U) != 0U;
     opcode = (uint8_t)(header[0] & 0x0FU);
-    masked = (header[1] & 0x80U) != 0U;
     payload_len = (uint64_t)(header[1] & 0x7FU);
 
     if (payload_len == 126U) {
@@ -467,26 +511,15 @@ static int ws_read_frame(spotic_ws_t *ws, uint8_t *out_opcode, bool *out_fin,
     if (payload_len > (uint64_t)SPOTIC_MAX_WS_FRAME_BYTES) {
         return -1;
     }
-    if (masked) {
-        if (platform_tcp_recv_exact(ws->sock, mask, sizeof(mask)) != 0) {
-            return -1;
-        }
-    }
 
     payload = (uint8_t *)malloc((size_t)payload_len + 1U);
     if (payload == NULL) {
         return -1;
     }
-    if (payload_len > 0U) {
-        if (platform_tcp_recv_exact(ws->sock, payload, (size_t)payload_len) != 0) {
-            free(payload);
-            return -1;
-        }
-        if (masked) {
-            for (i = 0U; i < (size_t)payload_len; ++i) {
-                payload[i] ^= mask[i % 4U];
-            }
-        }
+    if (payload_len > 0U &&
+        platform_tcp_recv_exact(ws->sock, payload, (size_t)payload_len) != 0) {
+        free(payload);
+        return -1;
     }
     payload[(size_t)payload_len] = 0U;
 
@@ -529,11 +562,9 @@ int ws_connect(spotic_ws_t *ws, const char *host, uint16_t port, uint32_t timeou
     uint8_t nonce[16];
     char client_key[WS_CLIENT_KEY_LEN + 1U];
     char expected_accept[WS_ACCEPT_KEY_LEN + 1U];
-    char received_accept[WS_ACCEPT_KEY_LEN + 1U];
     char host_header[300];
     char request[640];
     char response[SPOTIC_MAX_WS_HANDSHAKE_BYTES];
-    size_t response_len = 0U;
     int written;
 
     if (ws == NULL) {
@@ -600,21 +631,8 @@ int ws_connect(spotic_ws_t *ws, const char *host, uint16_t port, uint32_t timeou
         ws_close(ws);
         return -1;
     }
-    if (ws_read_http_head(ws->sock, response, sizeof(response), &response_len) != 0) {
-        ws_close(ws);
-        return -1;
-    }
-
-    if (ws_parse_status_code(response) != 101) {
-        ws_close(ws);
-        return -1;
-    }
-    if (ws_copy_header(response, "Sec-WebSocket-Accept", received_accept,
-                       sizeof(received_accept)) != 0) {
-        ws_close(ws);
-        return -1;
-    }
-    if (strcmp(received_accept, expected_accept) != 0) {
+    if (ws_read_http_head(ws->sock, response, sizeof(response)) != 0 ||
+        ws_validate_upgrade_response(response, expected_accept) != 0) {
         ws_close(ws);
         return -1;
     }
@@ -637,12 +655,14 @@ int ws_recv_text(spotic_ws_t *ws, char **out_text, size_t *out_len)
     size_t message_len = 0U;
     bool fragmented = false;
 
-    if (ws == NULL || out_text == NULL || !ws->is_open) {
-        return -1;
+    if (out_text != NULL) {
+        *out_text = NULL; /* Never leave the caller with a dangling pointer. */
     }
-    *out_text = NULL;
     if (out_len != NULL) {
         *out_len = 0U;
+    }
+    if (ws == NULL || out_text == NULL || !ws->is_open) {
+        return -1;
     }
 
     for (;;) {

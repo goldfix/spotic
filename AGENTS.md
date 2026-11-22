@@ -95,7 +95,7 @@ spotic/
 
 | Skill | Quando usarla |
 | :--- | :--- |
-| **docs-mcp** | Documentazione aggiornata di librerie esterne (cJSON, CMake, uv, pytest) tramite il server MCP `docs-mcp-server`, sempre via `codemode`. |
+| **docs-mcp** | Documentazione aggiornata tramite il server MCP `docs-mcp-server`, sempre via `codemode`. Indicizzati e rilevanti qui: `spotify_soloist` (protocollo WebSocket, `soloist ctl`, directory dati/cache, scadenza build), `cjson`, `c-language`, `c-run-time-library-reference` (CRT MSVC), `c-cpp-building-reference` (opzioni `cl`/`link`), `spotify_web-api`. `cmake` (comandi, proprietà, policy: verificare qui le scelte di `CMakeLists.txt`). **Non indicizzati:** uv, pytest, ruff. Prima di toccare il protocollo Soloist consultare `spotify_soloist`: la specifica di iterazione in `tmp/` non lo sostituisce. |
 | **kroki-diagrams** | Diagrammi e mappe per la documentazione (C4-PlantUML, Mermaid, PlantUML, ecc.) tramite Kroki. Non usarla nel codice dell'applicazione. |
 | **memory-updater** | Dopo modifiche rilevanti ad architettura, moduli o comandi, e obbligatoriamente prima di comprimere la sessione, per allineare `AGENTS.md`, `MEMORY.md` e `README.md`. |
 
@@ -135,6 +135,15 @@ Windows specifiche: `.env` definisce `PATH`/`INCLUDE`/`LIB` con path in stile PO
 
 * Use `type hints` on all primary function signatures.
 * Keep scripts compatible with `pyproject.toml` and formatted according to `ruff.toml` (`uv run ruff check` and `uv run ruff format`).
+* Run pytest with `python -B` so no `__pycache__` appears outside `tmp/`.
+
+### Test Strategy
+
+* **Unit (`tests/test_c_units.c`):** socket-free and dependency-free (`CHECK()` macro). Parsing must stay separable from I/O so it can be tested here (e.g. `soloist_parse_event()`). Filesystem scratch data goes under `tmp/` (or `$SPOTIC_TEST_TMPDIR`, set by CTest) and is removed afterwards.
+* **Integration (`tests/test_cli_integration.py`):** the real binary against `tests/mock_soloist.py`, with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`). Every spec item in section 7.3 of the iteration spec must map to at least one test.
+* **Wire-level behaviour is tested with mock "quirks"** (`--quirk`/`quirk=`): any new protocol rule in `ws_client.c` or `soloist_proto.c` (strictness, tolerance, limits) needs a matching quirk plus a test for the accepted *and* the rejected side.
+* Check a new test can fail: temporarily break the code under test and confirm the suite goes red (mutation spot-check).
+* Do not write counts of tests or checks in documentation; they go stale immediately.
 
 ## 5. C Compiler Flags
 
@@ -157,6 +166,8 @@ Use during local development and test execution on Linux/macOS to catch memory l
 -O1 -g3 -fno-omit-frame-pointer -fsanitize=address,undefined
 ```
 
+In `CMakeLists.txt` sanitizer and hardening flags are attached **per target** (`target_compile_options` / `target_link_options`, generator expressions for `Release`). Never use `add_compile_options()` / `add_link_options()` after the targets are defined: the directory `COMPILE_OPTIONS` property only *initialises* a target's property when the target is created (documented under `COMPILE_OPTIONS` in the `cmake` docs, and verified empirically). Keep `cmake_minimum_required` at 3.16: avoid features newer than that (e.g. `ctest --test-dir` needs 3.20; use `cmake --build <dir> --target test`).
+
 ### Release & Hardening Profiles
 
 * **Linux (GCC / Clang):**
@@ -175,6 +186,10 @@ Use during local development and test execution on Linux/macOS to catch memory l
   ```text
   /std:c11 /W4 /WX /sdl /GS /guard:cf /O2 ws2_32.lib
   ```
+  The C runtime is linked statically (`CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded[Debug]`), so the
+  produced `spotic.exe` runs outside the MSVC environment and does not need `ucrtbased.dll` or the
+  VC++ redistributable. Disable with `-DSPOTIC_STATIC_MSVC_RUNTIME=OFF` only when a dynamic CRT is
+  required (for example by an MSVC sanitizer runtime).
 
 ## 6. Security Guidelines
 
@@ -201,7 +216,9 @@ Use during local development and test execution on Linux/macOS to catch memory l
 1. **Permission Checks:** Always adhere to the command restrictions defined in `.pi/allowlist-gate.json` before executing system commands.
 2. **Skill Usage:** Leverage the skills in `.agents/skills/` whenever applicable (`docs-mcp` for technical documentation lookup, `kroki-diagrams` for architectural diagrams, `memory-updater` for memory consistency).
 3. **Updating `MEMORY.md`:** Whenever key architectural decisions are made, new modules are added to `src/`, or interfaces change, update `MEMORY.md` and run the consistency verification script provided by the `memory-updater` skill.
-4. **Definition of Done (DoD):** A C code change is considered complete only when:
+4. **Review checklist before declaring a change done:** consult `spotify_soloist` docs for any protocol assumption; look for unreachable/unused code and remove it; verify every untrusted input has a bound; re-read POSIX-only branches by hand when no POSIX toolchain is available (they are not compiled on Windows).
+5. **User preferences (durable):** reply in Italian and concisely; take technical documentation from the MCP server first and ask the user to index anything missing; never run git commands that change state (the user handles commits, staging, submodules); sanitizers and Soloist process management are explicitly deferred; do not print or log `.env` values.
+6. **Definition of Done (DoD):** A C code change is considered complete only when:
    * It compiles with zero warnings under the strict flags in Section 5 (MSVC: `/W4 /WX`, first-party targets only).
    * It passes all unit and simulated tests in `tests/` (`test_c_units` and `uv run pytest`).
    * When a GCC/Clang environment is available, it also passes with zero errors reported by AddressSanitizer / UndefinedBehaviorSanitizer (on Windows/MSVC-only hosts this check is deferred to CI or WSL and must be noted in `MEMORY.md`).

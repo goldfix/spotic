@@ -2,9 +2,14 @@
  *  @brief POSIX / Winsock2 implementation of the spotic platform layer.
  */
 
-#if !defined(_WIN32)
-/* Required so that -std=c11 (no GNU extensions) still exposes getaddrinfo,
- * poll(), clock_gettime() and the POSIX socket flags. Must precede all headers. */
+/* Feature-test macros must precede every include. With -std=c11 (no GNU
+ * extensions) glibc needs _POSIX_C_SOURCE to expose getaddrinfo, poll() and
+ * clock_gettime(). On macOS, defining _POSIX_C_SOURCE would instead *hide*
+ * non-POSIX symbols (SO_NOSIGPIPE, arc4random_buf), so _DARWIN_C_SOURCE is
+ * used there. */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE
+#elif !defined(_WIN32)
 #define _POSIX_C_SOURCE 200809L
 #endif
 
@@ -39,10 +44,10 @@
 
 #if defined(__APPLE__) || defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__)
 #define SPOTIC_HAVE_ARC4RANDOM 1
-#include <stdlib.h>
 #endif
 
 #endif /* _WIN32 */
+
 /* ------------------------------------------------------------------ helpers */
 
 static int spotic_sock_is_valid(spotic_socket_t sock)
@@ -56,10 +61,11 @@ static int spotic_sock_is_valid(spotic_socket_t sock)
 
 #if defined(_WIN32)
 
-static int spotic_sock_would_block(void)
+/* True when a non-blocking connect() is still in flight (not a hard failure). */
+static int spotic_sock_connect_pending(void)
 {
     const int err = WSAGetLastError();
-    return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS || err == WSAETIMEDOUT;
+    return err == WSAEWOULDBLOCK || err == WSAEINPROGRESS;
 }
 
 static void spotic_sock_set_blocking(spotic_socket_t sock, int blocking)
@@ -71,7 +77,8 @@ static void spotic_sock_set_blocking(spotic_socket_t sock, int blocking)
     (void)ioctlsocket(sock, FIONBIO, &mode);
 }
 
-static int spotic_sock_set_timeouts(spotic_socket_t sock, uint32_t timeout_ms)
+/* Applies send/receive timeouts (and, where needed, SIGPIPE suppression). */
+static int spotic_sock_configure(spotic_socket_t sock, uint32_t timeout_ms)
 {
     const DWORD tv = (DWORD)timeout_ms;
 
@@ -86,9 +93,11 @@ static int spotic_sock_set_timeouts(spotic_socket_t sock, uint32_t timeout_ms)
 
 #else /* POSIX */
 
-static int spotic_sock_would_block(void)
+/* True when a non-blocking connect() is still in flight (not a hard failure).
+ * POSIX reports this as EINPROGRESS (or EINTR when interrupted), unlike Winsock. */
+static int spotic_sock_connect_pending(void)
 {
-    return errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR || errno == ETIMEDOUT;
+    return errno == EINPROGRESS || errno == EINTR;
 }
 
 static void spotic_sock_set_blocking(spotic_socket_t sock, int blocking)
@@ -105,7 +114,8 @@ static void spotic_sock_set_blocking(spotic_socket_t sock, int blocking)
     }
 }
 
-static int spotic_sock_set_timeouts(spotic_socket_t sock, uint32_t timeout_ms)
+/* Applies send/receive timeouts (and, where needed, SIGPIPE suppression). */
+static int spotic_sock_configure(spotic_socket_t sock, uint32_t timeout_ms)
 {
     struct timeval tv;
     const socklen_t opt_len = (socklen_t)sizeof(tv);
@@ -210,6 +220,7 @@ int platform_tcp_connect(const char *host, uint16_t port, uint32_t timeout_ms,
     struct addrinfo *results = NULL;
     struct addrinfo *candidate = NULL;
     char port_text[6];
+    uint64_t deadline;
     int rc = -1;
 
     if (out_sock == NULL) {
@@ -233,11 +244,19 @@ int platform_tcp_connect(const char *host, uint16_t port, uint32_t timeout_ms,
         return -1;
     }
 
+    /* One deadline for the whole call: a hostname can resolve to several
+     * addresses and each attempt must not restart the full timeout. */
+    deadline = platform_now_ms() + (uint64_t)timeout_ms;
+
     for (candidate = results; candidate != NULL; candidate = candidate->ai_next) {
-        spotic_socket_t sock = socket(candidate->ai_family, candidate->ai_socktype,
-                                      candidate->ai_protocol);
+        const uint64_t now = platform_now_ms();
+        spotic_socket_t sock;
         int connect_rc;
 
+        if (now >= deadline) {
+            break;
+        }
+        sock = socket(candidate->ai_family, candidate->ai_socktype, candidate->ai_protocol);
         if (!spotic_sock_is_valid(sock)) {
             continue;
         }
@@ -248,15 +267,14 @@ int platform_tcp_connect(const char *host, uint16_t port, uint32_t timeout_ms,
         connect_rc = connect(sock, candidate->ai_addr, candidate->ai_addrlen);
 #endif
         if (connect_rc != 0) {
-            const int pending = (int)spotic_sock_would_block();
-
-            if (pending == 0 || spotic_sock_wait_connected(sock, timeout_ms) != 0) {
+            if (spotic_sock_connect_pending() == 0 ||
+                spotic_sock_wait_connected(sock, (uint32_t)(deadline - now)) != 0) {
                 platform_tcp_close(&sock);
                 continue;
             }
         }
         spotic_sock_set_blocking(sock, 1);
-        if (spotic_sock_set_timeouts(sock, timeout_ms) != 0) {
+        if (spotic_sock_configure(sock, timeout_ms) != 0) {
             platform_tcp_close(&sock);
             continue;
         }
@@ -424,7 +442,9 @@ int platform_read_file(const char *path, char *buf, size_t cap, size_t *out_len)
 
     file = fopen(path, "rb");
     if (file == NULL) {
-        return 1; /* Absent file: callers fall back to the next discovery source. */
+        /* A missing file lets callers fall back to the next discovery source;
+         * any other failure (e.g. permission denied) must stay visible. */
+        return (errno == ENOENT || errno == ENOTDIR) ? 1 : -1;
     }
 
     while (total < cap) {
@@ -459,14 +479,6 @@ cleanup:
 }
 
 /* ------------------------------------------------------- directory creation */
-
-#if defined(_WIN32)
-static int spotic_is_drive_prefix(const char *path)
-{
-    return strlen(path) == 2U && path[1] == ':' &&
-           ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'));
-}
-#endif
 
 static int spotic_mkdir_one(const char *path)
 {
@@ -503,7 +515,7 @@ int platform_ensure_dir(const char *path)
     size_t len;
     size_t i;
     char *work = NULL;
-    int rc = -1;
+    int rc;
 
     if (path == NULL || path[0] == '\0') {
         return -1;
@@ -515,6 +527,9 @@ int platform_ensure_dir(const char *path)
     }
     memcpy(work, path, len + 1U);
 
+    /* Intermediate components are created best-effort: roots such as "C:" or a
+     * UNC "\\server" cannot be created and need not be. Only the final
+     * mkdir decides success, so a truly unreachable path still fails. */
     for (i = 1U; i < len; ++i) {
         const char current = work[i];
 #if defined(_WIN32)
@@ -527,23 +542,11 @@ int platform_ensure_dir(const char *path)
             continue;
         }
         work[i] = '\0';
-#if defined(_WIN32)
-        if (!spotic_is_drive_prefix(work))
-#else
-        if (work[0] != '\0')
-#endif
-        {
-            if (spotic_mkdir_one(work) != 0) {
-                work[i] = current;
-                goto cleanup;
-            }
-        }
+        (void)spotic_mkdir_one(work);
         work[i] = current;
     }
 
     rc = spotic_mkdir_one(work);
-
-cleanup:
     free(work);
     return rc;
 }

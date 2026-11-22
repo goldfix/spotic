@@ -83,6 +83,12 @@ All build output lives under `tmp/`, which is git-ignored. First-party sources a
 (`/W4 /WX /sdl /GS /guard:cf` on MSVC). The cJSON submodule is built as a separate target with
 warnings disabled so third-party code can never mask or break the strict first-party build.
 
+On MSVC the C runtime is linked **statically** (`MultiThreaded[Debug]`), so both
+`tmp/build-debug/spotic.exe` and `tmp/build-release/spotic.exe` run from any shell without the
+Visual Studio environment or the VC++ redistributable (`ucrtbased.dll` / `vcruntime140d.dll`).
+Their only DLL imports are `WS2_32.dll`, `bcrypt.dll` and `KERNEL32.dll`. Use
+`-DSPOTIC_STATIC_MSVC_RUNTIME=OFF` if a dynamically linked CRT is needed (e.g. MSVC ASan).
+
 ## Usage
 
 ```text
@@ -124,7 +130,8 @@ For each of address and port, the first available source wins:
 2. Environment variables `SPOTIC_WS_ADDR` / `SPOTIC_WS_PORT`.
 3. Soloist discovery files `<data-dir>/ws.addr` and `<data-dir>/ws.port`, where `<data-dir>` comes
    from `--data-dir`, `SPOTIC_SOLOIST_DATA_DIR`, or the built-in default `~/.spotic/data`
-   (`$HOME/.spotic/data`, or `%USERPROFILE%\.spotic\data` on Windows).
+   (`$HOME/.spotic/data`; on Windows `%USERPROFILE%\.spotic\data`, with `HOME` only as a fallback
+   because MSYS/Git Bash exports it as a POSIX path that native Win32 APIs cannot resolve).
 4. Built-in default `127.0.0.1:9090`.
 
 On every real command `spotic` also ensures the Soloist working directories exist:
@@ -137,8 +144,27 @@ soloist -n "spotic device" -w 127.0.0.1:0 -D ~/.spotic/data -C ~/.spotic/cache
 
 Informational commands (`--help`, `--version`) do not create directories.
 
-Addresses are restricted to `[A-Za-z0-9.:-]` and ports to `1..65535`; anything else exits with
-code 1 before a socket is opened.
+Addresses are restricted to `[A-Za-z0-9.:-]` and ports to `1..65535`; anything else (including an
+explicitly empty `--addr ""`) exits with code 1 before a socket is opened. Discovery files may carry
+surrounding whitespace/newlines. Since `ws.addr` holds Soloist's *bind* address, a wildcard
+(`0.0.0.0` / `::`) is connected to as `127.0.0.1` / `::1`.
+
+The timeout (`--timeout`, default 3000 ms) bounds connect, send and every receive; for a hostname
+that resolves to several addresses it is one shared deadline. Name resolution itself is a blocking
+OS call outside that bound (IP literals skip it).
+
+### Protocol behaviour
+
+- After the handshake `spotic` waits for `auth_state`; `logged_in: false` exits `3` without sending
+  any command.
+- While waiting for `command_result` of the command it sent, `spotic` skips asynchronous events
+  (`playback_state`, `playback_changed`, `position_sync`, ...), acknowledgements of other commands
+  and malformed frames, up to 64 frames; then it gives up with exit `3`.
+- `error` messages from Soloist are printed with control characters replaced by `?`.
+- Strict RFC 6455 client: the handshake must return `101` with `Upgrade: websocket`, a
+  `Connection` header containing `upgrade` and the exact `Sec-WebSocket-Accept`; masked server
+  frames, RSV bits, binary frames and frames above 64 KiB fail the session (exit `2`). Pings are
+  answered with a Pong and fragmented messages are reassembled.
 
 ### Exit codes
 
@@ -155,8 +181,11 @@ waits for the login), then retry.
 ## Testing
 
 ```bash
-# C unit tests: URI validation, JSON builders, SHA-1/Base64, frame/masking encoding
+# C unit tests (socket-free): URI validation, JSON builders, event parsing, SHA-1/Base64 vectors,
+# frame encoding/masking boundaries, argument checks, mkdir -p / file reads
 ./tmp/build-debug/test_c_units.exe          # Linux/macOS: ./tmp/build-debug/test_c_units
+# or via CTest (scratch files go to the build tree); works with the minimum CMake 3.16
+cmake --build tmp/build-debug --target test
 
 # Python integration tests against the in-process mock Soloist
 # -B keeps __pycache__ out of tests/ (caches belong under tmp/)
@@ -167,14 +196,23 @@ uv run ruff check tests/
 uv run ruff format --check tests/
 ```
 
-`SPOTIC_BIN=/path/to/spotic` overrides the binary under test; otherwise the newest
-`tmp/build-*/spotic(.exe)` is used.
+`SPOTIC_BIN=/path/to/spotic` overrides the binary under test; otherwise the first
+`tmp/build-*/spotic(.exe)` in alphabetical order is used (`build-debug` before `build-release`).
+The integration tests run with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`), never your real one.
 
-`tests/mock_soloist.py` is a standard-library-only RFC 6455 server with three modes (`normal`,
-`unauthenticated`, `error`). It rejects unmasked client frames and can also be run standalone:
+`tests/mock_soloist.py` is a standard-library-only RFC 6455 server. Two knobs configure it:
+
+- `--mode normal|unauthenticated|error`: which Soloist state is simulated.
+- `--quirk <name>`: a wire-level misbehaviour used to stress the C client, e.g. `bad_accept`,
+  `non_101`, `masked_server_frame`, `oversized_frame`, `limit_frame`, `fragmented`,
+  `ping_before_result`, `split_writes`, `noise_events`, `event_flood`, `silent`, `no_result`,
+  `close_after_handshake`. See the constants at the top of the file for the complete list.
+
+It also fails the test run if the client ever sends an unmasked, fragmented or oversized frame, and
+it can be run standalone:
 
 ```bash
-uv run python tests/mock_soloist.py --mode normal --data-dir tmp/mock-state
+python tests/mock_soloist.py --mode normal --quirk fragmented --data-dir tmp/mock-state
 ```
 
 ## Layout

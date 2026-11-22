@@ -132,6 +132,25 @@ static bool spotic_validate_addr(const char *addr)
     return true;
 }
 
+/**
+ * ws.addr holds Soloist's *bind* address. A wildcard bind (0.0.0.0 / ::) is not
+ * a valid destination on every OS (connect() to 0.0.0.0 fails on Windows), so
+ * map it to the matching loopback address.
+ */
+static void spotic_map_wildcard_addr(char *addr, size_t cap)
+{
+    const char *loopback = NULL;
+
+    if (strcmp(addr, "0.0.0.0") == 0) {
+        loopback = "127.0.0.1";
+    } else if (strcmp(addr, "::") == 0) {
+        loopback = "::1";
+    }
+    if (loopback != NULL && strlen(loopback) < cap) {
+        memcpy(addr, loopback, strlen(loopback) + 1U);
+    }
+}
+
 static bool spotic_validate_port(const char *text, uint16_t *out_port)
 {
     unsigned long value = 0UL;
@@ -172,14 +191,19 @@ static bool spotic_join_path(char *out, size_t cap, const char *base, const char
  */
 static bool spotic_resolve_home_dirs(spotic_home_dirs_t *dirs)
 {
-    const char *home = getenv("HOME");
-
 #if defined(_WIN32)
-    /* Native Windows shells usually expose USERPROFILE instead of HOME. */
+    /* USERPROFILE is authoritative for native Windows programs. HOME is only a
+     * fallback: under MSYS/Git Bash it can hold a POSIX-style path ("/c/Users/x")
+     * that Win32 file APIs would resolve relative to the current drive. */
+    const char *home = getenv("USERPROFILE");
+
     if (home == NULL || home[0] == '\0') {
-        home = getenv("USERPROFILE");
+        home = getenv("HOME");
     }
+#else
+    const char *home = getenv("HOME");
 #endif
+
     if (home == NULL || home[0] == '\0') {
         return false;
     }
@@ -303,6 +327,11 @@ static int spotic_resolve_endpoint(const spotic_cli_options_t *options,
             fprintf(stderr, "spotic: --addr is too long\n");
             return -1;
         }
+        if (options->addr[0] == '\0') {
+            /* An explicit empty value must not silently fall back to the default. */
+            fprintf(stderr, "spotic: invalid endpoint address: (empty)\n");
+            return -1;
+        }
         (void)snprintf(endpoint->addr, sizeof(endpoint->addr), "%s", options->addr);
     } else if ((env_addr = getenv("SPOTIC_WS_ADDR")) != NULL && env_addr[0] != '\0') {
         if (strlen(env_addr) > (size_t)SPOTIC_MAX_ADDR_LEN) {
@@ -340,6 +369,7 @@ static int spotic_resolve_endpoint(const spotic_cli_options_t *options,
         fprintf(stderr, "spotic: invalid endpoint address: %s\n", endpoint->addr);
         return -1;
     }
+    spotic_map_wildcard_addr(endpoint->addr, sizeof(endpoint->addr));
 
     if (options->port != NULL) {
         if (!spotic_validate_port(options->port, &endpoint->port)) {
@@ -501,19 +531,20 @@ int main(int argc, char **argv)
         return SPOTIC_EXIT_USAGE;
     }
 
-    /* Provision Soloist's working directories under ~/.spotic before any
-     * network activity; an explicit --addr/--port endpoint still works if this
-     * fails, so a failure is only a warning. */
     have_home = spotic_resolve_home_dirs(&home_dirs);
-    if (have_home) {
-        spotic_ensure_home_dirs(&home_dirs);
-    } else {
-        fputs("spotic: warning: cannot determine the home directory (expected ~/.spotic)\n",
-              stderr);
-    }
-
     if (spotic_resolve_endpoint(&options, &home_dirs, have_home, &endpoint) != 0) {
         return SPOTIC_EXIT_USAGE;
+    }
+
+    /* Provision Soloist's working directories under ~/.spotic. Done only once
+     * the arguments are known to be valid, so a rejected command leaves no
+     * side effects. A failure is just a warning: an explicit endpoint still
+     * works without these folders. */
+    if (have_home) {
+        spotic_ensure_home_dirs(&home_dirs);
+    } else if (options.data_dir == NULL) {
+        fputs("spotic: warning: cannot determine the home directory (expected ~/.spotic)\n",
+              stderr);
     }
 
     if (platform_net_init() != 0) {

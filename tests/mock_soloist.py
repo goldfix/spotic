@@ -1,13 +1,20 @@
 """RFC 6455 mock server simulating Spotify Soloist for spotic integration tests.
 
-Standard library only (asyncio/hashlib/base64/json/struct), so `uv run pytest`
-works without extra downloads. The mock can run in-process (used by the pytest
-suite) or standalone:
+Standard library only (asyncio/hashlib/base64/json/struct), so `pytest` works
+without extra downloads. The mock runs in-process (used by the pytest suite) or
+standalone:
 
-    uv run python tests/mock_soloist.py --mode normal --data-dir tmp/mock-state
+    python tests/mock_soloist.py --mode normal --data-dir tmp/mock-state
 
 Standalone mode prints one JSON line with the bound endpoint, then serves until
 interrupted.
+
+Two orthogonal knobs configure the behaviour:
+
+* ``mode`` - what Soloist *state* is simulated (authenticated / not / erroring).
+* ``quirk`` - how the *server misbehaves at wire level* (fragmentation, pings,
+  oversized frames, bad handshakes, silence, ...). Quirks exist to exercise the
+  C WebSocket client against situations a well-behaved server never produces.
 """
 
 from __future__ import annotations
@@ -18,6 +25,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import os
 import struct
 import sys
 from collections.abc import Sequence
@@ -38,6 +46,33 @@ MODE_NORMAL = "normal"
 MODE_UNAUTHENTICATED = "unauthenticated"
 MODE_ERROR = "error"
 
+QUIRK_NONE = "none"
+# Handshake level
+QUIRK_BAD_ACCEPT = "bad_accept"  # wrong Sec-WebSocket-Accept
+QUIRK_NON_101 = "non_101"  # HTTP 400 instead of 101
+QUIRK_NO_UPGRADE_HEADER = "no_upgrade_header"  # 101 without "Upgrade: websocket"
+QUIRK_KEEPALIVE_UPGRADE = "keepalive_upgrade"  # "Connection: keep-alive, Upgrade" (valid)
+QUIRK_SPLIT_WRITES = "split_writes"  # every byte sent separately (partial reads)
+# Connection level
+QUIRK_CLOSE_AFTER_HANDSHAKE = "close_after_handshake"  # WebSocket Close frame, no auth_state
+QUIRK_DROP_AFTER_HANDSHAKE = "drop_after_handshake"  # TCP reset/close, no auth_state
+QUIRK_SILENT = "silent"  # handshake then total silence
+QUIRK_NO_RESULT = "no_result"  # async events but never command_result
+QUIRK_CLOSE_AFTER_COMMAND = "close_after_command"  # Close frame instead of command_result
+QUIRK_EVENT_FLOOD = "event_flood"  # 100 async events, never command_result
+# Framing level
+QUIRK_FRAGMENTED = "fragmented"  # fragmented messages with a Ping in between
+QUIRK_PING_BEFORE_RESULT = "ping_before_result"  # Ping right before command_result
+QUIRK_MASKED_SERVER_FRAME = "masked_server_frame"  # RFC violation: server frame masked
+QUIRK_LIMIT_FRAME = "limit_frame"  # playback_state of exactly 65536 bytes (allowed)
+QUIRK_OVERSIZED_FRAME = "oversized_frame"  # playback_state of 65537 bytes (must be rejected)
+# Protocol level
+QUIRK_NOISE_EVENTS = "noise_events"  # garbage + unknown events around the real ones
+QUIRK_WRONG_COMMAND_RESULT = "wrong_command_result"  # only a command_result for another command
+QUIRK_AUTH_LATE = "auth_late"  # playback_state before auth_state
+
+ALL_QUIRKS = tuple(value for name, value in sorted(globals().items()) if name.startswith("QUIRK_"))
+
 
 class MockProtocolError(RuntimeError):
     """Raised when the client violates RFC 6455 or the Soloist protocol."""
@@ -49,19 +84,30 @@ def compute_accept_key(client_key: str) -> str:
     return base64.b64encode(digest).decode("ascii")
 
 
-def build_frame(opcode: int, payload: bytes = b"") -> bytes:
-    """Encode an unmasked, unfragmented server frame."""
-    header = bytearray([0x80 | opcode])
+def build_frame(opcode: int, payload: bytes = b"", *, fin: bool = True, masked: bool = False) -> bytes:
+    """Encode a server frame (unmasked unless ``masked`` is set to simulate a violation)."""
+    header = bytearray([(0x80 if fin else 0x00) | opcode])
+    mask_bit = 0x80 if masked else 0x00
     length = len(payload)
     if length < 126:
-        header.append(length)
+        header.append(mask_bit | length)
     elif length <= 0xFFFF:
-        header.append(126)
+        header.append(mask_bit | 126)
         header.extend(struct.pack("!H", length))
     else:
-        header.append(127)
+        header.append(mask_bit | 127)
         header.extend(struct.pack("!Q", length))
+    if masked:
+        key = os.urandom(4)
+        header.extend(key)
+        payload = bytes(byte ^ key[index % 4] for index, byte in enumerate(payload))
     return bytes(header) + payload
+
+
+def padded_event(event_type: str, total_bytes: int) -> bytes:
+    """Build a JSON event whose serialized size is exactly ``total_bytes``."""
+    skeleton = json.dumps({"type": event_type, "pad": ""}, separators=(",", ":")).encode()
+    return json.dumps({"type": event_type, "pad": "x" * (total_bytes - len(skeleton))}, separators=(",", ":")).encode()
 
 
 @dataclass
@@ -69,15 +115,19 @@ class MockSoloist:
     """In-process Soloist stand-in with configurable behaviours."""
 
     mode: str = MODE_NORMAL
+    quirk: str = QUIRK_NONE
     data_dir: Path | None = None
     invalid_uris: set[str] = field(default_factory=set)
-    send_playback_state: bool = True
+    error_message: str | None = None
     device_name: str = "spotic-mock"
     addr: str = "127.0.0.1"
     port: int = 0
     connections: int = 0
     received: list[dict[str, Any]] = field(default_factory=list)
     protocol_errors: list[str] = field(default_factory=list)
+    handshake_request: dict[str, str] = field(default_factory=dict)
+    pongs: list[bytes] = field(default_factory=list)
+    close_received: asyncio.Event = field(default_factory=asyncio.Event)
     _server: asyncio.AbstractServer | None = None
 
     async def __aenter__(self) -> MockSoloist:
@@ -96,7 +146,7 @@ class MockSoloist:
             raise RuntimeError(msg)
         self.port = int(sockets[0].getsockname()[1])
         if self.data_dir is not None:
-            self._write_discovery_files()
+            self.write_discovery_files()
 
     async def stop(self) -> None:
         """Stop serving; safe to call more than once."""
@@ -105,27 +155,27 @@ class MockSoloist:
             await self._server.wait_closed()
             self._server = None
 
-    def _write_discovery_files(self) -> None:
+    def write_discovery_files(self) -> None:
+        """Write ws.addr / ws.port the way Soloist does when started with --ws."""
         assert self.data_dir is not None
         self.data_dir.mkdir(parents=True, exist_ok=True)
         (self.data_dir / "ws.addr").write_text(f"{self.addr}\n", encoding="utf-8")
         (self.data_dir / "ws.port").write_text(f"{self.port}\n", encoding="utf-8")
 
+    # ------------------------------------------------------------- connection
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.connections += 1
         try:
-            await self._handshake(reader, writer)
-            await self._send_event(
-                writer,
-                {
-                    "type": "auth_state",
-                    "logged_in": self.mode != MODE_UNAUTHENTICATED,
-                    "is_active": True,
-                    "device_name": self.device_name,
-                },
-            )
-            if self.mode != MODE_UNAUTHENTICATED and self.send_playback_state:
-                await self._send_event(writer, {"type": "playback_state", "status": "paused", "is_active": True})
+            if not await self._handshake(reader, writer):
+                return
+            if self.quirk == QUIRK_CLOSE_AFTER_HANDSHAKE:
+                await self._write(writer, build_frame(OPCODE_CLOSE, struct.pack("!H", 1001)))
+                return
+            if self.quirk == QUIRK_DROP_AFTER_HANDSHAKE:
+                return
+            if self.quirk != QUIRK_SILENT:
+                await self._send_greeting(writer)
             await self._serve_frames(reader, writer)
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
@@ -136,7 +186,8 @@ class MockSoloist:
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
 
-    async def _handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+    async def _handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
+        """Perform the server handshake. Returns False when the connection must end."""
         request = await reader.readuntil(b"\r\n\r\n")
         text = request.decode("iso-8859-1")
         request_line, _, header_block = text.partition("\r\n")
@@ -149,6 +200,7 @@ class MockSoloist:
             name, separator, value = line.partition(":")
             if separator:
                 headers[name.strip().lower()] = value.strip()
+        self.handshake_request = headers
 
         key = headers.get("sec-websocket-key")
         if not key:
@@ -158,9 +210,41 @@ class MockSoloist:
             msg = "missing Upgrade: websocket header"
             raise MockProtocolError(msg)
 
-        response = f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {compute_accept_key(key)}\r\n\r\n"
-        writer.write(response.encode("ascii"))
-        await writer.drain()
+        if self.quirk == QUIRK_NON_101:
+            await self._write(writer, b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            return False
+
+        accept = compute_accept_key(key)
+        if self.quirk == QUIRK_BAD_ACCEPT:
+            accept = compute_accept_key(key + "tampered")
+        lines = ["HTTP/1.1 101 Switching Protocols"]
+        if self.quirk != QUIRK_NO_UPGRADE_HEADER:
+            lines.append("Upgrade: websocket")
+        lines.append("Connection: keep-alive, Upgrade" if self.quirk == QUIRK_KEEPALIVE_UPGRADE else "Connection: Upgrade")
+        lines.append(f"Sec-WebSocket-Accept: {accept}")
+        await self._write(writer, ("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        return self.quirk not in {QUIRK_BAD_ACCEPT, QUIRK_NO_UPGRADE_HEADER}
+
+    async def _send_greeting(self, writer: asyncio.StreamWriter) -> None:
+        """Events Soloist emits right after accepting a connection."""
+        authenticated = self.mode != MODE_UNAUTHENTICATED
+        auth = {"type": "auth_state", "logged_in": authenticated, "is_active": True, "device_name": self.device_name}
+
+        if self.quirk == QUIRK_NOISE_EVENTS:
+            await self._send_raw_text(writer, b"this is not json")
+            await self._send_event(writer, {"type": "something_new", "payload": [1, 2, 3]})
+            await self._send_raw_text(writer, b"[1, 2, 3]")
+        if self.quirk == QUIRK_AUTH_LATE and authenticated:
+            await self._send_event(writer, {"type": "playback_state", "status": "paused", "is_active": True})
+        await self._send_event(writer, auth)
+        if not authenticated or self.quirk == QUIRK_AUTH_LATE:
+            return
+        if self.quirk == QUIRK_LIMIT_FRAME:
+            await self._send_raw_text(writer, padded_event("playback_state", MAX_FRAME_BYTES))
+        elif self.quirk == QUIRK_OVERSIZED_FRAME:
+            await self._send_raw_text(writer, padded_event("playback_state", MAX_FRAME_BYTES + 1))
+        else:
+            await self._send_event(writer, {"type": "playback_state", "status": "paused", "is_active": True})
 
     async def _serve_frames(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while True:
@@ -169,14 +253,14 @@ class MockSoloist:
                 return
             opcode, payload = frame
             if opcode == OPCODE_CLOSE:
-                writer.write(build_frame(OPCODE_CLOSE, payload[:2]))
-                await writer.drain()
+                self.close_received.set()
+                await self._write(writer, build_frame(OPCODE_CLOSE, payload[:2]))
                 return
             if opcode == OPCODE_PING:
-                writer.write(build_frame(OPCODE_PONG, payload))
-                await writer.drain()
+                await self._write(writer, build_frame(OPCODE_PONG, payload))
                 continue
             if opcode == OPCODE_PONG:
+                self.pongs.append(payload)
                 continue
             if opcode == OPCODE_CONTINUATION:
                 msg = "client sent an unexpected continuation frame"
@@ -196,6 +280,9 @@ class MockSoloist:
         opcode = header[0] & 0x0F
         masked = bool(header[1] & 0x80)
         length = header[1] & 0x7F
+        if header[0] & 0x70:
+            msg = "client set RSV bits without negotiating an extension"
+            raise MockProtocolError(msg)
         if length == 126:
             length = struct.unpack("!H", await reader.readexactly(2))[0]
         elif length == 127:
@@ -206,8 +293,11 @@ class MockSoloist:
         if not masked:
             msg = "client frame is not masked (RFC 6455 violation)"
             raise MockProtocolError(msg)
-        if opcode >= OPCODE_CLOSE and not fin:
-            msg = "client sent a fragmented control frame"
+        if opcode >= OPCODE_CLOSE and (not fin or length > 125):
+            msg = "client sent an invalid control frame"
+            raise MockProtocolError(msg)
+        if not fin:
+            msg = "client sent a fragmented data frame (spotic never fragments)"
             raise MockProtocolError(msg)
 
         mask = await reader.readexactly(4)
@@ -236,30 +326,72 @@ class MockSoloist:
             await self._send_event(writer, {"type": "error", "message": "command requires authentication"})
             return
         if self.mode == MODE_ERROR or (uri is not None and uri in self.invalid_uris):
-            await self._send_event(writer, {"type": "error", "message": f"invalid uri: {uri}"})
+            await self._send_event(writer, {"type": "error", "message": self.error_message or f"invalid uri: {uri}"})
+            return
+        await self._answer_command(writer, command)
+
+    async def _answer_command(self, writer: asyncio.StreamWriter, command: object) -> None:
+        if self.quirk == QUIRK_EVENT_FLOOD:
+            for index in range(100):
+                await self._send_event(writer, {"type": "position_sync", "position": {"position_ms": index}})
+            return
+        if self.quirk == QUIRK_CLOSE_AFTER_COMMAND:
+            await self._write(writer, build_frame(OPCODE_CLOSE, struct.pack("!H", 1000)))
             return
 
         # Asynchronous state events precede the acknowledgement: the client must
         # ignore them while waiting for command_result.
         await self._send_event(writer, {"type": "playback_changed", "status": "playing", "is_active": True})
-        await self._send_event(writer, {"type": "position_sync", "position_ms": 0})
+        await self._send_event(writer, {"type": "position_sync", "position": {"position_ms": 0}})
+        if self.quirk == QUIRK_NO_RESULT:
+            return
+        if self.quirk == QUIRK_NOISE_EVENTS:
+            await self._send_raw_text(writer, b"{broken")
+            await self._send_event(writer, {"type": "track_changed", "item": {"uri": "spotify:track:x"}})
+            await self._send_event(writer, {"type": "command_result", "command": "seek"})  # someone else's ack
+        if self.quirk == QUIRK_WRONG_COMMAND_RESULT:
+            await self._send_event(writer, {"type": "command_result", "command": "seek"})
+            return  # the acknowledgement for *our* command never arrives
+        if self.quirk == QUIRK_PING_BEFORE_RESULT:
+            await self._write(writer, build_frame(OPCODE_PING, b"hb"))
         await self._send_event(writer, {"type": "command_result", "command": command})
 
-    async def _send_event(self, writer: asyncio.StreamWriter, event: dict[str, Any]) -> None:
-        payload = json.dumps(event, separators=(",", ":")).encode("utf-8")
-        writer.write(build_frame(OPCODE_TEXT, payload))
+    # ------------------------------------------------------------------ output
+
+    async def _write(self, writer: asyncio.StreamWriter, data: bytes) -> None:
+        if self.quirk == QUIRK_SPLIT_WRITES:
+            for index in range(len(data)):
+                writer.write(data[index : index + 1])
+                await writer.drain()
+                await asyncio.sleep(0)
+            return
+        writer.write(data)
         await writer.drain()
+
+    async def _send_event(self, writer: asyncio.StreamWriter, event: dict[str, Any]) -> None:
+        await self._send_raw_text(writer, json.dumps(event, separators=(",", ":")).encode("utf-8"))
+
+    async def _send_raw_text(self, writer: asyncio.StreamWriter, payload: bytes) -> None:
+        if self.quirk == QUIRK_FRAGMENTED and len(payload) >= 3:
+            third = len(payload) // 3
+            await self._write(writer, build_frame(OPCODE_TEXT, payload[:third], fin=False))
+            await self._write(writer, build_frame(OPCODE_PING, b"mid"))  # control frames may interleave
+            await self._write(writer, build_frame(OPCODE_CONTINUATION, payload[third : 2 * third], fin=False))
+            await self._write(writer, build_frame(OPCODE_CONTINUATION, payload[2 * third :], fin=True))
+            return
+        masked = self.quirk == QUIRK_MASKED_SERVER_FRAME
+        await self._write(writer, build_frame(OPCODE_TEXT, payload, masked=masked))
 
 
 async def _amain(args: argparse.Namespace) -> int:
     server = MockSoloist(
         mode=args.mode,
+        quirk=args.quirk,
         data_dir=Path(args.data_dir) if args.data_dir else None,
         invalid_uris=set(args.invalid_uri),
     )
     await server.start()
-    endpoint = {"addr": server.addr, "port": server.port}
-    print(json.dumps(endpoint), flush=True)
+    print(json.dumps({"addr": server.addr, "port": server.port}), flush=True)
     stop_event = asyncio.Event()
     try:
         await stop_event.wait()
@@ -274,6 +406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for standalone runs."""
     parser = argparse.ArgumentParser(description="Mock Spotify Soloist WebSocket server")
     parser.add_argument("--mode", choices=(MODE_NORMAL, MODE_UNAUTHENTICATED, MODE_ERROR), default=MODE_NORMAL)
+    parser.add_argument("--quirk", choices=ALL_QUIRKS, default=QUIRK_NONE)
     parser.add_argument("--data-dir", help="Write ws.addr/ws.port into this directory")
     parser.add_argument("--invalid-uri", action="append", default=[], help="URI that must trigger an error event")
     args = parser.parse_args(argv)
