@@ -1,0 +1,208 @@
+# AGENTS.md — Development Guidelines for `spotic`
+
+This document defines the architecture, coding standards, compiler flags, security rules, and operational workflow for all developers and AI agents working on the **spotic** repository.
+
+## 1. Project Overview
+
+**`spotic`** is a lightweight, fast, and portable Spotify client written in **pure C**, designed to run without an open desktop application or web browser.
+
+### Development Phases
+
+1. **Phase 1 — CLI Prototype (Completed for Iteration 1):** Minimal command-line executable supporting `play <canonical_uri>` (resume when no URI is given), `stop`, `--help` and `--version`, communicating locally with **Spotify Soloist** via its WebSocket API. Web links are intentionally rejected in this iteration.
+2. **Phase 2 — Full TUI (Target):** Interactive terminal user interface featuring track search, play/pause, next/previous, track metadata (title, artist, duration, progress bar), short artist biography, shuffle, and repeat.
+
+### Target Platforms
+
+* **Desktop:** Windows, Linux, macOS.
+* **Mobile (future, for TUI/Web API components):** Android via POSIX environment (Termux).
+
+## 2. Architecture and Language Roles
+
+The repository enforces a strict separation between the core application and supporting tooling:
+
+* **Application Core (`src/`) — Pure C Only (C11 Standard):**
+  * No C++ code or heavy external runtimes.
+  * Dependencies kept to an absolute minimum: native OS sockets (POSIX / Winsock2) and single-file pure-C libraries (`cJSON`, tracked as a git submodule).
+  * OS-specific differences must be completely isolated within a dedicated platform abstraction layer (`platform.h` / `platform.c`).
+  * **Process boundary:** `spotic` is a WebSocket client only. It must never start, stop, signal or supervise the Spotify Soloist process (no `CreateProcess`, `fork`, `exec`, `popen` or `system`). Soloist is user-managed; process integration is explicitly future scope (see `MEMORY.md` roadmap).
+* **Tooling, Testing, and Automation (`tests/`, helper scripts) — Python:**
+  * Used as a *Swiss-army knife* for functional and integration tests, mock WebSocket/HTTP servers (to simulate Spotify Soloist and Spotify Web APIs offline), environment simulation, packaging scripts, and agent skills.
+  * Environment managed exclusively via **`uv`** (`pyproject.toml`, `uv.lock`, `py_env.sh`) and linted/formatted with **`ruff`** (`ruff.toml`).
+
+## 3. Repository Structure (Struttura)
+
+```text
+spotic/
+├── .agents/
+│   └── skills/
+│       ├── docs-mcp/
+│       ├── kroki-diagrams/
+│       └── memory-updater/
+├── .pi/
+│   └── allowlist-gate.json
+├── cJSON/                  # upstream cJSON clone (git submodule, built as spotic_cjson)
+├── scripts/
+│   └── build.sh            # configure + build into tmp/build-{debug,release}
+├── src/
+│   ├── main.c              # CLI parsing, endpoint discovery, exit codes, ~/.spotic provisioning
+│   ├── platform.h / platform.c
+│   ├── uri_parser.h / uri_parser.c
+│   ├── ws_client.h / ws_client.c
+│   └── soloist_proto.h / soloist_proto.c
+├── tests/
+│   ├── test_c_units.c
+│   ├── mock_soloist.py
+│   └── test_cli_integration.py
+├── tmp/                    # temporary workspace directory (git-ignored)
+│   └── soloist/            # local Soloist binary (e.g., soloist.exe) and third-party licenses
+├── .env                    # Local environment variables and API keys (NEVER commit)
+├── .gitignore
+├── .gitmodules
+├── AGENTS.md               # This file: project rules and conventions
+├── CMakeLists.txt          # Cross-platform C11 build definition
+├── LICENSE
+├── MEMORY.md               # Persistent architectural state for AI agents
+├── py_env.sh               # Python environment bootstrap/activation script
+├── pyproject.toml          # Python project metadata and tooling dependencies
+├── README.md               # User-facing build/usage documentation
+├── ruff.toml               # Python linting and formatting rules
+└── uv.lock
+```
+
+### Special Directory Rules
+
+* **`tmp/`**: Use this directory for temporary files, test logs, intermediate build artifacts, and local Soloist binaries (`tmp/soloist/`). Never leave temporary files in the repository root or `src/`.
+* **`.env`**: Stores local credentials and environment configuration. Must never be tracked by Git or printed in logs/stdout.
+* **`~/.spotic/`**: Runtime working directories provisioned by `spotic` itself (`~/.spotic/data` for Soloist discovery files, `~/.spotic/cache`). They live outside the repository and must never be committed. Soloist should be started with `-D ~/.spotic/data` and `-C ~/.spotic/cache` so both tools agree on the discovery location.
+
+## 3.1 Stack e Dipendenze
+
+**Application core (`src/`)** — pure C11 plus OS libraries only:
+
+* Standard C11 library (`stdio`, `stdlib`, `string`, `stdint`, `stdbool`).
+* Native sockets: Winsock2 (`ws2_32`) + `bcrypt` on Windows, POSIX sockets on Linux/macOS.
+* `cJSON` (MIT license) as a git submodule in `cJSON/`, compiled as a dedicated CMake target (`spotic_cjson`). Builds fail with a clear message when the submodule is not initialised.
+* No TLS/OpenSSL/libcurl/libwebsockets: Soloist is reached over plaintext loopback only.
+
+**Python tooling (`tests/`, helper scripts)** — declared in `pyproject.toml` and managed with `uv`:
+
+* `python-dotenv` — loads local `.env` configuration for scripts/tests.
+* `ruff` — linting and formatting (`ruff.toml`).
+* `pytest` and `pytest-asyncio` — end-to-end CLI tests against the mock Soloist.
+* `cmake` and `ninja` — project dependencies, used for the Windows/MSVC build because the standalone toolset does not ship them.
+
+## 3.2 Skill Disponibili
+
+| Skill | Quando usarla |
+| :--- | :--- |
+| **docs-mcp** | Documentazione aggiornata di librerie esterne (cJSON, CMake, uv, pytest) tramite il server MCP `docs-mcp-server`, sempre via `codemode`. |
+| **kroki-diagrams** | Diagrammi e mappe per la documentazione (C4-PlantUML, Mermaid, PlantUML, ecc.) tramite Kroki. Non usarla nel codice dell'applicazione. |
+| **memory-updater** | Dopo modifiche rilevanti ad architettura, moduli o comandi, e obbligatoriamente prima di comprimere la sessione, per allineare `AGENTS.md`, `MEMORY.md` e `README.md`. |
+
+## 3.3 Comandi di Build e Test
+
+```bash
+source py_env.sh activate            # carica .env e attiva .venv
+uv sync                              # ruff, pytest, cmake, ninja
+git submodule update --init --recursive   # una tantum: cJSON
+bash scripts/build.sh debug          # -> tmp/build-debug/spotic.exe
+bash scripts/build.sh release        # -> tmp/build-release/spotic.exe
+./tmp/build-debug/test_c_units.exe   # unit test C
+python -B -m pytest tests/ -v         # end-to-end; -B evita __pycache__ fuori da tmp/
+uv run ruff check tests/
+uv run ruff format --check tests/
+```
+
+Windows specifiche: `.env` definisce `PATH`/`INCLUDE`/`LIB` con path in stile POSIX, mentre `cl.exe` e `link.exe` richiedono path nativi; `scripts/build.sh` li converte con `cygpath`. CMake e Ninja sono in `.venv/Scripts`.
+
+## 4. Coding and Documentation Standards
+
+### C Code (`src/`)
+
+* **Standard:** C11 (`-std=c11`), avoiding compiler-specific extensions outside the platform abstraction layer.
+* **Naming Conventions:**
+  * `snake_case` for functions, variables, structs, and file names (e.g., `ws_client.c`, `spotic_parse_uri`).
+  * `UPPER_SNAKE_CASE` for macros, constants, and enum values.
+  * Consistent module prefixes for all non-`static` symbols (e.g., `ws_`, `soloist_`, `platform_`).
+* **Resource Management:**
+  * Every function that allocates resources (memory, sockets, file descriptors) must have a deterministic cleanup path (use the *single-exit / goto cleanup* pattern where appropriate to prevent leaks).
+  * Keep data parsing cleanly decoupled from network I/O and CLI/UI presentation logic.
+* **Balanced Documentation:**
+  * **Header files (`.h`):** Document every public type and function with a concise `/** ... */` block specifying purpose, preconditions, pointer ownership (who allocates and who frees), and return values.
+  * **Source files (`.c`):** Avoid redundant comments that merely restate the code. Comment *why* non-obvious technical decisions were made (e.g., WebSocket framing details, endianness handling, Winsock vs. POSIX quirks).
+
+### Python Code (`tests/` and Tooling)
+
+* Use `type hints` on all primary function signatures.
+* Keep scripts compatible with `pyproject.toml` and formatted according to `ruff.toml` (`uv run ruff check` and `uv run ruff format`).
+
+## 5. C Compiler Flags
+
+Every build target must compile with **zero warnings**.
+
+### Mandatory Warning Flags (GCC / Clang)
+
+```text
+-std=c11 -Wall -Wextra -Wpedantic -Werror \
+-Wshadow -Wconversion -Wformat=2 -Wformat-security \
+-Wnull-dereference -Wdouble-promotion -Wundef \
+-Wstrict-prototypes -Wmissing-prototypes
+```
+
+### Development & Debug Profile (with Sanitizers)
+
+Use during local development and test execution on Linux/macOS to catch memory leaks, buffer overflows, and undefined behavior:
+
+```text
+-O1 -g3 -fno-omit-frame-pointer -fsanitize=address,undefined
+```
+
+### Release & Hardening Profiles
+
+* **Linux (GCC / Clang):**
+  ```text
+  -O2 -DNDEBUG -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE -pie -Wl,-z,relro,-z,now
+  ```
+* **macOS (Clang):**
+  ```text
+  -O2 -DNDEBUG -D_FORTIFY_SOURCE=2 -fstack-protector-strong -fPIE
+  ```
+* **Windows (MinGW / Clang):**
+  ```text
+  -O2 -DNDEBUG -D_FORTIFY_SOURCE=2 -fstack-protector-strong -lws2_32
+  ```
+* **Windows (MSVC):**
+  ```text
+  /std:c11 /W4 /WX /sdl /GS /guard:cf /O2 ws2_32.lib
+  ```
+
+## 6. Security Guidelines
+
+### Secrets and Third-Party Asset Protection
+
+1. **Zero Secrets in Code or Logs:** Spotify API keys, session tokens, and `.env` values must never be hardcoded in source files, embedded in error messages, or printed to the terminal.
+2. **Soloist Binaries (`tmp/soloist/`):** The Spotify Soloist executable is governed by Spotify's proprietary license (with a 90-day binary expiration) and must never be redistributed or committed to the repository.
+
+### Memory Safety and Defensive C Programming (SEI CERT C)
+
+1. **Banned Unsafe Functions:** Do not use `strcpy`, `strcat`, `sprintf`, `vsprintf`, `gets`, or unbounded `scanf("%s", ...)`. Always use bounds-checked alternatives (`snprintf`, `memcpy` with explicit length validation) and verify that silent truncation did not occur.
+2. **Allocation Checks:** Always verify that `malloc`, `calloc`, and `realloc` do not return `NULL`. When calling `realloc`, assign to a temporary pointer first so the original pointer is not leaked on failure. Set pointers to `NULL` immediately after `free()`.
+3. **Integer Overflow Prevention:** Before computing buffer sizes (`count * size` or `header_len + payload_len`), validate against `SIZE_MAX` to prevent integer wraparound.
+4. **Format String Safety:** Never pass strings originating from user input, files, or network sockets as the format string argument to `printf`, `fprintf`, or `snprintf` (always use `"%s", str`).
+
+### Network Security and Input Validation
+
+1. **Untrusted Input:** Treat all CLI arguments, environment variables, and incoming WebSocket/JSON messages as untrusted.
+2. **Strict Spotify URI Validation:** Before building JSON payloads for Soloist, strictly validate track identifiers (e.g., allow only Base62 alphanumeric characters for the track ID in `spotify:track:<id>` or `https://open.spotify.com/track/<id>`) to prevent JSON injection.
+3. **Socket Limits and Timeouts:** Always configure send and receive timeouts (`SO_RCVTIMEO`, `SO_SNDTIMEO`) and enforce a strict maximum frame size for incoming WebSocket payloads to prevent DoS or memory exhaustion.
+
+## 7. Operational Workflow for AI Agents
+
+1. **Permission Checks:** Always adhere to the command restrictions defined in `.pi/allowlist-gate.json` before executing system commands.
+2. **Skill Usage:** Leverage the skills in `.agents/skills/` whenever applicable (`docs-mcp` for technical documentation lookup, `kroki-diagrams` for architectural diagrams, `memory-updater` for memory consistency).
+3. **Updating `MEMORY.md`:** Whenever key architectural decisions are made, new modules are added to `src/`, or interfaces change, update `MEMORY.md` and run the consistency verification script provided by the `memory-updater` skill.
+4. **Definition of Done (DoD):** A C code change is considered complete only when:
+   * It compiles with zero warnings under the strict flags in Section 5 (MSVC: `/W4 /WX`, first-party targets only).
+   * It passes all unit and simulated tests in `tests/` (`test_c_units` and `uv run pytest`).
+   * When a GCC/Clang environment is available, it also passes with zero errors reported by AddressSanitizer / UndefinedBehaviorSanitizer (on Windows/MSVC-only hosts this check is deferred to CI or WSL and must be noted in `MEMORY.md`).
+   * It leaves no temporary artifacts outside `tmp/`.

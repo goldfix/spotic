@@ -1,0 +1,22 @@
+{
+  "enabled": true,
+  "allow": [
+    "shell:git status *",
+    "shell:git diff *",
+    "shell:git log *",
+    "shell:ls *",
+    "shell:cat *",
+    "shell:pwd *",
+    "shell:echo *",
+    "shell:wc *",
+    "shell:grep *",
+    "shell:tail *",
+    "mcp:docs-mcp-server",
+    "shell:git show *",
+    "shell:find *",
+    "shell:cd *",
+    "shell:head *",
+    "shell:sed -n *"
+  ],
+  "deny": []
+}
