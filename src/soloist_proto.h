@@ -29,11 +29,22 @@
 /** Maximum number of unrelated events tolerated while awaiting a reply. */
 #define SOLOIST_MAX_PENDING_EVENTS 64U
 
+/**
+ * How long a "not logged in" answer is re-checked before it is believed. Soloist opens its
+ * WebSocket *before* the stored session finishes restoring (a network login of a few hundred
+ * milliseconds), so the first `auth_state` after a start is often a transient `logged_in=false`.
+ */
+#define SOLOIST_LOGIN_GRACE_MS 3000U
+
+/** Delay between two `get_auth_state` queries while waiting for the session to restore. */
+#define SOLOIST_LOGIN_POLL_MS 200U
+
 /** Commands spotic can send. */
 typedef enum {
     SOLOIST_CMD_PLAY = 0,
     SOLOIST_CMD_PAUSE = 1,
-    SOLOIST_CMD_GET_STATE = 2 /**< Query: answered by `playback_state`, no `command_result`. */
+    SOLOIST_CMD_GET_STATE = 2, /**< Query: answered by `playback_state`, no `command_result`. */
+    SOLOIST_CMD_GET_AUTH_STATE = 3 /**< Query: answered by `auth_state`, allowed before login. */
 } soloist_cmd_type_t;
 
 /** Result codes shared by the protocol helpers (negative values are errors). */
@@ -122,6 +133,23 @@ const char *soloist_command_name(soloist_cmd_type_t cmd);
  *         within SOLOIST_MAX_PENDING_EVENTS frames.
  */
 int soloist_wait_auth_state(spotic_ws_t *ws, soloist_auth_state_t *out_auth);
+
+/**
+ * @brief Gives a restoring session time to finish before reporting "not logged in".
+ *
+ * Does nothing when `auth->logged_in` is already true. Otherwise it sends `get_auth_state`
+ * every SOLOIST_LOGIN_POLL_MS until Soloist reports `logged_in=true` or `grace_ms` elapse,
+ * updating `*auth` with the latest answer. A Soloist that rejects the query with an `error`
+ * event is treated as "cannot tell": the current `*auth` is kept and SOLOIST_OK returned.
+ *
+ * @param ws Connected WebSocket session.
+ * @param auth In/out: the state read by soloist_wait_auth_state().
+ * @param grace_ms Maximum wait (use SOLOIST_LOGIN_GRACE_MS).
+ * @return SOLOIST_OK (the caller must still inspect `auth->logged_in`), SOLOIST_ERR_IO on a
+ *         socket failure/timeout or server Close, SOLOIST_ERR_PROTOCOL when no `auth_state`
+ *         answer arrived within SOLOIST_MAX_PENDING_EVENTS frames.
+ */
+int soloist_wait_logged_in(spotic_ws_t *ws, soloist_auth_state_t *auth, uint32_t grace_ms);
 
 /**
  * @brief Asks Soloist for a playback snapshot and extracts its `status` string.

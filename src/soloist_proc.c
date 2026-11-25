@@ -119,9 +119,11 @@ static bool soloist_daemon_running(const soloist_paths_t *paths, spotic_pid_t *o
 /**
  * Connects to the endpoint and reads the initial auth_state (and, when
  * `playback_status` is given and a user is logged in, the playback status).
+ * With `settle_login` a "not logged in" answer is re-checked for SOLOIST_LOGIN_GRACE_MS, because
+ * the stored session is still restoring right after the daemon starts.
  * @return 0 on success, -1 when the endpoint is unreachable or does not speak the protocol.
  */
-static int soloist_probe(const endpoint_t *endpoint, uint32_t timeout_ms,
+static int soloist_probe(const endpoint_t *endpoint, uint32_t timeout_ms, bool settle_login,
                          soloist_auth_state_t *auth, char *playback_status,
                          size_t status_cap)
 {
@@ -137,6 +139,9 @@ static int soloist_probe(const endpoint_t *endpoint, uint32_t timeout_ms,
         return -1;
     }
     rc = soloist_wait_auth_state(&ws, auth);
+    if (rc == SOLOIST_OK && settle_login) {
+        rc = soloist_wait_logged_in(&ws, auth, SOLOIST_LOGIN_GRACE_MS);
+    }
     if (rc == SOLOIST_OK && auth->logged_in && playback_status != NULL) {
         /* Best effort: a missing snapshot only leaves the status unknown. */
         (void)soloist_query_playback_status(&ws, playback_status, status_cap);
@@ -204,7 +209,7 @@ static soloist_wait_result_t soloist_wait_ready(const soloist_paths_t *paths,
             return SOLOIST_WAIT_INTERRUPTED;
         }
         if (endpoint_load(paths->data, out_endpoint) == 0 &&
-            soloist_probe(out_endpoint, soloist_probe_timeout(deadline), out_auth, NULL, 0U) == 0) {
+            soloist_probe(out_endpoint, soloist_probe_timeout(deadline), true, out_auth, NULL, 0U) == 0) {
             return SOLOIST_WAIT_READY;
         }
         if (platform_now_ms() >= deadline) {
@@ -286,7 +291,7 @@ int soloist_cmd_start(const char *spotic_dir, const char *data_dir, uint32_t tim
 
     if (soloist_daemon_running(&paths, &pid)) {
         if (endpoint_load(paths.data, &endpoint) == 0 &&
-            soloist_probe(&endpoint, timeout_ms, &auth, NULL, 0U) == 0) {
+            soloist_probe(&endpoint, timeout_ms, false, &auth, NULL, 0U) == 0) {
             printf("Soloist daemon is already running (PID %lu, ws://%s:%u).\n",
                    (unsigned long)pid, endpoint.addr, (unsigned)endpoint.port);
             return SPOTIC_EXIT_OK;
@@ -466,7 +471,7 @@ int soloist_cmd_status(const char *spotic_dir, const char *data_dir, uint32_t ti
     }
 
     if (running && have_endpoint) {
-        reachable = (soloist_probe(&endpoint, timeout_ms, &auth, playback, sizeof(playback)) == 0);
+        reachable = (soloist_probe(&endpoint, timeout_ms, true, &auth, playback, sizeof(playback)) == 0);
     }
     if (reachable) {
         printf("Session:   logged_in=%s, is_active=%s, device_name=%s\n",

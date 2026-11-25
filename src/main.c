@@ -456,6 +456,10 @@ static int spotic_run_playback(const spotic_cli_options_t *options, const endpoi
     }
 
     rc = soloist_wait_auth_state(&ws, &auth);
+    if (rc == SOLOIST_OK) {
+        /* Right after a daemon start the stored session is still restoring: do not misreport it. */
+        rc = soloist_wait_logged_in(&ws, &auth, SOLOIST_LOGIN_GRACE_MS);
+    }
     if (rc != SOLOIST_OK) {
         if (rc == SOLOIST_ERR_IO) {
             fputs("spotic: no response from Soloist (timeout or connection closed)\n", stderr);

@@ -5,6 +5,7 @@
 #include "soloist_proto.h"
 
 #include "cJSON.h"
+#include "platform.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -92,6 +93,8 @@ const char *soloist_command_name(soloist_cmd_type_t cmd)
         return "pause";
     case SOLOIST_CMD_GET_STATE:
         return "get_state";
+    case SOLOIST_CMD_GET_AUTH_STATE:
+        return "get_auth_state";
     default:
         return NULL;
     }
@@ -243,6 +246,52 @@ int soloist_execute_command(spotic_ws_t *ws, soloist_cmd_type_t cmd,
     }
 
     return SOLOIST_ERR_PROTOCOL;
+}
+
+int soloist_wait_logged_in(spotic_ws_t *ws, soloist_auth_state_t *auth, uint32_t grace_ms)
+{
+    uint64_t deadline;
+
+    if (ws == NULL || auth == NULL) {
+        return SOLOIST_ERR_PROTOCOL;
+    }
+    deadline = platform_now_ms() + (uint64_t)grace_ms;
+    while (!auth->logged_in && platform_now_ms() < deadline) {
+        char *payload;
+        unsigned int attempt;
+        bool answered = false;
+
+        platform_sleep_ms(SOLOIST_LOGIN_POLL_MS);
+        payload = soloist_build_command_json(SOLOIST_CMD_GET_AUTH_STATE, NULL);
+        if (payload == NULL) {
+            return SOLOIST_ERR_PROTOCOL;
+        }
+        if (ws_send_text(ws, payload, strlen(payload)) != 0) {
+            free(payload);
+            return SOLOIST_ERR_IO;
+        }
+        free(payload);
+
+        /* An auth_state pushed by Soloist on login may arrive before the reply: both are valid. */
+        for (attempt = 0U; attempt < SOLOIST_MAX_PENDING_EVENTS && !answered; ++attempt) {
+            soloist_event_t event;
+
+            if (soloist_next_event(ws, &event) != SOLOIST_OK) {
+                return SOLOIST_ERR_IO;
+            }
+            if (event.kind == SOLOIST_EVENT_ERROR) {
+                return SOLOIST_OK; /* the query is not understood: keep what we know */
+            }
+            if (event.kind == SOLOIST_EVENT_AUTH_STATE) {
+                *auth = event.auth;
+                answered = true;
+            }
+        }
+        if (!answered) {
+            return SOLOIST_ERR_PROTOCOL;
+        }
+    }
+    return SOLOIST_OK;
 }
 
 int soloist_query_playback_status(spotic_ws_t *ws, char *out_status, size_t status_cap)

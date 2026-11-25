@@ -715,6 +715,17 @@ async def test_unauthenticated_daemon_is_reported_but_usable_after_pairing(insta
     assert (await spotic(installed, "play"))[0] == 3  # Iteration 1 behaviour: not logged in
 
 
+async def test_start_waits_for_the_stored_session_to_restore(installed: Path) -> None:
+    """The WebSocket opens before the stored session is restored: no pairing help for a paired user."""
+    env = {"MOCK_SOLOIST_QUIRK": "login_settles"}
+    code, out, err = await spotic(installed, "soloist-start", env=env)
+
+    assert code == 0, err
+    assert "logged_in=true" in out
+    assert "pair" not in out.lower()
+    assert (await spotic(installed, "soloist-status"))[1].count("logged_in=true") == 1
+
+
 async def test_status_is_read_only(installed: Path) -> None:
     before = sorted(path.name for path in installed.rglob("*"))
     await spotic(installed, "soloist-status")

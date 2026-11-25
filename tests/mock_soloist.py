@@ -76,6 +76,10 @@ QUIRK_OVERSIZED_FRAME = "oversized_frame"  # playback_state of 65537 bytes (must
 QUIRK_NOISE_EVENTS = "noise_events"  # garbage + unknown events around the real ones
 QUIRK_WRONG_COMMAND_RESULT = "wrong_command_result"  # only a command_result for another command
 QUIRK_AUTH_LATE = "auth_late"  # playback_state before auth_state
+QUIRK_LOGIN_SETTLES = "login_settles"  # greeting says logged_in=false; logged in from the LOGIN_SETTLES_QUERIES-th get_auth_state
+QUIRK_NO_AUTH_QUERY = "no_auth_query"  # not logged in and get_auth_state is rejected with an error event
+
+LOGIN_SETTLES_QUERIES = 2  # unanswered-by-login queries before the restored session shows up
 
 ALL_QUIRKS = tuple(value for name, value in sorted(globals().items()) if name.startswith("QUIRK_"))
 
@@ -133,6 +137,7 @@ class MockSoloist:
     connections: int = 0
     received: list[dict[str, Any]] = field(default_factory=list)
     protocol_errors: list[str] = field(default_factory=list)
+    auth_queries: int = 0  # get_auth_state received (kept out of `received`)
     handshake_request: dict[str, str] = field(default_factory=dict)
     pongs: list[bytes] = field(default_factory=list)
     close_received: asyncio.Event = field(default_factory=asyncio.Event)
@@ -235,7 +240,7 @@ class MockSoloist:
 
     async def _send_greeting(self, writer: asyncio.StreamWriter) -> None:
         """Events Soloist emits right after accepting a connection."""
-        authenticated = self.mode != MODE_UNAUTHENTICATED
+        authenticated = self._logged_in()
         auth = {"type": "auth_state", "logged_in": authenticated, "is_active": True, "device_name": self.device_name}
 
         if self.quirk == QUIRK_NOISE_EVENTS:
@@ -326,17 +331,33 @@ class MockSoloist:
             msg = f"unexpected message type: {message.get('type')!r}"
             raise MockProtocolError(msg)
 
-        self.received.append(message)
         command = message.get("command")
+        if command == "get_auth_state":  # allowed before login; not a playback command
+            await self._answer_auth_query(writer)
+            return
+        self.received.append(message)
         uri = message.get("uri")
 
-        if self.mode == MODE_UNAUTHENTICATED:
+        if not self._logged_in():
             await self._send_event(writer, {"type": "error", "message": "command requires authentication"})
             return
         if self.mode == MODE_ERROR or (uri is not None and uri in self.invalid_uris):
             await self._send_event(writer, {"type": "error", "message": self.error_message or f"invalid uri: {uri}"})
             return
         await self._answer_command(writer, command)
+
+    def _logged_in(self) -> bool:
+        if self.mode == MODE_UNAUTHENTICATED or self.quirk == QUIRK_NO_AUTH_QUERY:
+            return False
+        return not (self.quirk == QUIRK_LOGIN_SETTLES and self.auth_queries < LOGIN_SETTLES_QUERIES)
+
+    async def _answer_auth_query(self, writer: asyncio.StreamWriter) -> None:
+        if self.quirk == QUIRK_NO_AUTH_QUERY:
+            await self._send_event(writer, {"type": "error", "message": "unknown command: get_auth_state"})
+            return
+        self.auth_queries += 1
+        auth = {"type": "auth_state", "logged_in": self._logged_in(), "is_active": True, "device_name": self.device_name}
+        await self._send_event(writer, auth)
 
     async def _answer_command(self, writer: asyncio.StreamWriter, command: object) -> None:
         if command == "get_state":  # query command: answered by playback_state, no command_result

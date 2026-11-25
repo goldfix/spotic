@@ -793,6 +793,23 @@ static void test_event_playback_state(void)
     json = soloist_build_command_json(SOLOIST_CMD_GET_STATE, NULL);
     CHECK(json != NULL && strcmp(json, "{\"type\":\"command\",\"command\":\"get_state\"}") == 0);
     free(json);
+
+    CHECK_STR(soloist_command_name(SOLOIST_CMD_GET_AUTH_STATE), "get_auth_state");
+    json = soloist_build_command_json(SOLOIST_CMD_GET_AUTH_STATE, NULL);
+    CHECK(json != NULL && strcmp(json, "{\"type\":\"command\",\"command\":\"get_auth_state\"}") == 0);
+    free(json);
+
+    {
+        soloist_auth_state_t already = {true, false, "x"};
+        spotic_ws_t idle;
+
+        memset(&idle, 0, sizeof(idle));
+        idle.sock = SPOTIC_INVALID_SOCKET;
+        /* No socket traffic when the session is already logged in; bad arguments are rejected. */
+        CHECK(soloist_wait_logged_in(NULL, &already, 0U) == SOLOIST_ERR_PROTOCOL);
+        CHECK(soloist_wait_logged_in(&idle, NULL, 0U) == SOLOIST_ERR_PROTOCOL);
+        CHECK(soloist_wait_logged_in(&idle, &already, SOLOIST_LOGIN_GRACE_MS) == SOLOIST_OK);
+    }
 }
 
 static void test_endpoint_helpers(void)

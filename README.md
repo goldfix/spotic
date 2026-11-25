@@ -287,6 +287,10 @@ that bound (IP literals skip it).
 | `3` | Soloist protocol/state error: not logged in, `error` event, failed or unfinished start, daemon stopped/unreachable (`soloist-status`), unusable binary |
 | `4` | Soloist build expired (90-day limit): run `spotic soloist-download` |
 
+Soloist opens its WebSocket before the stored session has finished restoring, so a "not logged in" answer is
+re-checked (`get_auth_state`, every 200 ms) for up to 3 s before it is believed; a paired Soloist therefore
+never asks for pairing again after a restart, and a really unpaired one answers 3 s later.
+
 If Soloist is not logged in, `soloist-start`, `run`, `soloist-status` and `play`/`stop` print the pairing
 steps: open the Spotify app (Premium, same network as the computer), play any song, tap the
 "Connect to a device" icon and choose the `spotic` device. This is a one-time step: the login is

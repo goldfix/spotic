@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 from mock_soloist import (
+    LOGIN_SETTLES_QUERIES,
     MODE_ERROR,
     MODE_UNAUTHENTICATED,
     QUIRK_AUTH_LATE,
@@ -33,7 +34,9 @@ from mock_soloist import (
     QUIRK_FRAGMENTED,
     QUIRK_KEEPALIVE_UPGRADE,
     QUIRK_LIMIT_FRAME,
+    QUIRK_LOGIN_SETTLES,
     QUIRK_MASKED_SERVER_FRAME,
+    QUIRK_NO_AUTH_QUERY,
     QUIRK_NO_RESULT,
     QUIRK_NO_UPGRADE_HEADER,
     QUIRK_NOISE_EVENTS,
@@ -535,6 +538,38 @@ async def test_unauthenticated_state_is_detected_through_noise() -> None:
 
     assert code == 3
     assert "not logged in" in err.lower()
+    assert server.received == []
+
+
+async def test_session_still_restoring_is_waited_for() -> None:
+    """Right after a daemon start Soloist first says logged_in=false while the stored session restores."""
+    code, _out, err, server = await _with_mock("play", quirk=QUIRK_LOGIN_SETTLES)
+
+    assert code == 0, err
+    assert server.auth_queries == LOGIN_SETTLES_QUERIES  # polled until the session showed up
+    assert server.received == [{"type": "command", "command": "play"}]
+
+
+async def test_really_unauthenticated_soloist_is_polled_for_the_grace_period() -> None:
+    started = time.monotonic()
+    code, _out, err, server = await _with_mock("play", mode=MODE_UNAUTHENTICATED)
+
+    assert code == 3
+    assert "not logged in" in err.lower()
+    assert "Connect to a device" in err
+    assert server.auth_queries >= 3  # it kept asking before giving up
+    assert time.monotonic() - started >= 2.5  # SOLOIST_LOGIN_GRACE_MS is 3 s
+    assert server.received == []
+
+
+async def test_soloist_rejecting_get_auth_state_is_not_waited_for() -> None:
+    started = time.monotonic()
+    code, _out, err, server = await _with_mock("play", quirk=QUIRK_NO_AUTH_QUERY)
+
+    assert code == 3
+    assert "not logged in" in err.lower()
+    assert server.auth_queries == 0
+    assert time.monotonic() - started < 2.5  # one rejected query, no grace period
     assert server.received == []
 
 
