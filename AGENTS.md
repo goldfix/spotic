@@ -9,7 +9,7 @@ This document defines the architecture, coding standards, compiler flags, securi
 ### Development Phases
 
 1. **Phase 1 — CLI Prototype (Completed for Iteration 1):** Minimal command-line executable supporting `play <canonical_uri>` (resume when no URI is given), `stop`, `--help` and `--version`, communicating locally with **Spotify Soloist** via its WebSocket API. Web links are intentionally rejected in this iteration.
-2. **Phase 2 — Soloist Lifecycle & Provisioning (Iteration 2, in progress):** `spotic` downloads and installs the official Soloist binary (`soloist-download`), configures the API key through `soloist setup-api-key` over stdin (`soloist-key`), and manages the daemon (`soloist-start`, `soloist-stop`, `soloist-status`) or a supervised foreground session (`run`). Spec: `tmp/iteration_2_specification.md`.
+2. **Phase 2 — Soloist Lifecycle & Provisioning (Completed for Iteration 2):** `spotic` downloads and installs the official Soloist binary (`soloist-download`), configures the API key through `soloist setup-api-key` over stdin (`soloist-key`), and manages the daemon (`soloist-start`, `soloist-stop`, `soloist-status`) or a supervised foreground session (`run`). The iteration specs are closed and no longer kept in `tmp/`: `MEMORY.md` and `README.md` record the implemented behaviour and its deviations.
 3. **Phase 3 — Full TUI (Target):** Interactive terminal user interface featuring track search, play/pause, next/previous, track metadata (title, artist, duration, progress bar), short artist biography, shuffle, and repeat.
 
 ### Target Platforms
@@ -107,7 +107,7 @@ spotic/
 
 | Skill | Quando usarla |
 | :--- | :--- |
-| **docs-mcp** | Documentazione aggiornata tramite il server MCP `docs-mcp-server`, sempre via `codemode`. Indicizzati e rilevanti qui: `spotify_soloist` (protocollo WebSocket, `soloist ctl`, directory dati/cache, scadenza build), `cjson`, `c-language`, `c-run-time-library-reference` (CRT MSVC), `c-cpp-building-reference` (opzioni `cl`/`link`), `spotify_web-api`. `cmake` (comandi, proprietà, policy: verificare qui le scelte di `CMakeLists.txt`). **Non indicizzati:** uv, pytest, ruff. Prima di toccare il protocollo Soloist consultare `spotify_soloist`: la specifica di iterazione in `tmp/` non lo sostituisce. |
+| **docs-mcp** | Documentazione aggiornata tramite il server MCP `docs-mcp-server`, sempre via `codemode`. Indicizzati e rilevanti qui: `spotify_soloist` (protocollo WebSocket, `soloist ctl`, directory dati/cache, scadenza build), `cjson`, `c-language`, `c-run-time-library-reference` (CRT MSVC), `c-cpp-building-reference` (opzioni `cl`/`link`), `spotify_web-api`. `cmake` (comandi, proprietà, policy: verificare qui le scelte di `CMakeLists.txt`). **Non indicizzati:** uv, pytest, ruff. Prima di toccare il protocollo Soloist consultare `spotify_soloist`: una specifica di iterazione (quando presente in `tmp/`) non lo sostituisce. |
 | **kroki-diagrams** | Diagrammi e mappe per la documentazione (C4-PlantUML, Mermaid, PlantUML, ecc.) tramite Kroki. Non usarla nel codice dell'applicazione. |
 | **memory-updater** | Dopo modifiche rilevanti ad architettura, moduli o comandi, e obbligatoriamente prima di comprimere la sessione, per allineare `AGENTS.md`, `MEMORY.md` e `README.md`. |
 | **release-packager** | Release e versioning: bump di `CMakeLists.txt`/`src/main.c`/`pyproject.toml`, test completi e ZIP `tmp/dist/spotic-<ver>-<windows\|linux\|macos>-<arch>.zip`, uno per piattaforma e costruito sulla propria macchina (nessuna cross-compilazione). Richiede la sezione `## [x.y.z]` in `CHANGELOG.md`, scritta a mano. Mai il binario di Soloist nel pacchetto. |
@@ -154,10 +154,11 @@ Windows specifiche: `.env` definisce `PATH`/`INCLUDE`/`LIB` con path in stile PO
 ### Test Strategy
 
 * **Unit (`tests/test_c_units.c`):** socket-free and dependency-free (`CHECK()` macro). Parsing must stay separable from I/O so it can be tested here (e.g. `soloist_parse_event()`). Filesystem scratch data goes under `tmp/` (or `$SPOTIC_TEST_TMPDIR`, set by CTest) and is removed afterwards.
-* **Integration (`tests/test_cli_integration.py`, `tests/test_soloist_lifecycle.py`):** the real binary against `tests/mock_soloist.py`, with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`) or a per-test `--spotic-dir` under `tmp/lifecycle`. Every spec item of the iteration specs (7.3 of Iteration 1, 7.2 of Iteration 2) must map to at least one test. Lifecycle tests run a mock `soloist` executable (`tests/mock_soloist_launcher.c` + `MOCK_SOLOIST_EMULATE=1`); never test against the user's real `~/.spotic` or a Soloist they are running.
+* **Integration (`tests/test_cli_integration.py`, `tests/test_soloist_lifecycle.py`):** the real binary against `tests/mock_soloist.py`, with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`) or a per-test `--spotic-dir` under `tmp/lifecycle`. Every spec item of an iteration spec must map to at least one test (Iterations 1 and 2 are covered; the coverage maps sit in the docstrings of the test modules). Lifecycle tests run a mock `soloist` executable (`tests/mock_soloist_launcher.c` + `MOCK_SOLOIST_EMULATE=1`); never test against the user's real `~/.spotic` or a Soloist they are running.
 * **Wire-level behaviour is tested with mock "quirks"** (`--quirk`/`quirk=`): any new protocol rule in `ws_client.c` or `soloist_proto.c` (strictness, tolerance, limits) needs a matching quirk plus a test for the accepted *and* the rejected side.
 * Process-handling code (`platform_proc.c`) is tested through the unit binary re-running itself as the child program (`--child-*` modes), so no shell or external tool is needed.
 * Check a new test can fail: temporarily break the code under test and confirm the suite goes red (mutation spot-check).
+* The mock `soloist` is the native `tests/mock_soloist_launcher.c` running `tests/mock_soloist.py` in emulation mode; behaviours of the real binary (e.g. its crashpad helper process) are reproduced there via `MOCK_SOLOIST_*` variables, never by special cases in `src/`.
 * Do not write counts of tests or checks in documentation; they go stale immediately.
 
 ## 5. C Compiler Flags
