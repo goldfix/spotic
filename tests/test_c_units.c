@@ -12,12 +12,15 @@
 #endif
 
 #include "cJSON.h"
+#include "endpoint.h"
 #include "platform.h"
+#include "soloist_install.h"
 #include "soloist_proto.h"
 #include "uri_parser.h"
 #include "ws_client.h"
 
 #include <stdbool.h>
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -331,7 +334,7 @@ static void test_event_other_and_invalid(void)
     static const char truncated[] = "{\"type\":\"error\",\"message\":\"cut";
     static const char embedded_nul[] = "{\"type\":\"playback_state\"}";
 
-    CHECK(soloist_parse_event(playback, strlen(playback), &ev) == SOLOIST_EVENT_OTHER);
+    CHECK(soloist_parse_event(playback, strlen(playback), &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
     CHECK(soloist_parse_event(unknown, strlen(unknown), &ev) == SOLOIST_EVENT_OTHER);
     CHECK(soloist_parse_event(no_type, strlen(no_type), &ev) == SOLOIST_EVENT_INVALID);
     CHECK(soloist_parse_event(num_type, strlen(num_type), &ev) == SOLOIST_EVENT_INVALID);
@@ -709,10 +712,611 @@ static void test_platform_files_and_dirs(void)
     (void)TEST_RMDIR(base);
 }
 
+/* ------------------------------------------------------ Iteration 2 modules */
+
+static const char *g_self_path = NULL; /* argv[0]: the tests re-run this binary as a child */
+
+/* Child modes: this very executable doubles as a portable helper program, so the
+ * process tests need neither a shell nor any external tool. */
+static int child_main(int argc, char **argv)
+{
+    char line[128];
+
+    if (argc < 2 || strncmp(argv[1], "--child-", 8U) != 0) {
+        return -1;
+    }
+    if (strcmp(argv[1], "--child-echo") == 0) {
+        fputs("hello-out\n", stdout);
+        (void)fflush(stdout);
+        fputs("hello-err\n", stderr);
+        return 7;
+    }
+    if (strcmp(argv[1], "--child-cat") == 0) {
+        if (fgets(line, (int)sizeof(line), stdin) == NULL) {
+            return 2;
+        }
+        printf("got:%s", line);
+        return 0;
+    }
+    if (strcmp(argv[1], "--child-sleep") == 0) {
+        platform_sleep_ms(30000U);
+        return 0;
+    }
+    if (strcmp(argv[1], "--child-exit3") == 0) {
+        fputs("child-log-line\n", stdout);
+        return 3;
+    }
+    if (strcmp(argv[1], "--child-args") == 0) {
+        int i;
+
+        for (i = 2; i < argc; ++i) {
+            printf("[%s]", argv[i]);
+        }
+        return 0;
+    }
+    return 99;
+}
+
+static spotic_pid_t current_pid(void)
+{
+#if defined(_WIN32)
+    return GetCurrentProcessId();
+#else
+    return getpid();
+#endif
+}
+
+static void test_event_playback_state(void)
+{
+    soloist_event_t ev;
+    static const char playing[] = "{\"type\":\"playback_state\",\"status\":\"playing\",\"volume\":5}";
+    static const char no_status[] = "{\"type\":\"playback_state\"}";
+    static const char escape[] = "{\"type\":\"playback_state\",\"status\":\"pl\\u001b[31may\"}";
+    static const char numeric[] = "{\"type\":\"playback_state\",\"status\":7}";
+    static const char long_status[] =
+        "{\"type\":\"playback_state\",\"status\":\"abcdefghijklmnopqrstuvwxyz\"}";
+    char *json = NULL;
+
+    CHECK(soloist_parse_event(playing, strlen(playing), &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK_STR(ev.playback_status, "playing");
+    CHECK(soloist_parse_event(no_status, strlen(no_status), &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(ev.playback_status[0] == '\0');
+    CHECK(soloist_parse_event(numeric, strlen(numeric), &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(ev.playback_status[0] == '\0');
+    CHECK(soloist_parse_event(escape, strlen(escape), &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(strchr(ev.playback_status, 0x1B) == NULL);
+    CHECK(soloist_parse_event(long_status, strlen(long_status), &ev) ==
+          SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(strlen(ev.playback_status) == SOLOIST_STATUS_CAP - 1U);
+
+    CHECK_STR(soloist_command_name(SOLOIST_CMD_GET_STATE), "get_state");
+    json = soloist_build_command_json(SOLOIST_CMD_GET_STATE, NULL);
+    CHECK(json != NULL && strcmp(json, "{\"type\":\"command\",\"command\":\"get_state\"}") == 0);
+    free(json);
+}
+
+static void test_endpoint_helpers(void)
+{
+    unsigned long value = 0UL;
+    uint16_t port = 0U;
+    char addr[32];
+    char big[ENDPOINT_MAX_ADDR_LEN + 2U];
+
+    CHECK(endpoint_parse_uint("0", 10UL, &value) && value == 0UL);
+    CHECK(endpoint_parse_uint("10", 10UL, &value) && value == 10UL);
+    CHECK(!endpoint_parse_uint("11", 10UL, &value));
+    CHECK(!endpoint_parse_uint("", 10UL, &value));
+    CHECK(!endpoint_parse_uint("+1", 10UL, &value));
+    CHECK(!endpoint_parse_uint("-1", 10UL, &value));
+    CHECK(!endpoint_parse_uint(" 1", 10UL, &value));
+    CHECK(!endpoint_parse_uint("1x", 10UL, &value));
+    CHECK(!endpoint_parse_uint(NULL, 10UL, &value));
+    CHECK(!endpoint_parse_uint("1", 10UL, NULL));
+    CHECK(!endpoint_parse_uint("99999999999999999999999", 4294967295UL, &value)); /* no wraparound */
+    CHECK(!endpoint_parse_uint("9999999999", 2147483647UL, &value)); /* 32-bit wrap would give 1410065407 */
+    CHECK(endpoint_parse_uint("2147483647", 2147483647UL, &value) && value == 2147483647UL);
+    CHECK(!endpoint_parse_uint("2147483648", 2147483647UL, &value));
+    CHECK(endpoint_parse_uint("4294967295", 4294967295UL, &value) && value == 4294967295UL);
+    CHECK(!endpoint_parse_uint("4294967296", 4294967295UL, &value));
+    CHECK(endpoint_parse_uint("0", 0UL, &value) && !endpoint_parse_uint("1", 0UL, &value));
+
+    CHECK(endpoint_parse_port("1", &port) && port == 1U);
+    CHECK(endpoint_parse_port("65535", &port) && port == 65535U);
+    CHECK(!endpoint_parse_port("0", &port));
+    CHECK(!endpoint_parse_port("65536", &port));
+    CHECK(!endpoint_parse_port("08x", &port));
+    CHECK(!endpoint_parse_port(NULL, &port));
+
+    CHECK(endpoint_validate_addr("127.0.0.1"));
+    CHECK(endpoint_validate_addr("::1"));
+    CHECK(endpoint_validate_addr("my-host.example"));
+    CHECK(!endpoint_validate_addr(""));
+    CHECK(!endpoint_validate_addr(NULL));
+    CHECK(!endpoint_validate_addr("host name"));
+    CHECK(!endpoint_validate_addr("host\r\nX: y"));
+    CHECK(!endpoint_validate_addr("a/b"));
+    memset(big, 'a', sizeof(big));
+    big[ENDPOINT_MAX_ADDR_LEN] = '\0';
+    CHECK(endpoint_validate_addr(big));
+    big[ENDPOINT_MAX_ADDR_LEN] = 'a';
+    big[ENDPOINT_MAX_ADDR_LEN + 1U] = '\0';
+    CHECK(!endpoint_validate_addr(big));
+
+    (void)snprintf(addr, sizeof(addr), "%s", "0.0.0.0");
+    endpoint_map_wildcard(addr, sizeof(addr));
+    CHECK_STR(addr, "127.0.0.1");
+    (void)snprintf(addr, sizeof(addr), "%s", "::");
+    endpoint_map_wildcard(addr, sizeof(addr));
+    CHECK_STR(addr, "::1");
+    (void)snprintf(addr, sizeof(addr), "%s", "10.0.0.1");
+    endpoint_map_wildcard(addr, sizeof(addr));
+    CHECK_STR(addr, "10.0.0.1");
+    (void)snprintf(addr, 8U, "%s", "0.0.0.0"); /* loopback literal would not fit: untouched */
+    endpoint_map_wildcard(addr, 8U);
+    CHECK_STR(addr, "0.0.0.0");
+    endpoint_map_wildcard(NULL, 0U); /* must not crash */
+}
+
+static void test_endpoint_files(void)
+{
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    char dir[SPOTIC_PATH_CAP];
+    char addr_file[SPOTIC_PATH_CAP];
+    char port_file[SPOTIC_PATH_CAP];
+    char value[32];
+    endpoint_t ep;
+
+    CHECK(platform_path_join(dir, sizeof(dir), root, "endpoint") == 0);
+    CHECK(platform_path_join(addr_file, sizeof(addr_file), dir, "ws.addr") == 0);
+    CHECK(platform_path_join(port_file, sizeof(port_file), dir, "ws.port") == 0);
+    CHECK(platform_ensure_dir(dir) == 0);
+
+    CHECK(endpoint_load(dir, &ep) == 1); /* nothing published yet */
+    CHECK(write_file(addr_file, "  127.0.0.1\r\n"));
+    CHECK(endpoint_load(dir, &ep) == 1); /* port still missing */
+    CHECK(write_file(port_file, "51092\n"));
+    CHECK(endpoint_load(dir, &ep) == 0 && ep.port == 51092U);
+    CHECK_STR(ep.addr, "127.0.0.1");
+
+    CHECK(write_file(addr_file, "0.0.0.0"));
+    CHECK(endpoint_load(dir, &ep) == 0);
+    CHECK_STR(ep.addr, "127.0.0.1");
+    CHECK(write_file(addr_file, "bad host"));
+    CHECK(endpoint_load(dir, &ep) == -1);
+    CHECK(write_file(addr_file, "127.0.0.1"));
+    CHECK(write_file(port_file, "99999"));
+    CHECK(endpoint_load(dir, &ep) == -1);
+    CHECK(write_file(port_file, ""));
+    CHECK(endpoint_load(dir, &ep) == -1);
+    CHECK(endpoint_load(NULL, &ep) == -1);
+    CHECK(endpoint_load(dir, NULL) == -1);
+
+    CHECK(write_file(addr_file, "  \n"));
+    CHECK(endpoint_read_value(addr_file, value, sizeof(value)) == -1);
+    CHECK(write_file(addr_file, "12345678"));
+    CHECK(endpoint_read_value(addr_file, value, 8U) == -1);  /* needs room for the terminator */
+    CHECK(endpoint_read_value(addr_file, value, 9U) == 0);
+
+    (void)platform_remove_dir_recursive(dir);
+}
+
+static void test_soloist_install_helpers(void)
+{
+    soloist_asset_info_t asset;
+    char path[64];
+    char small[8];
+    size_t url_len;
+    size_t name_len;
+
+    CHECK(soloist_get_platform_asset(NULL) == -1);
+    if (soloist_get_platform_asset(&asset) == 0) {
+        url_len = strlen(asset.url);
+        name_len = strlen(asset.archive_name);
+        CHECK(strncmp(asset.url, "https://soloist-builds.spotifycdn.com/soloist_release_", 54U) == 0);
+        CHECK(url_len > name_len && strcmp(asset.url + (url_len - name_len), asset.archive_name) == 0);
+        CHECK(asset.is_zip == (name_len > 4U && strcmp(asset.archive_name + name_len - 4U, ".zip") == 0));
+        CHECK(asset.is_zip || strstr(asset.archive_name, ".tar.gz") != NULL);
+#if defined(_WIN32)
+        CHECK(asset.is_zip && strcmp(asset.binary_name, "soloist.exe") == 0);
+#else
+        CHECK(!asset.is_zip && strcmp(asset.binary_name, "soloist") == 0);
+#endif
+    }
+
+    CHECK(soloist_get_binary_path("base", path, sizeof(path)) == 0);
+#if defined(_WIN32)
+    CHECK_STR(path, "base\\soloist.exe");
+#else
+    CHECK_STR(path, "base/soloist");
+#endif
+    CHECK(soloist_get_binary_path("base/", path, sizeof(path)) == 0); /* no doubled separator */
+    CHECK(strstr(path, "//") == NULL);
+    CHECK(soloist_get_binary_path("base", small, sizeof(small)) == -1); /* does not fit */
+    CHECK(soloist_get_binary_path(NULL, path, sizeof(path)) == -1);
+    CHECK(soloist_get_binary_path("base", NULL, 8U) == -1);
+    CHECK(soloist_get_binary_path("", path, sizeof(path)) == -1);
+
+    CHECK(soloist_validate_download_url("https://example.com/a.zip") == 0);
+    CHECK(soloist_validate_download_url("http://127.0.0.1:8000/a.zip") == 0);
+    CHECK(soloist_validate_download_url("http://localhost:8000/a.zip") == 0);
+    CHECK(soloist_validate_download_url("http://example.com/a.zip") == -1);
+    CHECK(soloist_validate_download_url("http://127.0.0.1/a.zip") == -1);     /* port required */
+    CHECK(soloist_validate_download_url("http://127.0.0.1.evil.com/a") == -1);
+    CHECK(soloist_validate_download_url("ftp://example.com/a") == -1);
+    CHECK(soloist_validate_download_url("file:///etc/passwd") == -1);
+    CHECK(soloist_validate_download_url("-o/etc/passwd") == -1);
+    CHECK(soloist_validate_download_url("https://example.com/a b") == -1);
+    CHECK(soloist_validate_download_url("https://example.com/a\nb") == -1);
+    CHECK(soloist_validate_download_url("https://example.com/a\"b") == -1);
+    CHECK(soloist_validate_download_url("") == -1);
+    CHECK(soloist_validate_download_url(NULL) == -1);
+}
+
+static void test_platform_paths_and_zero(void)
+{
+    char out[16];
+    unsigned char secret[8];
+    size_t i;
+    bool all_zero = true;
+
+    CHECK(platform_path_join(out, sizeof(out), "a", "b") == 0);
+    CHECK(out[0] == 'a' && out[1] == SPOTIC_PATH_SEP && out[2] == 'b' && out[3] == '\0');
+    CHECK(platform_path_join(out, sizeof(out), "a/", "b") == 0 && strcmp(out, "a/b") == 0);
+    CHECK(platform_path_join(out, sizeof(out), "a\\", "b") == 0 && strcmp(out, "a\\b") == 0);
+    CHECK(platform_path_join(out, 4U, "a", "bcd") == -1);  /* "a?bcd" needs 6 bytes */
+    CHECK(platform_path_join(out, 5U, "a", "bc") == 0);    /* exact fit: "a?bc\0" */
+    CHECK(platform_path_join(out, 4U, "a", "bc") == -1);   /* one byte short */
+    CHECK(platform_path_join(out, sizeof(out), "", "b") == -1);
+    CHECK(platform_path_join(NULL, sizeof(out), "a", "b") == -1);
+    CHECK(platform_path_join(out, 0U, "a", "b") == -1);
+    CHECK(platform_path_join(out, sizeof(out), NULL, "b") == -1);
+    CHECK(platform_path_join(out, sizeof(out), "a", NULL) == -1);
+
+    memset(secret, 0xA5, sizeof(secret));
+    platform_secure_zero(secret, sizeof(secret));
+    for (i = 0U; i < sizeof(secret); ++i) {
+        all_zero = all_zero && secret[i] == 0U;
+    }
+    CHECK(all_zero);
+    memset(secret, 0xA5, sizeof(secret));
+    platform_secure_zero(secret, 3U);
+    CHECK(secret[2] == 0U && secret[3] == 0xA5U); /* exactly len bytes */
+    platform_secure_zero(NULL, 0U);               /* must not crash */
+    platform_secure_zero(NULL, 4U);
+}
+
+typedef struct {
+    unsigned files;
+    unsigned dirs;
+    unsigned links;
+    bool stop_after_first;
+} list_count_t;
+
+static int count_entry(const char *name, platform_entry_kind_t kind, void *ctx)
+{
+    list_count_t *count = (list_count_t *)ctx;
+
+    CHECK(strcmp(name, ".") != 0 && strcmp(name, "..") != 0);
+    if (kind == PLATFORM_ENTRY_DIR) {
+        ++count->dirs;
+    } else if (kind == PLATFORM_ENTRY_LINK) {
+        ++count->links;
+    } else {
+        ++count->files;
+    }
+    return count->stop_after_first ? 1 : 0;
+}
+
+static void test_platform_fs_helpers(void)
+{
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    char base[SPOTIC_PATH_CAP];
+    char nested[SPOTIC_PATH_CAP];
+    char file_a[SPOTIC_PATH_CAP];
+    char file_b[SPOTIC_PATH_CAP];
+    char file_c[SPOTIC_PATH_CAP];
+    char missing[SPOTIC_PATH_CAP];
+    char installed[SPOTIC_PATH_CAP];
+    char sub[SPOTIC_PATH_CAP];
+    char buf[16];
+    size_t len = 0U;
+    list_count_t count;
+
+    CHECK(platform_path_join(base, sizeof(base), root, "fs2") == 0);
+    CHECK(platform_path_join(sub, sizeof(sub), base, "sub") == 0);
+    CHECK(platform_path_join(nested, sizeof(nested), sub, "deeper") == 0);
+    CHECK(platform_path_join(file_a, sizeof(file_a), base, "a.txt") == 0);
+    CHECK(platform_path_join(file_b, sizeof(file_b), sub, "b.txt") == 0);
+    CHECK(platform_path_join(file_c, sizeof(file_c), nested, "c.txt") == 0);
+    CHECK(platform_path_join(missing, sizeof(missing), base, "nope.txt") == 0);
+    CHECK(platform_path_join(installed, sizeof(installed), base, "installed.bin") == 0);
+
+    (void)platform_remove_dir_recursive(base);
+    CHECK(platform_ensure_dir(nested) == 0);
+    CHECK(write_file(file_a, "A"));
+    CHECK(write_file(file_b, "B"));
+    CHECK(write_file(file_c, "C"));
+
+    /* file_exists: regular files only. */
+    CHECK(platform_file_exists(file_a));
+    CHECK(!platform_file_exists(missing));
+    CHECK(!platform_file_exists(base)); /* a directory is not a file */
+    CHECK(!platform_file_exists(NULL));
+    CHECK(!platform_file_exists(""));
+
+    /* list_dir: counts, early stop, missing and invalid arguments. */
+    memset(&count, 0, sizeof(count));
+    CHECK(platform_list_dir(base, count_entry, &count) == 0);
+    CHECK(count.files == 1U && count.dirs == 1U && count.links == 0U);
+    memset(&count, 0, sizeof(count));
+    count.stop_after_first = true;
+    CHECK(platform_list_dir(base, count_entry, &count) == 0);
+    CHECK(count.files + count.dirs == 1U);
+    CHECK(platform_list_dir(missing, count_entry, &count) == 1);
+    CHECK(platform_list_dir(base, NULL, &count) == -1);
+    CHECK(platform_list_dir(NULL, count_entry, &count) == -1);
+
+    /* install_executable: replaces an existing destination, source disappears. */
+    CHECK(write_file(installed, "old"));
+    CHECK(platform_install_executable(file_a, installed) == 0);
+    CHECK(!platform_file_exists(file_a));
+    CHECK(platform_read_file(installed, buf, sizeof(buf), &len) == 0 && len == 1U && buf[0] == 'A');
+    CHECK(platform_install_executable(missing, installed) == -1);
+    CHECK(platform_read_file(installed, buf, sizeof(buf), &len) == 0 && len == 1U); /* untouched */
+    CHECK(platform_install_executable(NULL, installed) == -1);
+    CHECK(platform_install_executable(installed, NULL) == -1);
+
+    /* remove_file: idempotent. */
+    CHECK(platform_remove_file(installed) == 0);
+    CHECK(!platform_file_exists(installed));
+    CHECK(platform_remove_file(installed) == 0);
+    CHECK(platform_remove_file(NULL) == -1);
+    CHECK(platform_remove_file("") == -1);
+
+    /* remove_dir_recursive: nested content, then idempotent on a missing dir. */
+    CHECK(platform_remove_dir_recursive(base) == 0);
+    CHECK(platform_list_dir(base, count_entry, &count) == 1);
+    CHECK(platform_remove_dir_recursive(base) == 0);
+    CHECK(platform_remove_dir_recursive(NULL) == -1);
+    CHECK(platform_remove_dir_recursive("") == -1);
+}
+
+static void test_platform_system_tool_path(void)
+{
+    char path[SPOTIC_PATH_CAP];
+    char tiny[4];
+
+    CHECK(platform_system_tool_path("tar", path, sizeof(path)) == 0);
+#if defined(_WIN32)
+    CHECK(strstr(path, "\\tar.exe") != NULL && path[1] == ':'); /* absolute, never relative */
+#else
+    CHECK_STR(path, "tar");
+#endif
+    CHECK(platform_system_tool_path("curl", tiny, sizeof(tiny)) == -1);
+    CHECK(platform_system_tool_path("", path, sizeof(path)) == -1);
+    CHECK(platform_system_tool_path(NULL, path, sizeof(path)) == -1);
+    CHECK(platform_system_tool_path("tar", NULL, 8U) == -1);
+}
+
+static void test_platform_exec_sync(void)
+{
+    char capture[256];
+    char tiny[6];
+    const char *echo_argv[] = {g_self_path, "--child-echo", NULL};
+    const char *cat_argv[] = {g_self_path, "--child-cat", NULL};
+    const char *sleep_argv[] = {g_self_path, "--child-sleep", NULL};
+    const char *args_argv[] = {g_self_path, "--child-args", "plain", "with space", "q\"uote",
+                               "trail\\", "", NULL};
+    const char *missing_argv[] = {"this-program-does-not-exist-spotic", NULL};
+    const char *no_program[] = {NULL};
+    int code = -1;
+    uint64_t started;
+
+    /* Exit code propagation and merged stdout+stderr capture. */
+    CHECK(platform_exec_sync(echo_argv, NULL, 10000U, &code, capture, sizeof(capture)) == 0);
+    CHECK(code == 7);
+    CHECK(strstr(capture, "hello-out") != NULL && strstr(capture, "hello-err") != NULL);
+
+    /* Capture is optional and always truncated + terminated. */
+    code = -1;
+    CHECK(platform_exec_sync(echo_argv, NULL, 10000U, &code, NULL, 0U) == 0 && code == 7);
+    CHECK(platform_exec_sync(echo_argv, NULL, 10000U, &code, tiny, sizeof(tiny)) == 0);
+    CHECK(strlen(tiny) == sizeof(tiny) - 1U);
+
+    /* stdin delivery. */
+    CHECK(platform_exec_sync(cat_argv, "secret-line\n", 10000U, &code, capture, sizeof(capture)) == 0);
+    CHECK(code == 0 && strstr(capture, "got:secret-line") != NULL);
+
+    /* Arguments with spaces, quotes, trailing backslashes and empty strings survive intact. */
+    CHECK(platform_exec_sync(args_argv, NULL, 10000U, &code, capture, sizeof(capture)) == 0);
+    CHECK(code == 0);
+    CHECK_STR(capture, "[plain][with space][q\"uote][trail\\][]");
+
+    /* Timeout kills the child and reports failure promptly. */
+    started = platform_now_ms();
+    CHECK(platform_exec_sync(sleep_argv, NULL, 300U, &code, capture, sizeof(capture)) == -1);
+    CHECK(platform_now_ms() - started < 15000U);
+
+    /* Spawn failures and bad arguments. */
+    CHECK(platform_exec_sync(missing_argv, NULL, 2000U, &code, capture, sizeof(capture)) == -1);
+    CHECK(platform_exec_sync(no_program, NULL, 2000U, &code, NULL, 0U) == -1);
+    CHECK(platform_exec_sync(NULL, NULL, 2000U, &code, NULL, 0U) == -1);
+    CHECK(platform_exec_sync(echo_argv, NULL, 2000U, NULL, NULL, 0U) == -1);
+}
+
+static void test_platform_children(void)
+{
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    char dir[SPOTIC_PATH_CAP];
+    char log_path[SPOTIC_PATH_CAP];
+    char buf[64];
+    size_t len = 0U;
+    const char *sleep_argv[] = {g_self_path, "--child-sleep", NULL};
+    const char *exit_argv[] = {g_self_path, "--child-exit3", NULL};
+    const char *missing_argv[] = {"this-program-does-not-exist-spotic", NULL};
+    spotic_child_t child;
+    int code = -1;
+    int polled = 0;
+    unsigned attempts;
+
+    CHECK(platform_path_join(dir, sizeof(dir), root, "children") == 0);
+    CHECK(platform_path_join(log_path, sizeof(log_path), dir, "child.log") == 0);
+    CHECK(platform_ensure_dir(dir) == 0);
+
+    /* A child that exits: poll reports the code once, output lands in the log. */
+    CHECK(platform_spawn_child(exit_argv, log_path, false, &child) == 0);
+    CHECK(child.pid != SPOTIC_INVALID_PID);
+    for (attempts = 0U; attempts < 200U && polled == 0; ++attempts) {
+        polled = platform_child_poll(&child, &code);
+        if (polled == 0) {
+            platform_sleep_ms(25U);
+        }
+    }
+    CHECK(polled == 1 && code == 3);
+    CHECK(child.pid == SPOTIC_INVALID_PID);
+    CHECK(platform_child_poll(&child, &code) == -1); /* already reaped */
+    CHECK(platform_read_file(log_path, buf, sizeof(buf) - 1U, &len) == 0);
+    buf[len] = '\0';
+    CHECK(strstr(buf, "child-log-line") != NULL);
+    platform_child_terminate_and_close(&child, 100U); /* no-op on a reaped child */
+
+    /* A long-running child can be terminated (supervised and detached flavours). */
+    CHECK(platform_spawn_child(sleep_argv, log_path, true, &child) == 0);
+    CHECK(platform_child_poll(&child, &code) == 0); /* still running */
+    platform_child_terminate_and_close(&child, 500U);
+    CHECK(child.pid == SPOTIC_INVALID_PID);
+
+    CHECK(platform_spawn_child(sleep_argv, log_path, false, &child) == 0);
+    CHECK(child.pid != SPOTIC_INVALID_PID);
+#if defined(_WIN32) || defined(__linux__)
+    {
+        /* The pid guard: a live process is only "soloist" when its image says so. */
+        const spotic_pid_t pid = child.pid;
+
+        CHECK(platform_pid_is_soloist(pid, "test_c_units"));
+        CHECK(platform_pid_is_soloist(pid, "TEST_C_UNITS")); /* case-insensitive */
+        CHECK(!platform_pid_is_soloist(pid, "soloist"));
+        CHECK(platform_pid_stop(pid, 2000U) == 0);
+        CHECK(!platform_pid_is_soloist(pid, "test_c_units")); /* gone */
+    }
+#endif
+    platform_child_terminate_and_close(&child, 100U);
+
+    /* Spawn failures. */
+    CHECK(platform_spawn_child(missing_argv, log_path, false, &child) == -1);
+    CHECK(platform_spawn_child(NULL, log_path, false, &child) == -1);
+    CHECK(platform_spawn_child(sleep_argv, NULL, false, &child) == -1);
+    CHECK(platform_spawn_child(sleep_argv, log_path, false, NULL) == -1);
+    CHECK(platform_child_poll(NULL, &code) == -1);
+    platform_child_terminate_and_close(NULL, 10U); /* must not crash */
+    platform_child_detach(NULL);
+
+    /* pid guard argument checks and our own process. */
+    CHECK(platform_pid_is_soloist(current_pid(), "test_c_units"));
+    CHECK(!platform_pid_is_soloist(current_pid(), ""));
+    CHECK(!platform_pid_is_soloist(current_pid(), NULL));
+    CHECK(!platform_pid_is_soloist(SPOTIC_INVALID_PID, "test_c_units"));
+    CHECK(platform_pid_stop(SPOTIC_INVALID_PID, 100U) == -1);
+
+    CHECK(!platform_stop_requested());
+    (void)platform_remove_dir_recursive(dir);
+}
+
+typedef struct {
+    spotic_pid_t wanted;
+    bool found;
+    char image[SPOTIC_PATH_CAP];
+    unsigned visited;
+} proc_search_t;
+
+static int find_process(spotic_pid_t pid, const char *image_path, void *ctx)
+{
+    proc_search_t *search = (proc_search_t *)ctx;
+
+    ++search->visited;
+    CHECK(pid != current_pid()); /* the caller is never listed */
+    if (pid == search->wanted) {
+        search->found = true;
+        (void)snprintf(search->image, sizeof(search->image), "%s", image_path);
+    }
+    return 0;
+}
+
+static void test_platform_list_processes_and_paths(void)
+{
+    const char *sleep_argv[] = {g_self_path, "--child-sleep", NULL};
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    char log_path[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    spotic_child_t child;
+    proc_search_t search;
+
+    CHECK(platform_path_join(dir, sizeof(dir), root, "procs") == 0);
+    CHECK(platform_path_join(log_path, sizeof(log_path), dir, "child.log") == 0);
+    CHECK(platform_ensure_dir(dir) == 0);
+
+    /* Argument checks. */
+    CHECK(platform_list_processes(NULL, find_process, &search) == -1);
+    CHECK(platform_list_processes("", find_process, &search) == -1);
+    CHECK(platform_list_processes("x", NULL, &search) == -1);
+
+#if defined(_WIN32) || defined(__linux__) || defined(__APPLE__)
+    CHECK(platform_spawn_child(sleep_argv, log_path, false, &child) == 0);
+    memset(&search, 0, sizeof(search));
+    search.wanted = child.pid;
+    CHECK(platform_list_processes("test_c_units", find_process, &search) == 0);
+    CHECK(search.found);
+    CHECK(platform_same_file_path(search.image, g_self_path)); /* the running image is our binary */
+    platform_child_terminate_and_close(&child, 500U);
+
+    /* A terminated process disappears from the list. */
+    memset(&search, 0, sizeof(search));
+    search.wanted = SPOTIC_INVALID_PID;
+    CHECK(platform_list_processes("no-such-process-name-spotic", find_process, &search) == 0);
+    CHECK(search.visited == 0U);
+#else
+    (void)sleep_argv;
+    (void)child;
+#endif
+
+    /* Path comparison: normalization, relative vs absolute, never-matching cases. */
+    CHECK(platform_same_file_path(g_self_path, g_self_path));
+    CHECK(!platform_same_file_path(g_self_path, log_path));
+    CHECK(!platform_same_file_path(g_self_path, "no/such/file.exe"));
+    CHECK(!platform_same_file_path("no/such/file.exe", "no/such/file.exe")); /* unresolvable: no match */
+    CHECK(!platform_same_file_path(NULL, g_self_path));
+    CHECK(!platform_same_file_path(g_self_path, NULL));
+    CHECK(!platform_same_file_path("", g_self_path));
+#if defined(_WIN32)
+    {
+        char swapped[SPOTIC_PATH_CAP];
+        size_t i;
+
+        (void)snprintf(swapped, sizeof(swapped), "%s", g_self_path);
+        for (i = 0U; swapped[i] != '\0'; ++i) {
+            swapped[i] = (swapped[i] == '\\') ? '/' : (char)toupper((unsigned char)swapped[i]);
+        }
+        CHECK(platform_same_file_path(swapped, g_self_path)); /* slashes and letter case are irrelevant */
+    }
+#endif
+    (void)platform_remove_dir_recursive(dir);
+}
+
 /* ------------------------------------------------------------------- main */
 
-int main(void)
+int main(int argc, char **argv)
 {
+    const int child_rc = child_main(argc, argv);
+
+    if (child_rc >= 0) {
+        return child_rc; /* re-executed as a helper program by the process tests */
+    }
+    g_self_path = argv[0];
+
     test_uri_valid();
     test_uri_invalid();
     test_uri_length_limits();
@@ -728,6 +1332,7 @@ int main(void)
     test_event_command_result_and_error();
     test_event_error_message_truncated();
     test_event_other_and_invalid();
+    test_event_playback_state();
     test_event_deep_nesting();
 
     test_accept_key_vectors();
@@ -742,6 +1347,16 @@ int main(void)
     test_platform_clock_and_close();
     test_platform_connect_rejects_bad_arguments();
     test_platform_files_and_dirs();
+
+    test_endpoint_helpers();
+    test_endpoint_files();
+    test_soloist_install_helpers();
+    test_platform_paths_and_zero();
+    test_platform_fs_helpers();
+    test_platform_system_tool_path();
+    test_platform_exec_sync();
+    test_platform_children();
+    test_platform_list_processes_and_paths();
 
     if (g_failures == 0U) {
         printf("OK: %u checks passed\n", g_checks);

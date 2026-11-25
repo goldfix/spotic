@@ -32,6 +32,7 @@
 
 #else /* POSIX */
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
@@ -549,4 +550,296 @@ int platform_ensure_dir(const char *path)
     rc = spotic_mkdir_one(work);
     free(work);
     return rc;
+}
+
+/* ------------------------------------------------------------ path / files */
+
+int platform_path_join(char *out, size_t cap, const char *base, const char *name)
+{
+    size_t base_len;
+    int written;
+
+    if (out == NULL || cap == 0U || base == NULL || name == NULL) {
+        return -1;
+    }
+    base_len = strlen(base);
+    if (base_len == 0U) {
+        return -1;
+    }
+    if (base[base_len - 1U] == '/' || base[base_len - 1U] == '\\') {
+        written = snprintf(out, cap, "%s%s", base, name);
+    } else {
+        written = snprintf(out, cap, "%s%c%s", base, SPOTIC_PATH_SEP, name);
+    }
+    return (written > 0 && (size_t)written < cap) ? 0 : -1;
+}
+
+void platform_sleep_ms(uint32_t ms)
+{
+#if defined(_WIN32)
+    Sleep((DWORD)ms);
+#else
+    struct timespec request;
+
+    request.tv_sec = (time_t)(ms / 1000U);
+    request.tv_nsec = (long)(ms % 1000U) * 1000000L;
+    /* An early return on EINTR is fine: every caller polls in a loop. */
+    (void)nanosleep(&request, NULL);
+#endif
+}
+
+void platform_secure_zero(void *buf, size_t len)
+{
+    /* Writing through a volatile pointer stops the compiler from treating the
+     * stores as dead (the buffer is usually never read again). */
+    volatile unsigned char *p = (volatile unsigned char *)buf;
+
+    if (p == NULL) {
+        return;
+    }
+    while (len-- > 0U) {
+        *p++ = 0U;
+    }
+}
+
+bool platform_file_exists(const char *path)
+{
+    if (path == NULL || path[0] == '\0') {
+        return false;
+    }
+#if defined(_WIN32)
+    {
+        const DWORD attributes = GetFileAttributesA(path);
+
+        return attributes != INVALID_FILE_ATTRIBUTES &&
+               (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0U;
+    }
+#else
+    {
+        struct stat info;
+
+        return stat(path, &info) == 0 && S_ISREG(info.st_mode);
+    }
+#endif
+}
+
+int platform_remove_file(const char *path)
+{
+    if (path == NULL || path[0] == '\0') {
+        return -1;
+    }
+#if defined(_WIN32)
+    if (DeleteFileA(path) != 0) {
+        return 0;
+    }
+    {
+        DWORD error = GetLastError();
+
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            return 0;
+        }
+        if (error == ERROR_ACCESS_DENIED) {
+            /* A read-only attribute (e.g. from an extracted archive) blocks DeleteFile. */
+            (void)SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
+            if (DeleteFileA(path) != 0) {
+                return 0;
+            }
+        }
+    }
+    return -1;
+#else
+    if (unlink(path) == 0 || errno == ENOENT) {
+        return 0;
+    }
+    return -1;
+#endif
+}
+
+int platform_list_dir(const char *dir, platform_dir_visit_fn fn, void *ctx)
+{
+    if (dir == NULL || dir[0] == '\0' || fn == NULL) {
+        return -1;
+    }
+#if defined(_WIN32)
+    {
+        char pattern[1024];
+        WIN32_FIND_DATAA entry;
+        HANDLE find;
+
+        if (platform_path_join(pattern, sizeof(pattern), dir, "*") != 0) {
+            return -1;
+        }
+        find = FindFirstFileA(pattern, &entry);
+        if (find == INVALID_HANDLE_VALUE) {
+            const DWORD error = GetLastError();
+
+            return (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) ? 1 : -1;
+        }
+        do {
+            platform_entry_kind_t kind = PLATFORM_ENTRY_FILE;
+
+            if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0) {
+                continue;
+            }
+            if ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0U) {
+                kind = PLATFORM_ENTRY_LINK;
+            } else if ((entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0U) {
+                kind = PLATFORM_ENTRY_DIR;
+            }
+            if (fn(entry.cFileName, kind, ctx) != 0) {
+                break;
+            }
+        } while (FindNextFileA(find, &entry) != 0);
+        (void)FindClose(find);
+        return 0;
+    }
+#else
+    {
+        DIR *handle = opendir(dir);
+        struct dirent *entry = NULL;
+
+        if (handle == NULL) {
+            return (errno == ENOENT) ? 1 : -1;
+        }
+        while ((entry = readdir(handle)) != NULL) {
+            platform_entry_kind_t kind = PLATFORM_ENTRY_FILE;
+            char child[1024];
+            struct stat info;
+
+            if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
+                continue;
+            }
+            /* d_type is not available everywhere; lstat never follows links. */
+            if (platform_path_join(child, sizeof(child), dir, entry->d_name) != 0 ||
+                lstat(child, &info) != 0) {
+                continue;
+            }
+            if (S_ISLNK(info.st_mode)) {
+                kind = PLATFORM_ENTRY_LINK;
+            } else if (S_ISDIR(info.st_mode)) {
+                kind = PLATFORM_ENTRY_DIR;
+            }
+            if (fn(entry->d_name, kind, ctx) != 0) {
+                break;
+            }
+        }
+        (void)closedir(handle);
+        return 0;
+    }
+#endif
+}
+
+/* Deep enough for any archive Soloist ships, shallow enough to bound the stack. */
+#define SPOTIC_RMTREE_MAX_DEPTH 16U
+
+typedef struct {
+    const char *dir;
+    unsigned depth;
+    bool failed;
+} spotic_rmtree_ctx_t;
+
+static int spotic_rmtree(const char *dir, unsigned depth);
+
+static int spotic_rmtree_visit(const char *name, platform_entry_kind_t kind, void *ctx)
+{
+    spotic_rmtree_ctx_t *state = (spotic_rmtree_ctx_t *)ctx;
+    char child[1024];
+
+    if (platform_path_join(child, sizeof(child), state->dir, name) != 0) {
+        state->failed = true;
+        return 0;
+    }
+    if (kind == PLATFORM_ENTRY_DIR) {
+        if (spotic_rmtree(child, state->depth + 1U) != 0) {
+            state->failed = true;
+        }
+    } else if (platform_remove_file(child) != 0) {
+#if defined(_WIN32)
+        /* A directory symlink / junction is removed with RemoveDirectory. */
+        if (kind != PLATFORM_ENTRY_LINK || RemoveDirectoryA(child) == 0) {
+            state->failed = true;
+        }
+#else
+        state->failed = true;
+#endif
+    }
+    return 0;
+}
+
+static int spotic_rmtree(const char *dir, unsigned depth)
+{
+    spotic_rmtree_ctx_t state;
+    int rc;
+
+    if (depth > SPOTIC_RMTREE_MAX_DEPTH) {
+        return -1;
+    }
+    state.dir = dir;
+    state.depth = depth;
+    state.failed = false;
+    rc = platform_list_dir(dir, spotic_rmtree_visit, &state);
+    if (rc == 1) {
+        return 0;
+    }
+    if (rc != 0 || state.failed) {
+        return -1;
+    }
+#if defined(_WIN32)
+    if (RemoveDirectoryA(dir) == 0 && GetLastError() != ERROR_FILE_NOT_FOUND) {
+        return -1;
+    }
+    return 0;
+#else
+    return (rmdir(dir) == 0 || errno == ENOENT) ? 0 : -1;
+#endif
+}
+
+int platform_remove_dir_recursive(const char *dir_path)
+{
+    if (dir_path == NULL || dir_path[0] == '\0') {
+        return -1;
+    }
+    return spotic_rmtree(dir_path, 0U);
+}
+
+int platform_install_executable(const char *src_path, const char *dst_path)
+{
+    if (src_path == NULL || dst_path == NULL) {
+        return -1;
+    }
+#if defined(_WIN32)
+    return (MoveFileExA(src_path, dst_path, MOVEFILE_REPLACE_EXISTING) != 0) ? 0 : -1;
+#else
+    /* chmod first: the destination must never be visible without the x bit. */
+    if (chmod(src_path, 0755) != 0) {
+        return -1;
+    }
+    return (rename(src_path, dst_path) == 0) ? 0 : -1;
+#endif
+}
+
+int platform_system_tool_path(const char *tool, char *out, size_t cap)
+{
+    if (tool == NULL || tool[0] == '\0' || out == NULL || cap == 0U) {
+        return -1;
+    }
+#if defined(_WIN32)
+    {
+        char system_dir[MAX_PATH];
+        const UINT length = GetSystemDirectoryA(system_dir, (UINT)sizeof(system_dir));
+        int written;
+
+        if (length == 0U || length >= (UINT)sizeof(system_dir)) {
+            return -1;
+        }
+        written = snprintf(out, cap, "%s\\%s.exe", system_dir, tool);
+        return (written > 0 && (size_t)written < cap) ? 0 : -1;
+    }
+#else
+    if (strlen(tool) >= cap) {
+        return -1;
+    }
+    memcpy(out, tool, strlen(tool) + 1U);
+    return 0;
+#endif
 }

@@ -9,6 +9,11 @@ standalone:
 Standalone mode prints one JSON line with the bound endpoint, then serves until
 interrupted.
 
+Executable emulation: when ``MOCK_SOLOIST_EMULATE=1`` the script behaves like the real
+``soloist`` binary (``--version``, ``setup-api-key``, daemon flags ``-n -D -C -v -w -i``).
+``tests/mock_soloist_launcher.c`` sets that variable; see ``emulate_soloist`` for the
+``MOCK_SOLOIST_*`` environment knobs.
+
 Two orthogonal knobs configure the behaviour:
 
 * ``mode`` - what Soloist *state* is simulated (authenticated / not / erroring).
@@ -26,6 +31,7 @@ import contextlib
 import hashlib
 import json
 import os
+import signal
 import struct
 import sys
 from collections.abc import Sequence
@@ -121,7 +127,9 @@ class MockSoloist:
     error_message: str | None = None
     device_name: str = "spotic-mock"
     addr: str = "127.0.0.1"
+    bind_port: int = 0
     port: int = 0
+    playback_status: str = "paused"
     connections: int = 0
     received: list[dict[str, Any]] = field(default_factory=list)
     protocol_errors: list[str] = field(default_factory=list)
@@ -139,7 +147,7 @@ class MockSoloist:
 
     async def start(self) -> None:
         """Bind to an ephemeral port and start serving."""
-        self._server = await asyncio.start_server(self._handle_client, self.addr, 0)
+        self._server = await asyncio.start_server(self._handle_client, self.addr, self.bind_port)
         sockets = self._server.sockets
         if not sockets:
             msg = "mock Soloist failed to bind a socket"
@@ -244,7 +252,7 @@ class MockSoloist:
         elif self.quirk == QUIRK_OVERSIZED_FRAME:
             await self._send_raw_text(writer, padded_event("playback_state", MAX_FRAME_BYTES + 1))
         else:
-            await self._send_event(writer, {"type": "playback_state", "status": "paused", "is_active": True})
+            await self._send_event(writer, {"type": "playback_state", "status": self.playback_status, "is_active": True})
 
     async def _serve_frames(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while True:
@@ -331,6 +339,14 @@ class MockSoloist:
         await self._answer_command(writer, command)
 
     async def _answer_command(self, writer: asyncio.StreamWriter, command: object) -> None:
+        if command == "get_state":  # query command: answered by playback_state, no command_result
+            snapshot = {"type": "playback_state", "status": self.playback_status, "is_active": True}
+            await self._send_event(writer, snapshot)
+            return
+        if command == "play":
+            self.playback_status = "playing"
+        elif command == "pause":
+            self.playback_status = "paused"
         if self.quirk == QUIRK_EVENT_FLOOD:
             for index in range(100):
                 await self._send_event(writer, {"type": "position_sync", "position": {"position_ms": index}})
@@ -402,8 +418,127 @@ async def _amain(args: argparse.Namespace) -> int:
     return 0
 
 
+# ---------------------------------------------------------------- executable emulation
+
+
+def _write_json(path: Path, value: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(value), encoding="utf-8")
+
+
+def _option_value(argv: Sequence[str], *names: str) -> str | None:
+    for index, arg in enumerate(argv[:-1]):
+        if arg in names:
+            return argv[index + 1]
+    return None
+
+
+def _emulate_setup_key(argv: Sequence[str]) -> int:
+    """`soloist setup-api-key [--data-dir D]`: read the key from stdin and store it."""
+    data_dir = Path(_option_value(argv, "--data-dir", "-D") or "mock-soloist-data")
+    key = sys.stdin.readline().strip()
+    _write_json(data_dir / "credentials" / "setup_args.json", list(sys.argv))
+    if not key:
+        print("error: empty API key", file=sys.stderr)
+        return 1
+    if os.environ.get("MOCK_SOLOIST_SETUP_FAIL") == "1":
+        if os.environ.get("MOCK_SOLOIST_ECHO_KEY") == "1":
+            print(f"rejected key {key}", file=sys.stderr)  # hostile tool echoing the secret
+        else:
+            print("error: cannot store the key", file=sys.stderr)
+        return 1
+    (data_dir / "credentials").mkdir(parents=True, exist_ok=True)
+    (data_dir / "credentials" / "api_key").write_text(key, encoding="utf-8")
+    print("API key saved.")
+    return 0
+
+
+async def _run_daemon(data_dir: Path, bind_host: str, bind_port: int) -> int:
+    environ = os.environ
+    server = MockSoloist(
+        mode=environ.get("MOCK_SOLOIST_MODE", MODE_NORMAL),
+        quirk=environ.get("MOCK_SOLOIST_QUIRK", QUIRK_NONE),
+        addr=bind_host,
+        bind_port=bind_port,
+    )
+    stop_event = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def request_stop(*_: object) -> None:
+        loop.call_soon_threadsafe(stop_event.set)
+
+    for name in ("SIGTERM", "SIGINT", "SIGBREAK"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), request_stop)
+
+    await server.start()
+    record_file = data_dir / "pid.record"
+    record_file.write_text(str(environ.get("MOCK_SOLOIST_PID") or os.getpid()), encoding="utf-8")  # survives cleanup
+    pid_file = data_dir / "soloist.pid"
+    pid_file.write_text(f"{environ.get('MOCK_SOLOIST_PID') or os.getpid()}" + chr(10), encoding="utf-8")
+    await asyncio.sleep(int(environ.get("MOCK_SOLOIST_START_DELAY_MS", "0")) / 1000)
+    if environ.get("MOCK_SOLOIST_HANG") != "1":  # HANG: never publish the endpoint
+        server.data_dir = data_dir
+        server.write_discovery_files()
+    print(f"mock soloist ready on {server.addr}:{server.port}", flush=True)
+    try:
+        await stop_event.wait()
+    finally:
+        await server.stop()
+        for name in ("soloist.pid", "ws.addr", "ws.port"):
+            (data_dir / name).unlink(missing_ok=True)
+    print("mock soloist stopped", flush=True)
+    return 0
+
+
+def _emulate_daemon(argv: Sequence[str]) -> int:
+    environ = os.environ
+    data_dir = Path(_option_value(argv, "-D", "--data-dir") or "mock-soloist-data")
+    _write_json(data_dir / "daemon_args.json", list(sys.argv))
+    if environ.get("MOCK_SOLOIST_EXPIRED_AT_START") == "1":
+        print("build expired", file=sys.stderr, flush=True)
+        return 10
+    if environ.get("MOCK_SOLOIST_EXIT_CODE"):
+        print("simulated startup failure", file=sys.stderr, flush=True)
+        return int(environ["MOCK_SOLOIST_EXIT_CODE"])
+    if _option_value(argv, "-k", "--api-key") is None and not (data_dir / "credentials" / "api_key").exists():
+        print("error: API key setup is incomplete", file=sys.stderr, flush=True)
+        return 1
+    ws_endpoint = _option_value(argv, "-w", "--ws")
+    if ws_endpoint is None:
+        print("error: the mock only supports --ws", file=sys.stderr, flush=True)
+        return 1
+    host, _, port = ws_endpoint.rpartition(":")
+    try:
+        return asyncio.run(_run_daemon(data_dir, host, int(port)))
+    except KeyboardInterrupt:
+        return 0
+
+
+def emulate_soloist(argv: Sequence[str]) -> int:
+    """Behave like the real ``soloist`` executable (selected by ``MOCK_SOLOIST_EMULATE=1``).
+
+    Environment knobs: ``MOCK_SOLOIST_EXPIRED`` (``--version`` exits 10),
+    ``MOCK_SOLOIST_EXPIRED_AT_START`` (daemon exits 10), ``MOCK_SOLOIST_EXIT_CODE`` (daemon
+    exits at once), ``MOCK_SOLOIST_HANG`` (never publish ws.addr/ws.port),
+    ``MOCK_SOLOIST_START_DELAY_MS``, ``MOCK_SOLOIST_MODE``, ``MOCK_SOLOIST_QUIRK``,
+    ``MOCK_SOLOIST_SETUP_FAIL`` / ``MOCK_SOLOIST_ECHO_KEY`` and ``MOCK_SOLOIST_PID``.
+    """
+    if "--version" in argv or "-V" in argv:
+        if os.environ.get("MOCK_SOLOIST_EXPIRED") == "1":
+            print("soloist: this build has expired", file=sys.stderr)
+            return 10
+        print("soloist 1.4.0-mock build 1 (20260101) (mock) (test/mock)")
+        return 0
+    if argv and argv[0] == "setup-api-key":
+        return _emulate_setup_key(argv[1:])
+    return _emulate_daemon(argv)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Entry point for standalone runs."""
+    if os.environ.get("MOCK_SOLOIST_EMULATE") == "1":
+        return emulate_soloist(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description="Mock Spotify Soloist WebSocket server")
     parser.add_argument("--mode", choices=(MODE_NORMAL, MODE_UNAUTHENTICATED, MODE_ERROR), default=MODE_NORMAL)
     parser.add_argument("--quirk", choices=ALL_QUIRKS, default=QUIRK_NONE)

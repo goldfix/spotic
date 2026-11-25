@@ -39,7 +39,7 @@ ignore = [
 ]
 
 [lint.per-file-ignores]
-"tests/*" = ["S101"]  # Allow asserts in test files
+"tests/*" = ["S101", "ASYNC240"]  # asserts; blocking pathlib calls in async tests are fine
 
 [lint.isort]
 known-first-party = ["test_py"]

@@ -90,6 +90,8 @@ const char *soloist_command_name(soloist_cmd_type_t cmd)
         return "play";
     case SOLOIST_CMD_PAUSE:
         return "pause";
+    case SOLOIST_CMD_GET_STATE:
+        return "get_state";
     default:
         return NULL;
     }
@@ -139,6 +141,10 @@ soloist_event_kind_t soloist_parse_event(const char *json, size_t len, soloist_e
         out->kind = SOLOIST_EVENT_COMMAND_RESULT;
         soloist_copy_bounded(out->command, sizeof(out->command),
                              soloist_json_string(root, "command"), true);
+    } else if (strcmp(type, "playback_state") == 0) {
+        out->kind = SOLOIST_EVENT_PLAYBACK_STATE;
+        soloist_copy_bounded(out->playback_status, sizeof(out->playback_status),
+                             soloist_json_string(root, "status"), true);
     } else if (strcmp(type, "error") == 0) {
         out->kind = SOLOIST_EVENT_ERROR;
         soloist_copy_bounded(out->message, sizeof(out->message),
@@ -236,5 +242,43 @@ int soloist_execute_command(spotic_ws_t *ws, soloist_cmd_type_t cmd,
         /* Asynchronous playback events are expected here: skip and keep waiting. */
     }
 
+    return SOLOIST_ERR_PROTOCOL;
+}
+
+int soloist_query_playback_status(spotic_ws_t *ws, char *out_status, size_t status_cap)
+{
+    char *payload = NULL;
+    unsigned int attempt;
+
+    if (out_status != NULL && status_cap > 0U) {
+        out_status[0] = '\0';
+    }
+    if (ws == NULL || out_status == NULL || status_cap == 0U) {
+        return SOLOIST_ERR_PROTOCOL;
+    }
+    payload = soloist_build_command_json(SOLOIST_CMD_GET_STATE, NULL);
+    if (payload == NULL) {
+        return SOLOIST_ERR_PROTOCOL;
+    }
+    if (ws_send_text(ws, payload, strlen(payload)) != 0) {
+        free(payload);
+        return SOLOIST_ERR_IO;
+    }
+    free(payload);
+
+    for (attempt = 0U; attempt < SOLOIST_MAX_PENDING_EVENTS; ++attempt) {
+        soloist_event_t event;
+
+        if (soloist_next_event(ws, &event) != SOLOIST_OK) {
+            return SOLOIST_ERR_IO;
+        }
+        if (event.kind == SOLOIST_EVENT_ERROR) {
+            return SOLOIST_ERR_SERVER;
+        }
+        if (event.kind == SOLOIST_EVENT_PLAYBACK_STATE) {
+            soloist_copy_bounded(out_status, status_cap, event.playback_status, false);
+            return SOLOIST_OK;
+        }
+    }
     return SOLOIST_ERR_PROTOCOL;
 }

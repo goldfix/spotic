@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import os
 import shutil
 import socket
 import sys
@@ -46,67 +45,10 @@ from mock_soloist import (
     QUIRK_WRONG_COMMAND_RESULT,
     MockSoloist,
 )
+from spotic_harness import HOME_DIR, run_spotic
 
-ROOT = Path(__file__).resolve().parents[1]
-BINARY_NAMES = ("spotic.exe", "spotic")
-# Isolated fake home so tests never touch the developer's real ~/.spotic.
-HOME_DIR = ROOT / "tmp" / "test-home"
 TRACK_URI = "spotify:track:4cOdK2wGLETKBW3PvgPWqT"
 IS_WINDOWS = sys.platform == "win32"
-
-
-def _locate_binary() -> Path:
-    override = os.environ.get("SPOTIC_BIN")
-    if override:
-        candidate = Path(override)
-        if candidate.is_file():
-            return candidate
-        pytest.fail(f"SPOTIC_BIN points to a missing file: {candidate}")
-
-    for build_dir in sorted((ROOT / "tmp").glob("build*")):
-        for name in BINARY_NAMES:
-            candidate = build_dir / name
-            if candidate.is_file():
-                return candidate
-    pytest.skip("spotic binary not found; build it first (see README build instructions)")
-
-
-SPOTIC_BIN = _locate_binary()
-
-
-def _clean_env(extra: dict[str, str] | None = None, remove: tuple[str, ...] = ()) -> dict[str, str]:
-    """Inherit the environment, drop SPOTIC_* and point HOME/USERPROFILE at an isolated dir."""
-    env = {key: value for key, value in os.environ.items() if not key.startswith("SPOTIC_")}
-    env["HOME"] = str(HOME_DIR)
-    env["USERPROFILE"] = str(HOME_DIR)
-    if extra:
-        env.update(extra)
-    for name in remove:
-        env.pop(name, None)
-    return env
-
-
-async def run_spotic(
-    *args: str,
-    env_extra: dict[str, str] | None = None,
-    env_remove: tuple[str, ...] = (),
-    limit_seconds: float = 20.0,
-) -> tuple[int, str, str]:
-    """Run the binary and return (exit_code, stdout, stderr)."""
-    process = await asyncio.create_subprocess_exec(
-        str(SPOTIC_BIN),
-        *args,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=_clean_env(env_extra, env_remove),
-    )
-    try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(), limit_seconds)
-    except TimeoutError:
-        process.kill()
-        await process.wait()
-        pytest.fail(f"spotic {args} did not terminate within {limit_seconds}s")
-    return process.returncode, stdout.decode(errors="replace"), stderr.decode(errors="replace")
 
 
 async def _with_mock(
@@ -217,6 +159,7 @@ async def test_unauthenticated_soloist_exits_3() -> None:
     assert code == 3
     assert "not logged in" in err.lower()
     assert "pair" in err.lower()
+    assert "Connect to a device" in err
     assert server.received == []  # no command is sent to an unauthenticated Soloist
 
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(spotic VERSION 0.1.0 LANGUAGES C)
+project(spotic VERSION 0.2.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -29,9 +29,13 @@ option(SPOTIC_ENABLE_SANITIZERS "Enable ASan/UBSan (GCC/Clang only)" ${SPOTIC_EN
 # ---------------------------------------------------------------------------
 set(SPOTIC_CORE_SOURCES
     src/platform.c
+    src/platform_proc.c
+    src/endpoint.c
     src/uri_parser.c
     src/ws_client.c
     src/soloist_proto.c
+    src/soloist_install.c
+    src/soloist_proc.c
 )
 
 # ---------------------------------------------------------------------------
@@ -68,6 +72,10 @@ target_link_libraries(spotic PRIVATE spotic_core)
 add_executable(test_c_units tests/test_c_units.c)
 target_link_libraries(test_c_units PRIVATE spotic_core)
 
+# Tiny native stand-in for the `soloist` executable used by the integration tests: it runs
+# tests/mock_soloist.py (see the file header). Not part of the product.
+add_executable(mock_soloist_launcher tests/mock_soloist_launcher.c)
+
 # ---------------------------------------------------------------------------
 # Compiler flags (AGENTS.md section 5). Third-party sources are exempted from
 # -Werror only where strictly necessary; first-party code stays warning-free.
@@ -78,7 +86,7 @@ if(MSVC)
     target_compile_definitions(spotic_core PUBLIC _CRT_SECURE_NO_WARNINGS _WINSOCK_DEPRECATED_NO_WARNINGS)
     target_compile_definitions(spotic_cjson PRIVATE _CRT_SECURE_NO_WARNINGS)
 
-    foreach(target spotic_core spotic test_c_units)
+    foreach(target spotic_core spotic test_c_units mock_soloist_launcher)
         target_compile_options(${target} PRIVATE /W4 /sdl /GS /guard:cf)
         if(SPOTIC_WARNINGS_AS_ERRORS)
             target_compile_options(${target} PRIVATE /WX)
@@ -113,7 +121,7 @@ else()
     if(SPOTIC_WARNINGS_AS_ERRORS)
         list(APPEND SPOTIC_WARNING_FLAGS -Werror)
     endif()
-    foreach(target spotic_core spotic test_c_units)
+    foreach(target spotic_core spotic test_c_units mock_soloist_launcher)
         target_compile_options(${target} PRIVATE ${SPOTIC_WARNING_FLAGS})
     endforeach()
 
@@ -124,7 +132,7 @@ endif()
 # add_compile_options() would silently skip every target created above it.
 # MSVC hardening (/GS, /guard:cf) is already handled in the block above.
 if(NOT MSVC)
-    foreach(target spotic_cjson spotic_core spotic test_c_units)
+    foreach(target spotic_cjson spotic_core spotic test_c_units mock_soloist_launcher)
         if(SPOTIC_ENABLE_SANITIZERS)
             target_compile_options(${target} PRIVATE -O1 -g3 -fno-omit-frame-pointer
                                    -fsanitize=address,undefined)

@@ -9,7 +9,8 @@ This document defines the architecture, coding standards, compiler flags, securi
 ### Development Phases
 
 1. **Phase 1 — CLI Prototype (Completed for Iteration 1):** Minimal command-line executable supporting `play <canonical_uri>` (resume when no URI is given), `stop`, `--help` and `--version`, communicating locally with **Spotify Soloist** via its WebSocket API. Web links are intentionally rejected in this iteration.
-2. **Phase 2 — Full TUI (Target):** Interactive terminal user interface featuring track search, play/pause, next/previous, track metadata (title, artist, duration, progress bar), short artist biography, shuffle, and repeat.
+2. **Phase 2 — Soloist Lifecycle & Provisioning (Iteration 2, in progress):** `spotic` downloads and installs the official Soloist binary (`soloist-download`), configures the API key through `soloist setup-api-key` over stdin (`soloist-key`), and manages the daemon (`soloist-start`, `soloist-stop`, `soloist-status`) or a supervised foreground session (`run`). Spec: `tmp/iteration_2_specification.md`.
+3. **Phase 3 — Full TUI (Target):** Interactive terminal user interface featuring track search, play/pause, next/previous, track metadata (title, artist, duration, progress bar), short artist biography, shuffle, and repeat.
 
 ### Target Platforms
 
@@ -24,7 +25,7 @@ The repository enforces a strict separation between the core application and sup
   * No C++ code or heavy external runtimes.
   * Dependencies kept to an absolute minimum: native OS sockets (POSIX / Winsock2) and single-file pure-C libraries (`cJSON`, tracked as a git submodule).
   * OS-specific differences must be completely isolated within a dedicated platform abstraction layer (`platform.h` / `platform.c`).
-  * **Process boundary:** `spotic` is a WebSocket client only. It must never start, stop, signal or supervise the Spotify Soloist process (no `CreateProcess`, `fork`, `exec`, `popen` or `system`). Soloist is user-managed; process integration is explicitly future scope (see `MEMORY.md` roadmap).
+  * **Process boundary (Iteration 2):** `spotic` manages the *local lifecycle* of the official `soloist` binary only: provisioning (`soloist-download`, `soloist-key`), background daemon (`soloist-start`, `soloist-stop`, `soloist-status`) and supervised foreground run (`run`). It stays pure C11 with no external C libraries: child processes are created exclusively through `platform.c` (`CreateProcessA` / `fork`+`execvp`) with explicit `argv[]` arrays, **never** through a shell (`system`, `popen`, `/bin/sh -c`, `cmd.exe /c`). The external tools `curl` and `tar` are invoked the same way. Outside `platform.c` no module may spawn or signal processes.
 * **Tooling, Testing, and Automation (`tests/`, helper scripts) — Python:**
   * Used as a *Swiss-army knife* for functional and integration tests, mock WebSocket/HTTP servers (to simulate Spotify Soloist and Spotify Web APIs offline), environment simulation, packaging scripts, and agent skills.
   * Environment managed exclusively via **`uv`** (`pyproject.toml`, `uv.lock`, `py_env.sh`) and linted/formatted with **`ruff`** (`ruff.toml`).
@@ -42,17 +43,26 @@ spotic/
 │   └── allowlist-gate.json
 ├── cJSON/                  # upstream cJSON clone (git submodule, built as spotic_cjson)
 ├── scripts/
-│   └── build.sh            # configure + build into tmp/build-{debug,release}
+│   ├── build.sh            # configure + build into tmp/build-{debug,release}
+│   └── check_posix.sh      # compile-only check of the Linux/macOS code paths (zig cc via uvx)
 ├── src/
-│   ├── main.c              # CLI parsing, endpoint discovery, exit codes, ~/.spotic provisioning
-│   ├── platform.h / platform.c
+│   ├── main.c              # CLI parsing, directory/endpoint resolution, dispatch
+│   ├── exit_codes.h        # exit codes 0-4 shared by every command
+│   ├── platform.h / platform.c   # sockets, CSPRNG, clock, files/directories, paths
+│   ├── platform_proc.c     # child processes, TTY secret input, termination signals (the only place that spawns/signals processes)
+│   ├── endpoint.h / endpoint.c   # ws.addr / ws.port parsing and validation
+│   ├── soloist_install.h / soloist_install.c  # binary check, download, API key
+│   ├── soloist_proc.h / soloist_proc.c        # daemon start/stop/status, supervised run
 │   ├── uri_parser.h / uri_parser.c
 │   ├── ws_client.h / ws_client.c
 │   └── soloist_proto.h / soloist_proto.c
 ├── tests/
 │   ├── test_c_units.c
 │   ├── mock_soloist.py
-│   └── test_cli_integration.py
+│   ├── mock_soloist_launcher.c   # tiny native `soloist` stand-in that runs the Python mock
+│   ├── spotic_harness.py   # shared helpers (binary lookup, run_spotic, process utilities)
+│   ├── test_cli_integration.py   # playback commands and WebSocket robustness
+│   └── test_soloist_lifecycle.py # download, key, daemon and run commands
 ├── tmp/                    # temporary workspace directory (git-ignored)
 │   └── soloist/            # local Soloist binary (e.g., soloist.exe) and third-party licenses
 ├── .env                    # Local environment variables and API keys (NEVER commit)
@@ -108,6 +118,7 @@ git submodule update --init --recursive   # una tantum: cJSON
 bash scripts/build.sh debug          # -> tmp/build-debug/spotic.exe
 bash scripts/build.sh release        # -> tmp/build-release/spotic.exe
 ./tmp/build-debug/test_c_units.exe   # unit test C
+bash scripts/check_posix.sh          # compila i rami POSIX (Linux/macOS) con zig cc, senza eseguirli
 python -B -m pytest tests/ -v         # end-to-end; -B evita __pycache__ fuori da tmp/
 uv run ruff check tests/
 uv run ruff format --check tests/
@@ -140,8 +151,9 @@ Windows specifiche: `.env` definisce `PATH`/`INCLUDE`/`LIB` con path in stile PO
 ### Test Strategy
 
 * **Unit (`tests/test_c_units.c`):** socket-free and dependency-free (`CHECK()` macro). Parsing must stay separable from I/O so it can be tested here (e.g. `soloist_parse_event()`). Filesystem scratch data goes under `tmp/` (or `$SPOTIC_TEST_TMPDIR`, set by CTest) and is removed afterwards.
-* **Integration (`tests/test_cli_integration.py`):** the real binary against `tests/mock_soloist.py`, with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`). Every spec item in section 7.3 of the iteration spec must map to at least one test.
+* **Integration (`tests/test_cli_integration.py`, `tests/test_soloist_lifecycle.py`):** the real binary against `tests/mock_soloist.py`, with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`) or a per-test `--spotic-dir` under `tmp/lifecycle`. Every spec item of the iteration specs (7.3 of Iteration 1, 7.2 of Iteration 2) must map to at least one test. Lifecycle tests run a mock `soloist` executable (`tests/mock_soloist_launcher.c` + `MOCK_SOLOIST_EMULATE=1`); never test against the user's real `~/.spotic` or a Soloist they are running.
 * **Wire-level behaviour is tested with mock "quirks"** (`--quirk`/`quirk=`): any new protocol rule in `ws_client.c` or `soloist_proto.c` (strictness, tolerance, limits) needs a matching quirk plus a test for the accepted *and* the rejected side.
+* Process-handling code (`platform_proc.c`) is tested through the unit binary re-running itself as the child program (`--child-*` modes), so no shell or external tool is needed.
 * Check a new test can fail: temporarily break the code under test and confirm the suite goes red (mutation spot-check).
 * Do not write counts of tests or checks in documentation; they go stale immediately.
 
@@ -205,6 +217,13 @@ In `CMakeLists.txt` sanitizer and hardening flags are attached **per target** (`
 3. **Integer Overflow Prevention:** Before computing buffer sizes (`count * size` or `header_len + payload_len`), validate against `SIZE_MAX` to prevent integer wraparound.
 4. **Format String Safety:** Never pass strings originating from user input, files, or network sockets as the format string argument to `printf`, `fprintf`, or `snprintf` (always use `"%s", str`).
 
+### Process Management and Secrets (Iteration 2)
+
+1. **Zero Shell Execution:** Never call `system()`, `popen()`, `/bin/sh -c` or `cmd.exe /c`. Every external program (`soloist`, `curl`, `tar`) is started with an explicit `argv[]` through `platform_exec_sync` / `platform_spawn_child`. On Windows the system tools are resolved to `%SystemRoot%\System32` so the current directory or a foreign `tar` on `PATH` is never picked up.
+2. **API Key Hygiene:** The key is only ever streamed over `stdin` to `soloist setup-api-key` (never `-k`, which is visible in the process list). It is never printed or logged, and its buffers are wiped with `platform_secure_zero()` right after use.
+3. **PID Reuse Safety:** Before signalling or killing the PID found in `soloist.pid`, `platform_pid_is_soloist()` must confirm that the process is alive and that its executable name contains `soloist`. The orphan sweep of `soloist-stop` (`platform_list_processes`) may only kill processes whose executable path is the managed `<spotic_dir>/soloist[.exe]` (`platform_same_file_path`, which resolves symlinks/junctions); every other process named `soloist` belongs to the user and is only reported. A reaped child handle is invalidated so it cannot be signalled twice.
+4. **Archive Extraction:** Extract only into `<spotic_dir>/tmp/extract`, install only the expected hard-coded file name, and delete `tmp/` afterwards. Download URLs must be `https://` (or `http://127.0.0.1:` / `http://localhost:` for tests) and are restricted with `curl --proto`.
+
 ### Network Security and Input Validation
 
 1. **Untrusted Input:** Treat all CLI arguments, environment variables, and incoming WebSocket/JSON messages as untrusted.
@@ -217,7 +236,7 @@ In `CMakeLists.txt` sanitizer and hardening flags are attached **per target** (`
 2. **Skill Usage:** Leverage the skills in `.agents/skills/` whenever applicable (`docs-mcp` for technical documentation lookup, `kroki-diagrams` for architectural diagrams, `memory-updater` for memory consistency).
 3. **Updating `MEMORY.md`:** Whenever key architectural decisions are made, new modules are added to `src/`, or interfaces change, update `MEMORY.md` and run the consistency verification script provided by the `memory-updater` skill.
 4. **Review checklist before declaring a change done:** consult `spotify_soloist` docs for any protocol assumption; look for unreachable/unused code and remove it; verify every untrusted input has a bound; re-read POSIX-only branches by hand when no POSIX toolchain is available (they are not compiled on Windows).
-5. **User preferences (durable):** reply in Italian and concisely; take technical documentation from the MCP server first and ask the user to index anything missing; never run git commands that change state (the user handles commits, staging, submodules); sanitizers and Soloist process management are explicitly deferred; do not print or log `.env` values.
+5. **User preferences (durable):** reply in Italian and concisely; take technical documentation from the MCP server first and ask the user to index anything missing; never run git commands that change state (the user handles commits, staging, submodules); sanitizers are explicitly deferred; Soloist process management is in scope since Iteration 2 (never touch the user's real `~/.spotic` or a Soloist they are running: use isolated `--spotic-dir` / `SPOTIC_HOME` under `tmp/`); do not print or log `.env` values.
 6. **Definition of Done (DoD):** A C code change is considered complete only when:
    * It compiles with zero warnings under the strict flags in Section 5 (MSVC: `/W4 /WX`, first-party targets only).
    * It passes all unit and simulated tests in `tests/` (`test_c_units` and `uv run pytest`).

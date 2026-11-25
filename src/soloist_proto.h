@@ -23,13 +23,17 @@
 /** Capacity of soloist_event_t::message, including the terminator. */
 #define SOLOIST_MESSAGE_CAP 256U
 
+/** Capacity of soloist_event_t::playback_status, including the terminator. */
+#define SOLOIST_STATUS_CAP 16U
+
 /** Maximum number of unrelated events tolerated while awaiting a reply. */
 #define SOLOIST_MAX_PENDING_EVENTS 64U
 
-/** Commands supported by Iteration 1. */
+/** Commands spotic can send. */
 typedef enum {
     SOLOIST_CMD_PLAY = 0,
-    SOLOIST_CMD_PAUSE = 1
+    SOLOIST_CMD_PAUSE = 1,
+    SOLOIST_CMD_GET_STATE = 2 /**< Query: answered by `playback_state`, no `command_result`. */
 } soloist_cmd_type_t;
 
 /** Result codes shared by the protocol helpers (negative values are errors). */
@@ -50,10 +54,11 @@ typedef struct {
 /** Classification of a single server event (see soloist_parse_event()). */
 typedef enum {
     SOLOIST_EVENT_INVALID = 0,   /**< Not a JSON object with a string `type`, or a malformed known event. */
-    SOLOIST_EVENT_OTHER,         /**< Well-formed event that spotic does not act on (playback_state, ...). */
+    SOLOIST_EVENT_OTHER,         /**< Well-formed event that spotic does not act on (track_changed, ...). */
     SOLOIST_EVENT_AUTH_STATE,    /**< `auth_state`; see soloist_event_t::auth. */
     SOLOIST_EVENT_COMMAND_RESULT,/**< `command_result`; see soloist_event_t::command. */
-    SOLOIST_EVENT_ERROR          /**< `error`; see soloist_event_t::message. */
+    SOLOIST_EVENT_ERROR,         /**< `error`; see soloist_event_t::message. */
+    SOLOIST_EVENT_PLAYBACK_STATE /**< `playback_state`; see soloist_event_t::playback_status. */
 } soloist_event_kind_t;
 
 /** Parsed view of one server event. Only the field matching `kind` is meaningful. */
@@ -62,6 +67,7 @@ typedef struct {
     soloist_auth_state_t auth;
     char command[SOLOIST_COMMAND_NAME_CAP];
     char message[SOLOIST_MESSAGE_CAP];
+    char playback_status[SOLOIST_STATUS_CAP]; /**< idle/playing/paused/buffering, empty when absent. */
 } soloist_event_t;
 
 /**
@@ -116,6 +122,22 @@ const char *soloist_command_name(soloist_cmd_type_t cmd);
  *         within SOLOIST_MAX_PENDING_EVENTS frames.
  */
 int soloist_wait_auth_state(spotic_ws_t *ws, soloist_auth_state_t *out_auth);
+
+/**
+ * @brief Asks Soloist for a playback snapshot and extracts its `status` string.
+ *
+ * Sends `get_state` and waits for the `playback_state` reply, ignoring unrelated
+ * events (up to SOLOIST_MAX_PENDING_EVENTS frames). Requires a logged-in session.
+ *
+ * @param ws Connected and authenticated WebSocket session.
+ * @param out_status Caller buffer receiving the sanitized status ("playing", ...);
+ *                   empty when the snapshot carries none.
+ * @param status_cap Capacity of `out_status` (use SOLOIST_STATUS_CAP).
+ * @return SOLOIST_OK, SOLOIST_ERR_SERVER when Soloist answered with `error`,
+ *         SOLOIST_ERR_IO on socket failure/timeout, SOLOIST_ERR_PROTOCOL when no
+ *         snapshot arrived within the frame budget.
+ */
+int soloist_query_playback_status(spotic_ws_t *ws, char *out_status, size_t status_cap);
 
 /**
  * @brief Sends a command and waits for the matching `command_result` or `error`.
