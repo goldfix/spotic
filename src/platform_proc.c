@@ -481,6 +481,59 @@ cleanup:
     return rc;
 }
 
+/* Soloist starts helper copies of itself (e.g. its crashpad handler). TerminateProcess
+ * does not reach them and, while they wind down after the parent is gone, they look like
+ * orphans to `soloist-stop`: they are stopped first, as part of the daemon. Parent ids are
+ * reused on Windows, so only processes created after the parent and running the very same
+ * image count as its helpers. */
+static void spotic_win_stop_helpers(HANDLE parent, DWORD parent_pid)
+{
+    char parent_image[1024];
+    DWORD parent_size = (DWORD)sizeof(parent_image);
+    FILETIME parent_created;
+    FILETIME unused_exit;
+    FILETIME unused_kernel;
+    FILETIME unused_user;
+    PROCESSENTRY32 entry;
+    HANDLE snapshot;
+    BOOL more;
+
+    if (QueryFullProcessImageNameA(parent, 0U, parent_image, &parent_size) == 0 ||
+        GetProcessTimes(parent, &parent_created, &unused_exit, &unused_kernel, &unused_user) == 0) {
+        return;
+    }
+    snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0U);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    memset(&entry, 0, sizeof(entry));
+    entry.dwSize = (DWORD)sizeof(entry);
+    for (more = Process32First(snapshot, &entry); more != 0; more = Process32Next(snapshot, &entry)) {
+        char image[1024];
+        DWORD size = (DWORD)sizeof(image);
+        FILETIME created;
+        HANDLE helper;
+
+        if (entry.th32ParentProcessID != parent_pid || entry.th32ProcessID == parent_pid) {
+            continue;
+        }
+        helper = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                             FALSE, entry.th32ProcessID);
+        if (helper == NULL) {
+            continue;
+        }
+        if (GetProcessTimes(helper, &created, &unused_exit, &unused_kernel, &unused_user) != 0 &&
+            CompareFileTime(&created, &parent_created) >= 0 &&
+            QueryFullProcessImageNameA(helper, 0U, image, &size) != 0 &&
+            _stricmp(image, parent_image) == 0) {
+            (void)TerminateProcess(helper, 1U);
+            (void)WaitForSingleObject(helper, 2000U);
+        }
+        (void)CloseHandle(helper);
+    }
+    (void)CloseHandle(snapshot);
+}
+
 int platform_child_poll(spotic_child_t *child, int *out_exit_code)
 {
     DWORD code = 0U;
@@ -525,6 +578,7 @@ void platform_child_terminate_and_close(spotic_child_t *child, uint32_t grace_ms
             exited = (WaitForSingleObject(child->process_handle, grace_ms) == WAIT_OBJECT_0);
         }
         if (!exited) {
+            spotic_win_stop_helpers(child->process_handle, child->pid);
             (void)TerminateProcess(child->process_handle, 1U);
             (void)WaitForSingleObject(child->process_handle, 2000U);
         }
@@ -536,7 +590,7 @@ void platform_child_terminate_and_close(spotic_child_t *child, uint32_t grace_ms
 bool platform_pid_is_soloist(spotic_pid_t pid, const char *expected_name)
 {
     HANDLE process;
-    char image[MAX_PATH];
+    char image[1024];
     DWORD size = (DWORD)sizeof(image);
     bool match = false;
 
@@ -564,10 +618,12 @@ int platform_pid_stop(spotic_pid_t pid, uint32_t grace_ms)
         return -1;
     }
     /* A detached daemon has no console, so no graceful signal can reach it. */
-    process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+    process = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                          FALSE, pid);
     if (process == NULL) {
         return -1;
     }
+    spotic_win_stop_helpers(process, pid);
     if (TerminateProcess(process, 1U) != 0 &&
         WaitForSingleObject(process, (grace_ms > 0U) ? grace_ms : 1000U) == WAIT_OBJECT_0) {
         rc = 0;
@@ -644,12 +700,20 @@ int platform_list_processes(const char *name_part, platform_process_visit_fn fn,
             continue;
         }
         image[0] = '\0';
-        process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
+        process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE,
+                              entry.th32ProcessID);
         if (process != NULL) {
-            if (QueryFullProcessImageNameA(process, 0U, image, &size) == 0) {
+            /* Terminated but not yet released (e.g. a helper of a daemon just stopped):
+             * already gone, and its image name can no longer be queried. */
+            const bool exiting = (WaitForSingleObject(process, 0U) == WAIT_OBJECT_0);
+
+            if (exiting || QueryFullProcessImageNameA(process, 0U, image, &size) == 0) {
                 image[0] = '\0';
             }
             (void)CloseHandle(process);
+            if (exiting) {
+                continue;
+            }
         }
         if (fn(entry.th32ProcessID, image, ctx) != 0) {
             break;
@@ -857,6 +921,7 @@ int platform_exec_sync(const char *const argv[], const char *stdin_data, uint32_
     }
     (void)spotic_set_cloexec(in_pipe[1]);
     (void)spotic_set_cloexec(out_pipe[0]);
+    (void)spotic_set_cloexec(report_pipe[0]);
     (void)spotic_set_cloexec(report_pipe[1]);
 
     /* A child that exits without reading stdin must not kill us with SIGPIPE. */
@@ -1211,17 +1276,24 @@ bool platform_pid_is_soloist(spotic_pid_t pid, const char *expected_name)
 int platform_pid_stop(spotic_pid_t pid, uint32_t grace_ms)
 {
     uint64_t deadline;
+    bool group;
+    pid_t target;
 
     if (pid <= 0) {
         return -1;
     }
-    if (kill(pid, SIGTERM) != 0) {
+    /* A daemon started by spotic leads its own session/process group, which also holds the
+     * helper processes Soloist forks (e.g. its crash handler): signal and wait for all of
+     * them, so none is left behind looking like an orphan. */
+    group = (getpgid(pid) == pid);
+    target = group ? -pid : pid;
+    if (kill(target, SIGTERM) != 0) {
         return spotic_pid_alive(pid) ? -1 : 0;
     }
     deadline = platform_now_ms() + (uint64_t)grace_ms;
     while (spotic_pid_alive(pid)) {
         if (platform_now_ms() >= deadline) {
-            (void)kill(pid, SIGKILL);
+            (void)kill(target, SIGKILL);
             deadline = platform_now_ms() + 2000U;
             while (spotic_pid_alive(pid)) {
                 if (platform_now_ms() >= deadline) {
@@ -1229,9 +1301,16 @@ int platform_pid_stop(spotic_pid_t pid, uint32_t grace_ms)
                 }
                 platform_sleep_ms(25U);
             }
-            return 0;
+            break;
         }
         platform_sleep_ms(25U);
+    }
+    if (group) {
+        deadline = platform_now_ms() + 1000U;
+        while (kill(-pid, 0) == 0 && platform_now_ms() < deadline) {
+            platform_sleep_ms(25U);
+        }
+        (void)kill(-pid, SIGKILL); /* helpers that ignored SIGTERM; ESRCH when none is left */
     }
     return 0;
 }

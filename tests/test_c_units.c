@@ -915,6 +915,21 @@ static void test_endpoint_files(void)
     CHECK(endpoint_read_value(addr_file, value, 8U) == -1);  /* needs room for the terminator */
     CHECK(endpoint_read_value(addr_file, value, 9U) == 0);
 
+    {
+        /* An embedded NUL must not shorten the value into something that validates. */
+        static const char with_nul[] = {'9', '0', '9', '0', '\0', 'x', '\n'};
+        FILE *file = fopen(port_file, "wb");
+
+        CHECK(file != NULL);
+        if (file != NULL) {
+            CHECK(fwrite(with_nul, 1U, sizeof(with_nul), file) == sizeof(with_nul));
+            (void)fclose(file);
+        }
+        CHECK(endpoint_read_value(port_file, value, sizeof(value)) == -1);
+        CHECK(write_file(port_file, "9090"));
+        CHECK(endpoint_load(dir, &ep) == 0 && ep.port == 9090U);
+    }
+
     (void)platform_remove_dir_recursive(dir);
 }
 
@@ -1082,6 +1097,8 @@ static void test_platform_fs_helpers(void)
     CHECK(platform_read_file(installed, buf, sizeof(buf), &len) == 0 && len == 1U && buf[0] == 'A');
     CHECK(platform_install_executable(missing, installed) == -1);
     CHECK(platform_read_file(installed, buf, sizeof(buf), &len) == 0 && len == 1U); /* untouched */
+    CHECK(platform_install_executable(sub, installed) == -1); /* not a regular file */
+    CHECK(platform_read_file(installed, buf, sizeof(buf), &len) == 0 && len == 1U);
     CHECK(platform_install_executable(NULL, installed) == -1);
     CHECK(platform_install_executable(installed, NULL) == -1);
 

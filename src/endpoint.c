@@ -112,7 +112,8 @@ int endpoint_read_value(const char *path, char *out, size_t cap)
         ++start;
     }
     len -= start;
-    if (len == 0U || len >= cap) {
+    /* An embedded NUL would make the value look shorter (and valid) to every C string check. */
+    if (len == 0U || len >= cap || memchr(buffer + start, '\0', len) != NULL) {
         return -1;
     }
     memcpy(out, buffer + start, len);
@@ -122,7 +123,7 @@ int endpoint_read_value(const char *path, char *out, size_t cap)
 
 int endpoint_load(const char *data_dir, endpoint_t *out)
 {
-    char path[512];
+    char path[SPOTIC_PATH_CAP];
     char value[ENDPOINT_ADDR_CAP];
     endpoint_t loaded;
     int rc;

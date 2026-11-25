@@ -196,20 +196,28 @@ int soloist_require_binary(const char *spotic_dir, char *version_buf, size_t ver
 /* ----------------------------------------------------------------- download */
 
 typedef struct {
-    char subdir[SPOTIC_PATH_CAP];
+    const char *extract_dir;
+    const char *binary_name;
+    char *out;
+    size_t cap;
     bool found;
 } soloist_subdir_search_t;
 
-/* Remembers the first sub-directory of the extract folder containing the binary. */
+/* Stops at the first sub-directory holding the binary. Every directory is checked:
+ * the enumeration order is unspecified and archives may carry e.g. a licenses folder. */
 static int soloist_visit_extract_entry(const char *name, platform_entry_kind_t kind, void *ctx)
 {
     soloist_subdir_search_t *search = (soloist_subdir_search_t *)ctx;
+    char subdir_path[SPOTIC_PATH_CAP];
 
-    if (kind == PLATFORM_ENTRY_DIR && !search->found && strlen(name) < sizeof(search->subdir)) {
-        memcpy(search->subdir, name, strlen(name) + 1U);
-        search->found = true;
+    if (kind != PLATFORM_ENTRY_DIR ||
+        platform_path_join(subdir_path, sizeof(subdir_path), search->extract_dir, name) != 0 ||
+        platform_path_join(search->out, search->cap, subdir_path, search->binary_name) != 0 ||
+        !platform_file_exists(search->out)) {
+        return 0;
     }
-    return 0;
+    search->found = true;
+    return 1;
 }
 
 /**
@@ -220,25 +228,17 @@ static bool soloist_find_extracted(const char *extract_dir, const char *name, ch
                                    size_t cap)
 {
     soloist_subdir_search_t search;
-    char candidate[SPOTIC_PATH_CAP];
-    char subdir_path[SPOTIC_PATH_CAP];
 
-    if (platform_path_join(candidate, sizeof(candidate), extract_dir, name) == 0 &&
-        platform_file_exists(candidate)) {
-        return platform_path_join(out, cap, extract_dir, name) == 0;
+    if (platform_path_join(out, cap, extract_dir, name) == 0 && platform_file_exists(out)) {
+        return true;
     }
     memset(&search, 0, sizeof(search));
-    if (platform_list_dir(extract_dir, soloist_visit_extract_entry, &search) != 0) {
-        return false;
-    }
-    /* Only the first sub-directory is inspected: archives hold a single folder. */
-    if (!search.found || platform_path_join(subdir_path, sizeof(subdir_path), extract_dir,
-                                            search.subdir) != 0 ||
-        platform_path_join(candidate, sizeof(candidate), subdir_path, name) != 0 ||
-        !platform_file_exists(candidate)) {
-        return false;
-    }
-    return platform_path_join(out, cap, subdir_path, name) == 0;
+    search.extract_dir = extract_dir;
+    search.binary_name = name;
+    search.out = out;
+    search.cap = cap;
+    return platform_list_dir(extract_dir, soloist_visit_extract_entry, &search) == 0 &&
+           search.found;
 }
 
 /** Prints the tail of a tool's output (sanitized) to help diagnosing failures. */

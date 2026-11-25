@@ -29,6 +29,7 @@ from mock_soloist import (
     QUIRK_BAD_ACCEPT,
     QUIRK_CLOSE_AFTER_COMMAND,
     QUIRK_CLOSE_AFTER_HANDSHAKE,
+    QUIRK_CLOSE_ON_AUTH_QUERY,
     QUIRK_DROP_AFTER_HANDSHAKE,
     QUIRK_EVENT_FLOOD,
     QUIRK_FRAGMENTED,
@@ -156,13 +157,16 @@ async def test_server_error_message_is_sanitised() -> None:
     assert "boom" in err
 
 
-async def test_unauthenticated_soloist_exits_3() -> None:
+async def test_unauthenticated_soloist_exits_3_after_the_login_grace_period() -> None:
+    started = time.monotonic()
     code, _out, err, server = await _with_mock("play", mode=MODE_UNAUTHENTICATED)
 
     assert code == 3
     assert "not logged in" in err.lower()
     assert "pair" in err.lower()
     assert "Connect to a device" in err
+    assert server.auth_queries >= 3  # it kept asking before giving up
+    assert time.monotonic() - started >= 2.5  # SOLOIST_LOGIN_GRACE_MS is 3 s
     assert server.received == []  # no command is sent to an unauthenticated Soloist
 
 
@@ -550,15 +554,11 @@ async def test_session_still_restoring_is_waited_for() -> None:
     assert server.received == [{"type": "command", "command": "play"}]
 
 
-async def test_really_unauthenticated_soloist_is_polled_for_the_grace_period() -> None:
-    started = time.monotonic()
-    code, _out, err, server = await _with_mock("play", mode=MODE_UNAUTHENTICATED)
+async def test_connection_closed_during_the_login_recheck_exits_2() -> None:
+    code, _out, err, server = await _with_mock("play", quirk=QUIRK_CLOSE_ON_AUTH_QUERY)
 
-    assert code == 3
-    assert "not logged in" in err.lower()
-    assert "Connect to a device" in err
-    assert server.auth_queries >= 3  # it kept asking before giving up
-    assert time.monotonic() - started >= 2.5  # SOLOIST_LOGIN_GRACE_MS is 3 s
+    assert code == 2
+    assert "no response from Soloist" in err
     assert server.received == []
 
 

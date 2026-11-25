@@ -231,7 +231,9 @@ int platform_remove_dir_recursive(const char *dir_path);
  * @brief Moves `src_path` onto `dst_path`, replacing it, and makes it executable (0755 on POSIX).
  *
  * Both paths must be on the same volume (rename semantics). On Windows the
- * replace fails while the destination executable is running.
+ * replace fails while the destination executable is running. `src_path` must be a
+ * regular file: a symlink or reparse point (e.g. planted by an archive) is refused,
+ * so neither chmod nor the installed binary can be redirected elsewhere.
  *
  * @return 0 on success, -1 on failure (the destination is left untouched).
  */

@@ -808,8 +808,24 @@ int platform_install_executable(const char *src_path, const char *dst_path)
         return -1;
     }
 #if defined(_WIN32)
+    {
+        const DWORD attributes = GetFileAttributesA(src_path);
+
+        if (attributes == INVALID_FILE_ATTRIBUTES ||
+            (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0U) {
+            return -1;
+        }
+    }
     return (MoveFileExA(src_path, dst_path, MOVEFILE_REPLACE_EXISTING) != 0) ? 0 : -1;
 #else
+    {
+        struct stat info;
+
+        /* lstat: chmod() would follow a symlink and change the mode of its target. */
+        if (lstat(src_path, &info) != 0 || !S_ISREG(info.st_mode)) {
+            return -1;
+        }
+    }
     /* chmod first: the destination must never be visible without the x bit. */
     if (chmod(src_path, 0755) != 0) {
         return -1;

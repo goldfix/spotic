@@ -77,6 +77,7 @@ QUIRK_NOISE_EVENTS = "noise_events"  # garbage + unknown events around the real 
 QUIRK_WRONG_COMMAND_RESULT = "wrong_command_result"  # only a command_result for another command
 QUIRK_AUTH_LATE = "auth_late"  # playback_state before auth_state
 QUIRK_LOGIN_SETTLES = "login_settles"  # greeting says logged_in=false; logged in from the LOGIN_SETTLES_QUERIES-th get_auth_state
+QUIRK_CLOSE_ON_AUTH_QUERY = "close_on_auth_query"  # not logged in; Close frame instead of answering get_auth_state
 QUIRK_NO_AUTH_QUERY = "no_auth_query"  # not logged in and get_auth_state is rejected with an error event
 
 LOGIN_SETTLES_QUERIES = 2  # unanswered-by-login queries before the restored session shows up
@@ -347,11 +348,14 @@ class MockSoloist:
         await self._answer_command(writer, command)
 
     def _logged_in(self) -> bool:
-        if self.mode == MODE_UNAUTHENTICATED or self.quirk == QUIRK_NO_AUTH_QUERY:
+        if self.mode == MODE_UNAUTHENTICATED or self.quirk in {QUIRK_NO_AUTH_QUERY, QUIRK_CLOSE_ON_AUTH_QUERY}:
             return False
         return not (self.quirk == QUIRK_LOGIN_SETTLES and self.auth_queries < LOGIN_SETTLES_QUERIES)
 
     async def _answer_auth_query(self, writer: asyncio.StreamWriter) -> None:
+        if self.quirk == QUIRK_CLOSE_ON_AUTH_QUERY:
+            await self._write(writer, build_frame(OPCODE_CLOSE, struct.pack("!H", 1011)))
+            return
         if self.quirk == QUIRK_NO_AUTH_QUERY:
             await self._send_event(writer, {"type": "error", "message": "unknown command: get_auth_state"})
             return
@@ -495,6 +499,8 @@ async def _run_daemon(data_dir: Path, bind_host: str, bind_port: int) -> int:
     await server.start()
     record_file = data_dir / "pid.record"
     record_file.write_text(str(environ.get("MOCK_SOLOIST_PID") or os.getpid()), encoding="utf-8")  # survives cleanup
+    if environ.get("MOCK_SOLOIST_HELPER_PID"):  # helper copy started by the native launcher
+        (data_dir / "helper.record").write_text(environ["MOCK_SOLOIST_HELPER_PID"], encoding="utf-8")
     pid_file = data_dir / "soloist.pid"
     pid_file.write_text(f"{environ.get('MOCK_SOLOIST_PID') or os.getpid()}" + chr(10), encoding="utf-8")
     await asyncio.sleep(int(environ.get("MOCK_SOLOIST_START_DELAY_MS", "0")) / 1000)

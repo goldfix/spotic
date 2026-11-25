@@ -219,6 +219,9 @@ exactly `<spotic-dir>/soloist[.exe]`; processes with the same name but another e
 never touched, only listed as "left untouched". Finally it removes `soloist.pid`, `ws.addr` and
 `ws.port`. On POSIX it sends `SIGTERM` and escalates to `SIGKILL`
 after 2 s; a detached Windows process has no console, so it is terminated directly.
+Soloist runs a helper copy of itself (its crash handler): it is stopped together with the daemon
+(Windows: child processes with the same image created after the daemon; POSIX: the daemon's process
+group), so it never shows up as an orphan or as "left untouched".
 
 `soloist-status` is read-only. It prints the binary (path, version, `OK`/`MISSING`/`EXPIRED`), the
 daemon (`RUNNING (PID n)` / `STOPPED`), the WebSocket endpoint and, when reachable, `logged_in`,
@@ -394,7 +397,8 @@ scripts/
 - No shell is ever used: `soloist`, `curl` and `tar` are started from explicit argument vectors; on
   Windows `curl`/`tar` come from `System32`, never from the current directory or `PATH`.
 - Downloads are limited to `https://` (plus loopback `http://` for tests) and extracted only into
-  `<spotic-dir>/tmp/extract`; only the hard-coded binary name is installed.
+  `<spotic-dir>/tmp/extract`; only the hard-coded binary name is installed, looked up at the archive
+  root or in any first-level folder, and it must be a regular file (a symlink is refused).
 - `soloist-stop` verifies the process name before signalling the PID read from disk; the orphan
   sweep only kills processes whose executable path is exactly the managed binary.
 - All CLI input, environment values, discovery files and inbound JSON are treated as untrusted.

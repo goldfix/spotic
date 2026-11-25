@@ -14,6 +14,13 @@ versioni secondo [Semantic Versioning](https://semver.org/lang/it/). Le note di 
 - Dopo l'avvio `spotic` attende fino a 3 s il ripristino della sessione salvata (`get_auth_state`) prima di dichiarare "not logged in": Soloist apre il WebSocket prima di finire il login, e prima il pairing veniva richiesto a ogni riavvio.
 - Opzioni `--spotic-dir`, `--data-dir`, `--timeout`; codice di uscita 4 per build di Soloist scaduta.
 
+### Corretto
+- `soloist-stop` ferma anche il processo helper di Soloist (crash handler) invece di segnalarlo come
+  "another process named soloist (path unknown) was left untouched".
+- `soloist-download` trova il binario in qualunque cartella di primo livello dell'archivio e rifiuta
+  i symlink; `--data-dir ""` è un errore esplicito; un `ws.addr`/`ws.port` con byte NUL è rifiutato.
+- Un errore durante la riverifica del login non trasforma più un daemon già pronto in un timeout di avvio.
+
 ## [0.1.0]
 
 ### Aggiunto

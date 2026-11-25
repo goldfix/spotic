@@ -178,13 +178,15 @@ def download_env(server: ArchiveServer, path: str = "/soloist-archive") -> dict[
 # ============================================================ soloist-download
 
 
-@pytest.mark.parametrize("layout", ["root", "wrapped"])
+@pytest.mark.parametrize("layout", ["root", "wrapped", "wrapped_with_siblings"])
 async def test_download_installs_binary(sdir: Path, layout: str) -> None:
-    """[7.2.1] download -> extract -> atomic install, for both archive layouts."""
+    """[7.2.1] download -> extract -> atomic install, for every archive layout."""
     need_download_tools()
     name = f"soloist{EXE_SUFFIX}"
-    entry = name if layout == "root" else f"soloist_release/{name}"
-    with ArchiveServer({"/soloist-archive": build_archive({entry: soloist_payload()})}) as server:
+    entries = {name if layout == "root" else f"soloist_release/{name}": soloist_payload()}
+    if layout == "wrapped_with_siblings":  # folders listed before the one holding the binary
+        entries = {"aaa_licenses/LICENSE.txt": b"text", "aab_empty/README": b"x", **entries}
+    with ArchiveServer({"/soloist-archive": build_archive(entries)}) as server:
         code, out, err = await spotic(sdir, "soloist-download", env=download_env(server), limit_seconds=60)
 
     assert code == 0, err
@@ -607,6 +609,24 @@ async def test_stop_kills_every_orphan_of_the_managed_binary(installed: Path) ->
     assert wait_until(lambda: not pid_alive(first) and not pid_alive(second), 5)
 
 
+async def test_stop_also_stops_helper_processes_of_the_daemon(installed: Path) -> None:
+    """Soloist runs a helper copy of itself (crash handler); it is part of the daemon, not an orphan."""
+    env = {"MOCK_SOLOIST_HELPER": "1"}
+    assert (await spotic(installed, "soloist-start", env=env))[0] == 0
+    helper = _read_int(installed / "data" / "helper.record")
+    try:
+        assert pid_alive(helper)
+        code, out, err = await spotic(installed, "soloist-stop", env=env)
+
+        assert code == 0, err
+        assert "Soloist daemon stopped." in out
+        assert "orphan" not in out  # not reported as a leftover ...
+        assert "left untouched" not in out  # ... nor as somebody else's process
+        assert wait_until(lambda: not pid_alive(helper), 5), "the helper must not outlive the daemon"
+    finally:
+        kill_pid(helper)
+
+
 async def test_stop_leaves_other_soloist_installations_alone(installed: Path, sdir: Path) -> None:
     """Only the binary managed by *this* spotic directory is killed; others are just reported."""
     foreign = sdir.parent / f"{sdir.name}-foreign"
@@ -724,6 +744,17 @@ async def test_start_waits_for_the_stored_session_to_restore(installed: Path) ->
     assert "logged_in=true" in out
     assert "pair" not in out.lower()
     assert (await spotic(installed, "soloist-status"))[1].count("logged_in=true") == 1
+
+
+async def test_start_survives_a_failed_login_recheck(installed: Path) -> None:
+    """The daemon already answered auth_state: a broken re-check must not become a start timeout."""
+    code, out, err = await spotic(installed, "soloist-start", env={"MOCK_SOLOIST_QUIRK": "close_on_auth_query"})
+
+    assert code == 0, err
+    assert "logged_in=false" in out
+    pid = soloist_pid(installed)
+    assert pid_alive(pid)  # not killed as "did not become ready"
+    assert (await spotic(installed, "soloist-stop"))[0] == 0
 
 
 async def test_status_is_read_only(installed: Path) -> None:
@@ -911,6 +942,8 @@ async def test_run_reports_expiry_at_launch(installed: Path) -> None:
         (("soloist-start", "extra"), "unexpected argument"),
         (("soloist-stop", "--timeout", "0"), "invalid --timeout"),
         (("--spotic-dir",), "requires a value"),
+        (("soloist-status", "--data-dir", ""), "invalid --data-dir value"),
+        (("play", "--data-dir", ""), "invalid --data-dir value"),
     ],
 )
 async def test_option_scoping_is_enforced(sdir: Path, args: tuple[str, ...], message: str) -> None:

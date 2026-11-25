@@ -139,8 +139,12 @@ static int soloist_probe(const endpoint_t *endpoint, uint32_t timeout_ms, bool s
         return -1;
     }
     rc = soloist_wait_auth_state(&ws, auth);
-    if (rc == SOLOIST_OK && settle_login) {
-        rc = soloist_wait_logged_in(&ws, auth, SOLOIST_LOGIN_GRACE_MS);
+    /* Reachability is decided by the first auth_state. The re-check is best effort: a
+     * failure there only leaves the last known state, it must not turn a daemon that
+     * already answered into a startup timeout (which would kill it). */
+    if (rc == SOLOIST_OK && settle_login &&
+        soloist_wait_logged_in(&ws, auth, SOLOIST_LOGIN_GRACE_MS) != SOLOIST_OK) {
+        playback_status = NULL; /* the connection is no longer usable */
     }
     if (rc == SOLOIST_OK && auth->logged_in && playback_status != NULL) {
         /* Best effort: a missing snapshot only leaves the status unknown. */
@@ -583,6 +587,12 @@ int soloist_cmd_run(const char *spotic_dir, const char *data_dir, uint32_t timeo
         const int poll_rc = platform_child_poll(&child, &exit_code);
 
         if (platform_stop_requested()) {
+            break;
+        }
+        if (poll_rc < 0) {
+            /* Never spin forever "supervising" a process we can no longer observe. */
+            fprintf(stderr, "spotic: lost track of the Soloist process. See %s.\n", paths.log);
+            result = SPOTIC_EXIT_PROTOCOL;
             break;
         }
         if (poll_rc == 1) {

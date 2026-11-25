@@ -13,6 +13,10 @@
  *  MOCK_SOLOIST_PID to its own pid, which the mock writes to soloist.pid so that
  *  the pid names *this* process. The Python child dies with the launcher (Job
  *  Object on Windows, PDEATHSIG on Linux), like a single Soloist process would.
+ *
+ *  With MOCK_SOLOIST_HELPER=1 the daemon also starts a helper copy of itself
+ *  (`--type=helper`, like Soloist's crashpad handler) that idles for up to 60 s and
+ *  does *not* die with its parent; its pid is passed on as MOCK_SOLOIST_HELPER_PID.
  *  Test tooling only: it is never part of the shipped product.
  */
 
@@ -23,6 +27,25 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define HELPER_FLAG "--type=helper"
+
+/* Daemon mode is recognised by the `-n <name>` flag spotic always passes. */
+static int wants_helper(int argc, char **argv)
+{
+    const char *flag = getenv("MOCK_SOLOIST_HELPER");
+    int i;
+
+    if (flag == NULL || strcmp(flag, "1") != 0) {
+        return 0;
+    }
+    for (i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-n") == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 #if defined(_WIN32)
 
@@ -67,6 +90,38 @@ int main(int argc, char **argv)
     HANDLE job;
     DWORD code = 1U;
     int i;
+
+    if (argc == 2 && strcmp(argv[1], HELPER_FLAG) == 0) {
+        Sleep(60000U); /* bounded: a failed test must not leak it forever */
+        return 0;
+    }
+    if (wants_helper(argc, argv)) {
+        char self[MAX_PATH];
+        char helper_line[MAX_PATH + 32];
+        char helper_pid[32];
+        STARTUPINFOA helper_startup;
+        PROCESS_INFORMATION helper;
+
+        if (GetModuleFileNameA(NULL, self, (DWORD)sizeof(self)) == 0) {
+            return 99;
+        }
+        helper_line[0] = '\0';
+        if (append_arg(helper_line, sizeof(helper_line), self) != 0 ||
+            append_arg(helper_line, sizeof(helper_line), HELPER_FLAG) != 0) {
+            return 99;
+        }
+        memset(&helper_startup, 0, sizeof(helper_startup));
+        helper_startup.cb = (DWORD)sizeof(helper_startup);
+        memset(&helper, 0, sizeof(helper));
+        if (CreateProcessA(self, helper_line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL,
+                           &helper_startup, &helper) == 0) {
+            return 99;
+        }
+        (void)snprintf(helper_pid, sizeof(helper_pid), "%lu", (unsigned long)helper.dwProcessId);
+        (void)SetEnvironmentVariableA("MOCK_SOLOIST_HELPER_PID", helper_pid);
+        (void)CloseHandle(helper.hThread);
+        (void)CloseHandle(helper.hProcess);
+    }
 
     if (python == NULL || script == NULL) {
         fputs("mock soloist launcher: MOCK_SOLOIST_PYTHON / MOCK_SOLOIST_SCRIPT not set\n", stderr);
@@ -143,6 +198,25 @@ int main(int argc, char **argv)
     pid_t pid;
     int status = 0;
     int i;
+
+    if (argc == 2 && strcmp(argv[1], HELPER_FLAG) == 0) {
+        (void)sleep(60U); /* bounded: a failed test must not leak it forever */
+        return 0;
+    }
+    if (wants_helper(argc, argv)) {
+        char helper_pid[32];
+        const pid_t helper = fork(); /* same image, same process group: like a crash handler */
+
+        if (helper < 0) {
+            return 99;
+        }
+        if (helper == 0) {
+            (void)sleep(60U);
+            _exit(0);
+        }
+        (void)snprintf(helper_pid, sizeof(helper_pid), "%ld", (long)helper);
+        (void)setenv("MOCK_SOLOIST_HELPER_PID", helper_pid, 1);
+    }
 
     if (python == NULL || script == NULL) {
         fputs("mock soloist launcher: MOCK_SOLOIST_PYTHON / MOCK_SOLOIST_SCRIPT not set\n", stderr);

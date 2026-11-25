@@ -170,6 +170,10 @@ static int spotic_resolve_dirs(const spotic_cli_options_t *options, spotic_dirs_
         *have_data = true;
     }
     if (options->data_dir != NULL) {
+        if (options->data_dir[0] == '\0') {
+            fputs("spotic: invalid --data-dir value\n", stderr);
+            return -1;
+        }
         if (!spotic_copy(dirs->data, sizeof(dirs->data), options->data_dir)) {
             fputs("spotic: --data-dir path is too long\n", stderr);
             return -1;
