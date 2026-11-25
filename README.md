@@ -339,6 +339,22 @@ the WebSocket part can be run standalone:
 python tests/mock_soloist.py --mode normal --quirk fragmented --data-dir tmp/mock-state
 ```
 
+## Releases
+
+Version and packaging are handled by the `release-packager` skill
+(`.agents/skills/release-packager/scripts/release.py`). It bumps the version in `CMakeLists.txt`,
+`src/main.c` and `pyproject.toml`, runs the whole test suite and writes
+`tmp/dist/spotic-<version>-<windows|linux|macos>-<arch>.zip` plus a `.sha256`. Every package is built
+on its own operating system (no cross-compilation); the ZIP contains the executable, `README.md`,
+`LICENSE`, `CHANGELOG.md` and the cJSON license, never Soloist. The release notes go in
+`CHANGELOG.md` (`## [x.y.z]`) before running the script.
+
+```bash
+python .agents/skills/release-packager/scripts/release.py 0.3.0 --dry-run      # preview
+python .agents/skills/release-packager/scripts/release.py 0.3.0                # bump + tests + ZIP (dev machine)
+python .agents/skills/release-packager/scripts/release.py 0.3.0 --package-only # Linux/macOS after pulling the bump
+```
+
 ## Layout
 
 ```text
@@ -361,6 +377,7 @@ tests/
   spotic_harness.py   shared helpers for the integration tests
   test_cli_integration.py   playback commands and WebSocket robustness
   test_soloist_lifecycle.py download, key, daemon and run commands
+CHANGELOG.md          release notes (one `## [x.y.z]` section per version)
 scripts/
   build.sh            configure + build into tmp/build-{debug,release}
   check_posix.sh      compile-only check of the Linux/macOS code paths

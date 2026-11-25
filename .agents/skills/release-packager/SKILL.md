@@ -1,65 +1,71 @@
 ---
 name: release-packager
-description: Prepara una nuova release del plugin Restic WFX (32 e 64 bit). Aggiorna la versione in tutti i file (version.h, pluginst.inf, pyproject.toml, README, AGENT.md, MEMORY.md), compila ed esegue tutti i test per le due architetture (Debug, /analyze, ASan, Release) e genera lo ZIP di installazione per Total Commander, un unico pacchetto con entrambe le DLL e con restic_plugin.ini.sample (mai restic_plugin.ini), con verifica finale di entrambe le DLL.
+description: Prepara una release di spotic. Aggiorna la versione (CMakeLists.txt, src/main.c, pyproject.toml), compila ed esegue tutti i test sul sistema operativo corrente (Windows, Linux o macOS) e genera lo ZIP di distribuzione tmp/dist/spotic-<versione>-<piattaforma>-<arch>.zip con verifica finale (contenuto, formato del binario, esecuzione di `spotic --version` dallo ZIP estratto) e SHA-256. Un pacchetto per piattaforma, ognuno costruito sulla propria macchina.
 ---
 
 # Release Packager
 
-Automatizza l'intera procedura di rilascio con un unico script Python:
-`.agents/skills/release-packager/scripts/release.py`
+Un unico script Python: `.agents/skills/release-packager/scripts/release.py`.
 
-> Python è già attivo nella shell: usare direttamente `python`, senza creare un nuovo venv.
-> Serve un ambiente MSVC inizializzato (cl, link, rc, nmake) che contenga **sia il toolset x86 sia quello x64**
-> (in Visual Studio Installer: "MSVC v143 - VS 2022 C++ x86/x64 build tools"; con il toolset portabile:
-> `python portable-msvc.py --target x64,x86 --accept-license`), più `bash` (Git Bash) nel PATH, come per `./build.sh`.
-> La release copre **entrambe le architetture**: `./build.sh` con `ARCH=all` traduce da solo le variabili
-> d'ambiente (`INCLUDE`/`LIB`/`PATH`) da una architettura all'altra, quindi si parte da un ambiente qualsiasi.
+> Usare il Python del venv del progetto (`source py_env.sh activate`, `uv sync`): servono cmake, ninja, pytest e ruff.
+> Serve `bash` nel PATH (Git Bash su Windows; `System32\bash.exe` è WSL e viene scartato) e il toolchain C della piattaforma
+> (MSVC da `.env` su Windows, GCC/Clang su Linux/macOS), più il submodule `cJSON/`.
 
 ## Quando usare questa skill
-- L'utente chiede di "rilasciare", "aggiornare la versione a X.Y.Z" o di "preparare lo ZIP di installazione".
-- Mai per modifiche di codice: prima si completano e si committano le modifiche, poi si rilascia.
+- L'utente chiede di "rilasciare", "portare la versione a X.Y.Z" o di "preparare lo ZIP" per una piattaforma.
+- Mai per modifiche di codice: prima si completano e l'utente le committa, poi si rilascia. Git (commit, tag, push) è sempre dell'utente.
+
+## Piattaforme e nome del pacchetto
+| Piattaforma | Costruita su | Pacchetto (in `tmp/dist/`) | Contenuto eseguibile |
+| :--- | :--- | :--- | :--- |
+| `windows` | Windows (MSVC) | `spotic-<ver>-windows-x86_64.zip` | `spotic.exe` (PE) |
+| `linux` | Linux (GCC/Clang) | `spotic-<ver>-linux-<x86_64\|aarch64>.zip` | `spotic` (ELF) |
+| `macos` | macOS (Clang) | `spotic-<ver>-macos-<arm64\|x86_64>.zip` | `spotic` (Mach-O, thin) |
+
+- **Niente cross-compilazione**: la piattaforma è quella dell'host; `--platform` esiste solo per esplicitarla e dà errore se non coincide. L'architettura è quella della macchina (un Mac Intel e uno Apple Silicon producono due ZIP diversi).
+- Ogni ZIP ha una cartella radice `spotic-<ver>-<piattaforma>-<arch>/` con: l'eseguibile (bit di esecuzione nello ZIP su Linux/macOS), `README.md`, `LICENSE`, `CHANGELOG.md`, `LICENSE-cJSON` (avviso MIT di cJSON, linkato nel binario).
+- **Mai** nel pacchetto: il binario di Soloist (licenza proprietaria, `spotic soloist-download` lo scarica a runtime), `.env`, `tmp/`, file di test.
+
+## Flusso consigliato (tre macchine)
+1. **Macchina di sviluppo** (qui Windows): scrivere la sezione `## [X.Y.Z]` in `CHANGELOG.md` (a mano: lo script non genera note), poi
+   `python .agents/skills/release-packager/scripts/release.py X.Y.Z --notes "..."` → bump + test + ZIP Windows.
+2. L'utente committa il bump (`CMakeLists.txt`, `src/main.c`, `pyproject.toml`, `CHANGELOG.md`) e fa push.
+3. **Su Linux e su macOS**: `git pull` (con submodule), `source py_env.sh activate`, `uv sync`, poi
+   `python .agents/skills/release-packager/scripts/release.py X.Y.Z --package-only` → test + ZIP della piattaforma.
+   `--package-only` fallisce se la versione non è già a posto (bump non ancora tirato giù): è voluto, così nessuno ZIP esce da un albero con versioni diverse.
+4. L'utente mette il tag `vX.Y.Z` e carica i tre ZIP e i `.sha256` su GitHub Releases.
 
 ## Uso
 
 ```bash
-# 1. Anteprima: mostra cosa verrebbe modificato, non scrive nulla
-python .agents/skills/release-packager/scripts/release.py 1.1.0 --dry-run
-
-# 2. Procedura completa: bump + docs + test (Debug, /analyze, ASan) + package Release + verifica ZIP
-python .agents/skills/release-packager/scripts/release.py 1.1.0 --notes "Breve descrizione delle novità"
-
-# Varianti
-... 1.1.0 --skip-tests   # solo `./build.sh package` (Release build + Release tests + ZIP)
-... 1.1.0 --no-build     # aggiorna solo file e documentazione
-... 1.1.0 --mutation    # aggiunge i test di mutazione (`./build.sh mutate`, ~15 min) prima del package
+python .agents/skills/release-packager/scripts/release.py 0.3.0 --dry-run        # anteprima, non scrive nulla
+python .agents/skills/release-packager/scripts/release.py 0.3.0 --notes "..."    # procedura completa
+python .agents/skills/release-packager/scripts/release.py 0.3.0 --package-only   # versione già a posto (Linux/macOS)
+python .agents/skills/release-packager/scripts/release.py 0.3.0 --skip-tests     # solo build Release + suo test + ZIP
+python .agents/skills/release-packager/scripts/release.py 0.3.0 --no-build       # solo file di versione e log
 ```
 
-Versione nel formato `MAJOR.MINOR.PATCH` (ogni componente ≤ 65535). Il quarto numero della DLL (`build`) è sempre `0`.
+Versione `MAJOR.MINOR.PATCH` (ogni componente ≤ 65535). Una versione più bassa dell'attuale richiede `--force`.
 
 ## Cosa fa lo script (in ordine)
-1. **Bump versione** (rileva la root del repo da solo, mantiene i fine riga CRLF/LF originali, fallisce se un pattern non viene trovato):
-   - `include/version.h` (`VER_MAJOR/MINOR/PATCH/BUILD`, `VERSION_CSV`, `VERSION_STR`, `PRODUCT_VER`) - unica fonte di verità per `VERSIONINFO` della DLL;
-   - `pluginst.inf` (`version=`), controllato anche da `test_plugin_dll.c` e da `tools/package.py`;
-   - `pyproject.toml` (solo la versione del progetto, non le dipendenze);
-   - `README.md` (badge versione);
-   - `AGENT.md` (sezione 5.1 e albero dei sorgenti).
-2. **Build e test** tramite `./build.sh` con `ARCH=all`: `analyze` → `asan` → `package`. `analyze` compila e rilancia già l'intera suite Debug (con `/analyze` in più), quindi non serve un `test` separato; `package` ripete la suite in Release. Ogni azione gira **prima su x64 e poi su x86** (artefatti in `build\x64` e `build\x86`, mai mescolati); `package` esegue per ogni architettura clean, build Release, test Release e staging dei file di installazione, poi crea lo ZIP con `tools/package.py`. Con `--mutation` si aggiunge `mutate` prima di `package` (i test devono rilevare tutti i difetti piantati di proposito in `tests/mutation/`). Si ferma al primo errore indicando l'azione fallita.
-   **Prima della build** controlla che `CHANGELOG.md` abbia la sezione `## [<versione>]` (le note si scrivono a mano, lo script non le genera) e si ferma subito se manca: eseguire prima `--no-build`, scrivere il CHANGELOG e rilanciare.
-3. **Verifica ZIP** `build/wfx_restic_<versione>.zip`: contenuto esatto nella root (`pluginst.inf`, `restic.wfx`, `restic.wfx64`, `restic_plugin.ini.sample`, `README.md`, `LICENSE`; **mai** `restic_plugin.ini`, che sovrascriverebbe la configurazione dell'utente in un aggiornamento: l'esempio viaggia come `.sample`, nome che il plugin non legge, ed è confrontato byte per byte con `restic_plugin.ini` del repository), integrità, `pluginst.inf` coerente (`type=wfx`, **una sola** riga `file=restic.wfx`, cioè il nome base, `version=`), tipo di macchina PE di ogni DLL (`restic.wfx` = `IMAGE_FILE_MACHINE_I386`, `restic.wfx64` = `IMAGE_FILE_MACHINE_AMD64`) e `FileVersion` di entrambe letto dalla risorsa `VERSIONINFO`, uguale a `<versione>.0`. Scrive anche `build/<zip>.sha256` e stampa lo SHA-256.
-4. **MEMORY.md** (solo dopo build riuscita): riga "Release version", suggerimento "Next" e nuova voce nel log delle sessioni (con `--notes`).
+1. **Controlli iniziali**: piattaforma = host; versione valida e non inferiore; `CHANGELOG.md` con `## [X.Y.Z]` (non per `--dry-run`/`--no-build`); submodule cJSON presente. Si ferma prima di toccare qualsiasi file.
+2. **Bump** (idempotente, conserva CRLF/LF, fallisce se un pattern manca): `CMakeLists.txt` (`project(spotic VERSION ...)`), `src/main.c` (`SPOTIC_VERSION`), `pyproject.toml` (solo la versione del progetto). Con `--package-only` non scrive nulla.
+3. **Build e test** con `scripts/build.sh`: Debug (su GCC/Clang con ASan/UBSan) → `test_c_units` → `pytest` → `ruff check` e `ruff format --check` (su `tests/` e sullo script stesso); poi **Release da zero** (la cartella `tmp/build-release` viene cancellata) → `test_c_units` → `pytest` sul binario Release. `--skip-tests` salta Debug e ruff. Si ferma al primo errore.
+4. **ZIP** `tmp/dist/<nome>.zip` (timestamp da `SOURCE_DATE_EPOCH` se impostata).
+5. **Verifica ZIP**: contenuto esatto, integrità, eseguibile identico al build, documenti identici ai file del repository, bit di esecuzione (Unix), intestazione del binario coerente con piattaforma/architettura (PE machine, ELF `e_machine`, Mach-O cputype), poi **estrazione in una cartella temporanea ed esecuzione** di `spotic --version` (deve stampare `spotic <ver>`, quindi verifica anche che CMake e `main.c` siano allineati) e `spotic --help`. Scrive `<zip>.sha256` e ne stampa l'hash.
+6. **MEMORY.md** (se esiste: è git-ignored, può mancare su un'altra macchina): voce "Release X.Y.Z (release-packager)" con una riga per piattaforma (hash, commit corto con `+dirty` se l'albero non è pulito, tipo di test). Rilanciare per un'altra piattaforma la aggiorna senza perdere le altre.
 
 ## Dopo lo script (compiti dell'agente)
-1. Rileggere `git diff --stat`: devono risultare modificati solo i file elencati sopra.
-2. Se la release introduce funzionalità/cambiamenti, aggiornare a mano `README.md`, `AGENT.md` e `MEMORY.md` seguendo la skill `memory-updater` (lo script aggiorna solo i riferimenti di versione e un log minimale). Aggiornare anche i conteggi dei test se sono cambiati.
-3. Eseguire il controllo di agnosticità del repo (deve non stampare nulla):
-   `grep -rnI -E 'setup_x64|_progetti' --exclude='.env' --exclude-dir=.git --exclude-dir=tmp --exclude-dir=build --exclude-dir=.venv .`
-4. Comunicare all'utente: percorso e SHA-256 dello ZIP. Commit, tag (`X.Y.Z`, i tag del repository non hanno il prefisso `v`) e upload su GitHub Releases li gestisce l'utente.
+1. `git diff --stat` (sola lettura): devono risultare modificati solo `CMakeLists.txt`, `src/main.c`, `pyproject.toml` (e `CHANGELOG.md` scritto prima).
+2. Se la release cambia funzionalità, allineare `README.md`, `AGENTS.md` e `MEMORY.md` con la skill `memory-updater`.
+3. Comunicare all'utente percorso e SHA-256 dello ZIP; ricordare i pacchetti ancora da produrre sulle altre piattaforme. Commit, tag e upload sono dell'utente.
 
-## Note e problemi noti
-- Se Total Commander tiene caricata una delle DLL (`build\x64\restic.wfx64` o `build\x86\restic.wfx`), `build.sh` rinomina il file in `.old`; il `package` fa però `clean` sulla cartella dell'architettura e può fallire: chiudere Total Commander o eseguire `cm_UnloadPlugins`.
-- Un pacchetto unico serve 32 e 64 bit, come vuole il WFX SDK: le due DLL hanno lo stesso nome base nella stessa cartella e `pluginst.inf` registra il **nome base** `restic.wfx`; Total Commander 64 bit usa da solo `restic.wfx64` quando esiste. Non mettere `file=restic.wfx64` in `pluginst.inf`, e non caricare `restic.wfx64` in un Total Commander a 32 bit (o viceversa): il caricamento fallisce.
-- Se un passo di build fallisce, i file di versione sono già modificati: correggere e rilanciare lo stesso comando (è idempotente), oppure `git checkout` dei file.
-- Rilanciare lo script con la stessa versione non cambia i file di versione ma aggiunge una nuova riga di log solo se manca la voce di quella versione.
-- Per cambiare le regole del pacchetto (file nello ZIP) modificare `tools/package.py` (che crea lo ZIP, usato anche da `./build.sh package`) e `ZIP_EXPECTED`/`ZIP_DLLS`/`ZIP_SAMPLE` in `release.py` (che lo verifica).
-- Il toolset portabile va installato con entrambe le architetture: se manca `build\x86`, `./build.sh` si ferma con un messaggio che chiede il toolset x86. È il caso di `portable-msvc.py --target x64,x86 --msvc-version <major.minor> --sdk-version <build>` (le versioni si vedono con `--show-versions`).
-- Non usare heredoc lunghi nella shell dell'agente: per script più lunghi usare lo strumento `write`.
+## Note e limiti
+- **Linux**: il binario si lega alla glibc della macchina di build; per la massima compatibilità costruire su una distribuzione datata (o un container) e non su una rolling. Non c'è linking statico.
+- **macOS**: il binario non è firmato né notarizzato; scaricato da browser riceve la quarantena di Gatekeeper. Chi lo estrae da terminale con `unzip` non ne è toccato; altrimenti `xattr -d com.apple.quarantine spotic`. Firma/notarizzazione sono fuori scope.
+- **Windows**: CRT statico (nessun redistributable), nessuna firma Authenticode.
+- Su Linux/macOS il profilo Debug usa i sanitizer (`SPOTIC_ENABLE_SANITIZERS` di default ON con GCC/Clang): un report di ASan/UBSan blocca la release. Su Windows/MSVC i sanitizer non sono attivi.
+- I rami POSIX del codice sono stati verificati solo in compilazione (`scripts/check_posix.sh`): la prima release su Linux/macOS è anche la prima esecuzione reale dei test lì.
+- Se un passo fallisce, i file di versione sono già modificati: correggere e rilanciare (idempotente) o `git checkout` dei tre file.
+- Per cambiare il contenuto dello ZIP modificare `PACKAGE_DOCS` in `release.py` (usato sia per creare sia per verificare).
+- Non usare heredoc con backslash nella shell dell'agente: per modifiche allo script usare `edit`/`write`.

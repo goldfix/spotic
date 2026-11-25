@@ -38,7 +38,8 @@ spotic/
 │   └── skills/
 │       ├── docs-mcp/
 │       ├── kroki-diagrams/
-│       └── memory-updater/
+│       ├── memory-updater/
+│       └── release-packager/
 ├── .pi/
 │   └── allowlist-gate.json
 ├── cJSON/                  # upstream cJSON clone (git submodule, built as spotic_cjson)
@@ -69,6 +70,7 @@ spotic/
 ├── .gitignore
 ├── .gitmodules
 ├── AGENTS.md               # This file: project rules and conventions
+├── CHANGELOG.md            # Release notes, written by hand before each release
 ├── CMakeLists.txt          # Cross-platform C11 build definition
 ├── LICENSE
 ├── MEMORY.md               # Persistent architectural state for AI agents
@@ -108,6 +110,7 @@ spotic/
 | **docs-mcp** | Documentazione aggiornata tramite il server MCP `docs-mcp-server`, sempre via `codemode`. Indicizzati e rilevanti qui: `spotify_soloist` (protocollo WebSocket, `soloist ctl`, directory dati/cache, scadenza build), `cjson`, `c-language`, `c-run-time-library-reference` (CRT MSVC), `c-cpp-building-reference` (opzioni `cl`/`link`), `spotify_web-api`. `cmake` (comandi, proprietà, policy: verificare qui le scelte di `CMakeLists.txt`). **Non indicizzati:** uv, pytest, ruff. Prima di toccare il protocollo Soloist consultare `spotify_soloist`: la specifica di iterazione in `tmp/` non lo sostituisce. |
 | **kroki-diagrams** | Diagrammi e mappe per la documentazione (C4-PlantUML, Mermaid, PlantUML, ecc.) tramite Kroki. Non usarla nel codice dell'applicazione. |
 | **memory-updater** | Dopo modifiche rilevanti ad architettura, moduli o comandi, e obbligatoriamente prima di comprimere la sessione, per allineare `AGENTS.md`, `MEMORY.md` e `README.md`. |
+| **release-packager** | Release e versioning: bump di `CMakeLists.txt`/`src/main.c`/`pyproject.toml`, test completi e ZIP `tmp/dist/spotic-<ver>-<windows\|linux\|macos>-<arch>.zip`, uno per piattaforma e costruito sulla propria macchina (nessuna cross-compilazione). Richiede la sezione `## [x.y.z]` in `CHANGELOG.md`, scritta a mano. Mai il binario di Soloist nel pacchetto. |
 
 ## 3.3 Comandi di Build e Test
 
