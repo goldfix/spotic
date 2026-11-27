@@ -82,6 +82,13 @@ QUIRK_NO_AUTH_QUERY = "no_auth_query"  # not logged in and get_auth_state is rej
 
 LOGIN_SETTLES_QUERIES = 2  # unanswered-by-login queries before the restored session shows up
 
+# Control commands that carry a boolean ``enabled`` flag, and the MockSoloist attribute they set.
+TOGGLE_COMMANDS = {
+    "set_shuffle": "shuffle",
+    "set_repeat_context": "repeat_context",
+    "set_repeat_track": "repeat_track",
+}
+
 ALL_QUIRKS = tuple(value for name, value in sorted(globals().items()) if name.startswith("QUIRK_"))
 
 
@@ -135,6 +142,10 @@ class MockSoloist:
     bind_port: int = 0
     port: int = 0
     playback_status: str = "paused"
+    shuffle: bool = False  # set_shuffle
+    repeat_context: bool = False  # set_repeat_context
+    repeat_track: bool = False  # set_repeat_track
+    failing_commands: set[str] = field(default_factory=set)  # commands answered with an error event
     connections: int = 0
     received: list[dict[str, Any]] = field(default_factory=list)
     protocol_errors: list[str] = field(default_factory=list)
@@ -345,7 +356,10 @@ class MockSoloist:
         if self.mode == MODE_ERROR or (uri is not None and uri in self.invalid_uris):
             await self._send_event(writer, {"type": "error", "message": self.error_message or f"invalid uri: {uri}"})
             return
-        await self._answer_command(writer, command)
+        if command in self.failing_commands:
+            await self._send_event(writer, {"type": "error", "message": f"cannot execute {command}"})
+            return
+        await self._answer_command(writer, command, message)
 
     def _logged_in(self) -> bool:
         if self.mode == MODE_UNAUTHENTICATED or self.quirk in {QUIRK_NO_AUTH_QUERY, QUIRK_CLOSE_ON_AUTH_QUERY}:
@@ -363,11 +377,25 @@ class MockSoloist:
         auth = {"type": "auth_state", "logged_in": self._logged_in(), "is_active": True, "device_name": self.device_name}
         await self._send_event(writer, auth)
 
-    async def _answer_command(self, writer: asyncio.StreamWriter, command: object) -> None:
+    @property
+    def repeat_mode(self) -> str:
+        """The ``options.repeat`` value Soloist reports for the two repeat flags."""
+        if self.repeat_track:
+            return "track"
+        return "context" if self.repeat_context else "off"
+
+    async def _answer_command(self, writer: asyncio.StreamWriter, command: object, message: dict[str, Any]) -> None:
         if command == "get_state":  # query command: answered by playback_state, no command_result
-            snapshot = {"type": "playback_state", "status": self.playback_status, "is_active": True}
+            options = {"shuffle": self.shuffle, "repeat": self.repeat_mode}
+            snapshot = {"type": "playback_state", "status": self.playback_status, "is_active": True, "options": options}
             await self._send_event(writer, snapshot)
             return
+        if command in TOGGLE_COMMANDS:
+            enabled = message.get("enabled")
+            if not isinstance(enabled, bool):  # Soloist insists on a JSON boolean
+                await self._send_event(writer, {"type": "error", "message": f"{command}: enabled must be a boolean"})
+                return
+            setattr(self, TOGGLE_COMMANDS[str(command)], enabled)
         if command == "play":
             self.playback_status = "playing"
         elif command == "pause":

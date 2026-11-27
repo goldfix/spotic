@@ -4,6 +4,48 @@ Tutte le modifiche rilevanti di `spotic`. Formato basato su [Keep a Changelog](h
 versioni secondo [Semantic Versioning](https://semver.org/lang/it/). Le note di ogni release si scrivono a mano
 **prima** di lanciare la skill `release-packager`, che rifiuta di costruire una versione senza sezione `## [x.y.z]`.
 
+## [Unreleased]
+
+Iterazione 3: API Web di Spotify e navigazione della libreria. Rinominare questa sezione in `## [x.y.z]`
+prima di lanciare la skill `release-packager`.
+
+### Aggiunto
+- Login OAuth 2.0 con PKCE (`auth-login`, `auth-status`, `auth-logout`): serve il proprio client id Spotify
+  (`--client-id`, `SPOTIC_CLIENT_ID` o prompt, in chiaro; `--stdin` lo legge da stdin) e un redirect URI
+  loopback `http://127.0.0.1:8888/callback` (`--redirect-port`, `SPOTIC_OAUTH_PORT`). Le credenziali stanno in
+  `<data-dir>/web_auth.json` (scrittura atomica, `0600` su POSIX) e si rinnovano da sole.
+- Navigazione in sola lettura della libreria: `albums`, `playlists`, `artists`, `shows` e, per scendere nei
+  contenitori, `album-tracks`, `playlist-items`, `artist-albums`, `show-episodes` (id o URI). Tabelle di testo
+  con l'URI canonico di ogni riga, pronto per `spotic play`, oppure `--json`; opzioni `--limit`, `--offset`,
+  `--after`. La paginazione è sempre costruita da `spotic`: gli URL `next` di Spotify non vengono mai richiesti.
+- HTTPS tramite libcurl (nuovo submodule `curl/`, statico con Schannel su Windows: sempre un solo `spotic.exe`;
+  libcurl di sistema su Linux/macOS, opzione CMake `SPOTIC_USE_SYSTEM_CURL`). Solo `api.spotify.com` e
+  `accounts.spotify.com`, verifica del certificato, nessun redirect seguito, risposte limitate a 2 MiB.
+- Contratto di febbraio 2026: `playlist-items` usa `/v1/playlists/{id}/items`; le playlist non proprie sono marcate
+  `[restricted]` e un 403 spiega la restrizione della Development Mode; `artist-albums` accetta al massimo 10.
+- Il pacchetto di release include `LICENSE-curl`.
+
+### Aggiunto (Iterazione 3.1: controlli di riproduzione e ricerca)
+- Comandi `next`, `prev`, `shuffle on|off` e `repeat off|context|track` verso Soloist (`skip_next`, `skip_prev`,
+  `set_shuffle`, `set_repeat_context`, `set_repeat_track`). `repeat` invia i due flag nell'ordine documentato, si
+  ferma al primo errore e non ha una modalita' "toggle": `shuffle` e `repeat` richiedono il valore e lo validano
+  prima di aprire qualunque connessione. Accettano `--addr`/`--port` come `play` e `stop`.
+- Comando `search "<testo>"` (`GET /v1/search`) per tracce, album, artisti, playlist, podcast ed episodi, con
+  `--type`, `--limit` (1-10 per tipo, default 5), `--offset` (0-1000) e `--json`. Ogni riga riporta l'URI
+  canonico per `spotic play`. La query e' un solo argomento (tra virgolette); su Windows viene letta dalla riga di
+  comando wide, quindi i caratteri accentati o non latini arrivano corretti qualunque sia la code page.
+- Le playlist algoritmiche ed editoriali di Spotify (This Is..., Radio, Daily Mix) non vengono servite alle app
+  nuove e non compaiono nei risultati.
+
+### Modificato
+- Gli elementi `--json` delle tracce contengono anche `album` (stringa vuota fuori dai risultati di ricerca).
+- Il messaggio per `--addr`/`--port` fuori contesto elenca i sei comandi Soloist che li accettano.
+
+### Note
+- I piani Web API e Soloist sono indipendenti: `play`/`stop` non richiedono il login Web API e i comandi Web API
+  non richiedono Soloist; `auth-logout` non tocca le credenziali di Soloist.
+- Variabili d'ambiente per i test: `SPOTIC_WEB_API_URL`, `SPOTIC_ACCOUNTS_URL` (solo origini Spotify o loopback).
+
 ## [0.2.0]
 
 ### Aggiunto

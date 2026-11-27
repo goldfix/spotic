@@ -9,7 +9,7 @@ Un unico script Python: `.agents/skills/release-packager/scripts/release.py`.
 
 > Usare il Python del venv del progetto (`source py_env.sh activate`, `uv sync`): servono cmake, ninja, pytest e ruff.
 > Serve `bash` nel PATH (Git Bash su Windows; `System32\bash.exe` è WSL e viene scartato) e il toolchain C della piattaforma
-> (MSVC da `.env` su Windows, GCC/Clang su Linux/macOS), più il submodule `cJSON/`.
+> (MSVC da `.env` su Windows, GCC/Clang su Linux/macOS), più i submodule `cJSON/` e `curl/`.
 
 ## Quando usare questa skill
 - L'utente chiede di "rilasciare", "portare la versione a X.Y.Z" o di "preparare lo ZIP" per una piattaforma.
@@ -23,7 +23,7 @@ Un unico script Python: `.agents/skills/release-packager/scripts/release.py`.
 | `macos` | macOS (Clang) | `spotic-<ver>-macos-<arm64\|x86_64>.zip` | `spotic` (Mach-O, thin) |
 
 - **Niente cross-compilazione**: la piattaforma è quella dell'host; `--platform` esiste solo per esplicitarla e dà errore se non coincide. L'architettura è quella della macchina (un Mac Intel e uno Apple Silicon producono due ZIP diversi).
-- Ogni ZIP ha una cartella radice `spotic-<ver>-<piattaforma>-<arch>/` con: l'eseguibile (bit di esecuzione nello ZIP su Linux/macOS), `README.md`, `LICENSE`, `CHANGELOG.md`, `LICENSE-cJSON` (avviso MIT di cJSON, linkato nel binario).
+- Ogni ZIP ha una cartella radice `spotic-<ver>-<piattaforma>-<arch>/` con: l'eseguibile (bit di esecuzione nello ZIP su Linux/macOS), `README.md`, `LICENSE`, `CHANGELOG.md`, `LICENSE-cJSON` (avviso MIT di cJSON, linkato nel binario) e `LICENSE-curl` (`curl/COPYING`: libcurl è linkata staticamente su Windows).
 - **Mai** nel pacchetto: il binario di Soloist (licenza proprietaria, `spotic soloist-download` lo scarica a runtime), `.env`, `tmp/`, file di test.
 
 ## Flusso consigliato (tre macchine)
@@ -48,7 +48,7 @@ python .agents/skills/release-packager/scripts/release.py 0.3.0 --no-build      
 Versione `MAJOR.MINOR.PATCH` (ogni componente ≤ 65535). Una versione più bassa dell'attuale richiede `--force`.
 
 ## Cosa fa lo script (in ordine)
-1. **Controlli iniziali**: piattaforma = host; versione valida e non inferiore; `CHANGELOG.md` con `## [X.Y.Z]` (non per `--dry-run`/`--no-build`); submodule cJSON presente. Si ferma prima di toccare qualsiasi file.
+1. **Controlli iniziali**: piattaforma = host; versione valida e non inferiore; `CHANGELOG.md` con `## [X.Y.Z]` (non per `--dry-run`/`--no-build`); submodule cJSON e curl presenti. Si ferma prima di toccare qualsiasi file.
 2. **Bump** (idempotente, conserva CRLF/LF, fallisce se un pattern manca): `CMakeLists.txt` (`project(spotic VERSION ...)`), `src/main.c` (`SPOTIC_VERSION`), `pyproject.toml` (solo la versione del progetto). Con `--package-only` non scrive nulla.
 3. **Build e test** con `scripts/build.sh`: Debug (su GCC/Clang con ASan/UBSan) → `test_c_units` → `pytest` → `ruff check` e `ruff format --check` (su `tests/` e sullo script stesso); poi **Release da zero** (la cartella `tmp/build-release` viene cancellata) → `test_c_units` → `pytest` sul binario Release. `--skip-tests` salta Debug e ruff. Si ferma al primo errore.
 4. **ZIP** `tmp/dist/<nome>.zip` (timestamp da `SOURCE_DATE_EPOCH` se impostata).

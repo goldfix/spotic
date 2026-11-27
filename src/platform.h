@@ -118,10 +118,84 @@ int platform_tcp_send_all(spotic_socket_t sock, const uint8_t *buf, size_t len);
 int platform_tcp_recv_exact(spotic_socket_t sock, uint8_t *buf, size_t len);
 
 /**
+ * @brief Copies command-line argument `index` as UTF-8 into `out`.
+ *
+ * On Windows `argv` holds the ANSI code page, which mangles or drops non-ASCII characters (an accented
+ * artist name in a search); the wide command line is converted instead, so any Unicode text arrives intact.
+ * On POSIX the bytes are copied as they are. Use it for text that is sent to a Unicode-aware service,
+ * never for file paths (the rest of the program talks to the OS through the ANSI APIs).
+ *
+ * @param argc The `argc` given to main().
+ * @param argv The `argv` given to main().
+ * @param index Which argument to copy (0 <= index < argc).
+ * @param out Destination buffer; null-terminated on success.
+ * @param out_cap Capacity of `out`.
+ * @return 0 on success, -1 on invalid arguments or when the text does not fit.
+ */
+int platform_arg_utf8(int argc, char **argv, int index, char *out, size_t out_cap);
+
+/**
+ * @brief Makes the console interpret the output as UTF-8 (Windows consoles only).
+ *
+ * Library names and titles are UTF-8: a console left on its legacy code page would print mojibake.
+ * Does nothing when stdout is not a console, and always on POSIX. Pair it with
+ * platform_console_restore() so the user's console is left as it was found.
+ *
+ * @return The previous code page to hand back to platform_console_restore(), or 0 when unchanged.
+ */
+unsigned platform_console_set_utf8(void);
+
+/** @brief Restores the code page returned by platform_console_set_utf8() (0 is ignored). */
+void platform_console_restore(unsigned previous_codepage);
+
+/**
+ * @brief Opens a TCP listening socket bound strictly to 127.0.0.1:`port` (never a wildcard).
+ *
+ * Meant for the one-shot OAuth callback. POSIX sets SO_REUSEADDR (a restart is not blocked by
+ * TIME_WAIT); Windows sets SO_EXCLUSIVEADDRUSE instead, because there SO_REUSEADDR would let
+ * another process bind the same port and steal the callback. A port that is already in use
+ * therefore fails on both.
+ *
+ * @param port TCP port in range [1, 65535].
+ * @param out_sock Receives the listening socket; SPOTIC_INVALID_SOCKET on failure.
+ * @return 0 on success, -1 on failure (including port in use).
+ */
+int platform_tcp_listen_loopback(uint16_t port, spotic_socket_t *out_sock);
+
+/**
+ * @brief Waits up to `timeout_ms` for a client of `listen_sock` and accepts it.
+ *
+ * The accepted socket is blocking, with `io_timeout_ms` applied to send and receive.
+ *
+ * @param listen_sock Socket from platform_tcp_listen_loopback().
+ * @param timeout_ms Maximum wait for an incoming connection.
+ * @param io_timeout_ms Send/receive timeout for the accepted socket (must be > 0).
+ * @param out_client Receives the client socket on success (owned by the caller).
+ * @return 0 when a client was accepted, 1 on timeout, -1 on error.
+ */
+int platform_tcp_accept(spotic_socket_t listen_sock, uint32_t timeout_ms, uint32_t io_timeout_ms,
+                        spotic_socket_t *out_client);
+
+/**
+ * @brief Reads up to `cap` bytes with one recv() call (the caller loops until the request ends).
+ * @param sock Connected socket.
+ * @param buf Destination buffer of at least `cap` bytes.
+ * @param cap Capacity of `buf` (> 0).
+ * @return Number of bytes read (> 0), 0 on a clean EOF, -1 on error or receive timeout.
+ */
+int platform_tcp_recv_some(spotic_socket_t sock, uint8_t *buf, size_t cap);
+
+/**
  * @brief Closes `*sock` if valid and resets it to SPOTIC_INVALID_SOCKET.
  * @param sock Pointer to the socket handle; may be NULL.
  */
 void platform_tcp_close(spotic_socket_t *sock);
+
+/**
+ * @brief Returns the wall-clock time as seconds since the Unix epoch (token expiry).
+ * @return Seconds since 1970-01-01 UTC, or 0 when the clock cannot be read.
+ */
+int64_t platform_unix_time_s(void);
 
 /**
  * @brief Fills `buf` with `len` cryptographically secure random bytes.
@@ -156,6 +230,21 @@ uint64_t platform_now_ms(void);
  *         file does not fit in `cap`.
  */
 int platform_read_file(const char *path, char *buf, size_t cap, size_t *out_len);
+
+/**
+ * @brief Writes `data` to `path` atomically: sibling "<path>.tmp", flush, then rename over `path`.
+ *
+ * A reader sees either the old or the new content, never a partial file, and a failure
+ * leaves `path` untouched and no ".tmp" behind. The parent directory must exist.
+ *
+ * @param path Destination file (at most SPOTIC_PATH_CAP - 5 characters).
+ * @param data Bytes to write (may be NULL only when `len` is 0).
+ * @param len Number of bytes.
+ * @param owner_only On POSIX the file is created with mode 0600 instead of 0644. Windows has no
+ *                   mode bits: the file inherits the ACL of its directory (the user profile).
+ * @return 0 on success, -1 on failure.
+ */
+int platform_write_file_atomic(const char *path, const void *data, size_t len, bool owner_only);
 
 /**
  * @brief Creates `path` and every missing parent directory (`mkdir -p`).

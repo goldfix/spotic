@@ -3,11 +3,14 @@
 A lightweight, fast and portable Spotify client written in **pure C11**, designed to run without an
 open desktop application or web browser.
 
-`spotic` does not talk to the Spotify Web API itself: it drives a local
+`spotic` plays through a local
 [Spotify Soloist](https://developer.spotify.com/documentation/soloist/tutorials/getting-started)
-instance through its loopback WebSocket API. Credentials, pairing and audio playback stay inside
+instance, driven over its loopback WebSocket API. Credentials, pairing and audio playback stay inside
 Soloist. Since Iteration 2 `spotic` also **provisions and manages Soloist for you**: it downloads
-the official binary, stores the API key and starts, stops and supervises the daemon.
+the official binary, stores the API key and starts, stops and supervises the daemon. Since
+Iteration 3 it also browses your library (albums, playlists, followed artists, podcasts and their
+contents) through the Spotify Web API, an independent plane that meets playback only at the canonical
+Spotify URI.
 
 ## Status
 
@@ -17,7 +20,7 @@ the official binary, stores the API key and starts, stops and supervises the dae
 - `spotic stop` pauses playback (the Soloist daemon keeps running).
 - Endpoint discovery via CLI flags, environment variables, Soloist's `ws.addr` / `ws.port` files,
   or the default `127.0.0.1:9090`.
-- Self-contained RFC 6455 WebSocket client with no TLS, OpenSSL, libcurl or libwebsockets dependency.
+- Self-contained RFC 6455 WebSocket client (plaintext loopback: no TLS involved).
 - Strict canonical-URI validation (Base62 only) before any network activity.
 
 **Iteration 2 - Soloist lifecycle and provisioning**
@@ -28,8 +31,23 @@ the official binary, stores the API key and starts, stops and supervises the dae
 - `soloist-start` / `soloist-stop` / `soloist-status` manage a background daemon.
 - `run` runs Soloist in the foreground and **always** stops it when `spotic` ends.
 
-Not yet implemented (roadmap): web URL parsing, TUI, Spotify Web API search, artist biography,
-`next`/`prev`/`seek`/`volume`/`shuffle`/`repeat`.
+**Iteration 3 - Spotify Web API and library navigation**
+
+- `auth-login` / `auth-status` / `auth-logout`: OAuth 2.0 PKCE with your own client id and a
+  loopback callback; tokens are stored in `<data-dir>/web_auth.json` and refreshed transparently.
+- `albums`, `playlists`, `artists`, `shows` and the drill-downs `album-tracks`, `playlist-items`,
+  `artist-albums`, `show-episodes`, as text tables or `--json`, with client-driven pagination.
+- HTTPS through [libcurl](https://curl.se/libcurl/) (the only new dependency), with an origin
+  allow-list, no redirects and bounded responses.
+
+**Iteration 3.1 - playback controls and search**
+
+- `next`, `prev`, `shuffle on|off` and `repeat off|context|track` drive Soloist's transport controls.
+- `search "<query>"` searches tracks, albums, artists, playlists, shows and episodes through the Web
+  API, as text sections or `--json`, with the URI of every hit ready for `spotic play`.
+
+Not yet implemented (roadmap): web URL parsing, TUI, response cache, artist biography,
+`seek`/`volume`, queue handling and library changes (save, follow).
 
 ## Quick start
 
@@ -46,6 +64,26 @@ spotic soloist-stop
 
 Or keep Soloist tied to a terminal: `spotic run` (Ctrl+C stops Soloist and `spotic`).
 
+Browse your library and play what you find (needs your own Spotify application, see
+[Spotify Web API commands](#spotify-web-api-commands-auth--and-library-browsing)):
+
+```bash
+spotic auth-login --client-id <your client id>   # one-time: approve spotic in the browser
+spotic albums --limit 5
+spotic album-tracks spotify:album:4m2880jivSbbyEGAKfITCa
+spotic play spotify:track:0dEIca2nhcxDUV8C5QkPYb
+spotic search "daft punk" --type track,album --limit 3
+```
+
+Control playback (needs the daemon, not the Web API login):
+
+```bash
+spotic next
+spotic prev
+spotic shuffle on
+spotic repeat context      # off | context | track
+```
+
 Soloist builds expire 90 days after they were built. When `spotic` reports an expired build
 (exit code `4`), run `spotic soloist-download` again.
 
@@ -57,14 +95,20 @@ Soloist builds expire 90 days after they were built. When `spotic` reports an ex
 | Build system | CMake >= 3.16 with the Ninja generator |
 | Python (tests) | 3.11 - 3.12, managed with [uv](https://docs.astral.sh/uv/) |
 | Runtime tools | `curl` and `tar` (only for `soloist-download`; built into Windows 10 1803+, `bsdtar` extracts the `.zip`) |
+| HTTPS (Web API) | libcurl: built from the `curl/` submodule on Windows (static, Schannel, no DLL); on Linux/macOS the system libcurl (`libcurl4-openssl-dev` / `libcurl-devel`; macOS ships it) |
 | Supported Soloist platforms | Linux x86_64 / AArch64 / ARM32, macOS Apple Silicon, Windows x86_64 |
 
-`cJSON` is provided as a git submodule in `cJSON/` (MIT) and compiled as a dedicated CMake
-target. Initialise it once after cloning:
+`cJSON` and `curl` are git submodules (`cJSON/`, MIT; `curl/`, the curl license) compiled as dedicated
+CMake targets. Initialise them once after cloning:
 
 ```bash
 git submodule update --init --recursive
 ```
+
+Windows always builds `curl/` (a minimal static libcurl: HTTP(S) only, Windows' own TLS stack, no zlib,
+no extra DLL; it needs CMake >= 3.18, which `uv sync` provides in `.venv`). Linux/macOS use the system
+libcurl by default; `-DSPOTIC_USE_SYSTEM_CURL=OFF` builds the submodule there too (then OpenSSL is
+needed). The `curl/` sources are never patched: every setting is one of curl's documented CMake options.
 
 ### Windows toolchain notes
 
@@ -79,7 +123,7 @@ ship them) and are installed by `uv` together with the Python tooling.
 ```bash
 source py_env.sh activate          # loads .env and activates .venv
 uv sync                            # installs ruff, pytest, cmake, ninja
-git submodule update --init --recursive   # one-time, fetches cJSON
+git submodule update --init --recursive   # one-time, fetches cJSON and curl
 ```
 
 ## Build
@@ -102,19 +146,21 @@ cmake --build tmp/build-debug
 All build output lives under `tmp/`, which is git-ignored. First-party sources are compiled with
 `-Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -Wformat=2 -Wformat-security
 -Wnull-dereference -Wdouble-promotion -Wundef -Wstrict-prototypes -Wmissing-prototypes`
-(`/W4 /WX /sdl /GS /guard:cf` on MSVC). The cJSON submodule is built as a separate target with
-warnings disabled so third-party code can never mask or break the strict first-party build.
+(`/W4 /WX /sdl /GS /guard:cf` on MSVC). The cJSON and curl submodules are built as separate targets
+with their own warning settings, so third-party code can never mask or break the strict first-party build.
 
 On MSVC the C runtime is linked **statically** (`MultiThreaded[Debug]`), so both
 `tmp/build-debug/spotic.exe` and `tmp/build-release/spotic.exe` run from any shell without the
 Visual Studio environment or the VC++ redistributable (`ucrtbased.dll` / `vcruntime140d.dll`).
-Their only DLL imports are `WS2_32.dll`, `bcrypt.dll` and `KERNEL32.dll`. Use
+Their only DLL imports are Windows system libraries (`WS2_32`, `bcrypt`, `CRYPT32`, `Secur32`,
+`IPHLPAPI`, `KERNEL32`): libcurl is linked statically. Use
 `-DSPOTIC_STATIC_MSVC_RUNTIME=OFF` if a dynamically linked CRT is needed (e.g. MSVC ASan).
 
 The code paths that Windows does not compile (POSIX processes, termios, procfs, macOS libproc) can be
 checked from any host with `bash scripts/check_posix.sh`: it cross-compiles every source for Linux
-(x86_64, AArch64, ARM32) and macOS (arm64, x86_64) with the strict flags using zig's clang
-(`uvx`, compile only; running them still requires a real Linux/macOS machine).
+(x86_64, AArch64, ARM32) and macOS (arm64, x86_64) with the strict flags using zig's clang and the
+headers of the `curl/` submodule (`uvx`, compile only; running them still requires a real Linux/macOS
+machine).
 
 ## Usage
 
@@ -125,6 +171,11 @@ Playback commands (need a running Soloist):
   play [URI]          Play a canonical Spotify URI (spotify:<type>:<id>),
                       or resume playback if no argument is provided.
   stop                Pause playback (the Soloist daemon keeps running).
+  next                Skip to the next track.
+  prev                Skip to the previous track (or restart the current one).
+  shuffle <on|off>    Turn shuffle on or off (also true/false/1/0).
+  repeat <off|context|track>
+                      Set the repeat mode (context = album/playlist/artist).
 
 Soloist provisioning and lifecycle commands:
   soloist-download    Download and install the official Soloist binary.
@@ -134,28 +185,195 @@ Soloist provisioning and lifecycle commands:
   soloist-status      Show binary, daemon and session status.
   run                 Run Soloist in the foreground; it is stopped when spotic exits.
 
+Spotify Web API commands (no Soloist needed; they list what `play` can play):
+  auth-login          Log in to the Web API (OAuth 2.0 PKCE, needs your own client id).
+  auth-status         Show the stored Web API login (no network access).
+  auth-logout         Delete the stored Web API login.
+  albums              Saved albums.
+  playlists           Your playlists.
+  artists             Followed artists.
+  shows               Saved podcast shows.
+  album-tracks <ID|URI>     Tracks of an album.
+  playlist-items <ID|URI>   Items of a playlist you own or collaborate on.
+  artist-albums <ID|URI>    Releases of an artist.
+  show-episodes <ID|URI>    Episodes of a podcast show.
+  search "<QUERY>"  Search the catalog: tracks, albums, artists, playlists, shows, episodes.
+
 Command options:
   --force             (soloist-download) Re-download even if already installed.
-  --stdin             (soloist-key) Read the key from stdin without a terminal prompt.
+  --stdin             (soloist-key, auth-login) Read the key / client id from stdin.
+  --client-id <ID>    (auth-login) Spotify app client id (or $SPOTIC_CLIENT_ID).
+  --redirect-port <P> (auth-login) Loopback callback port, 1024-65535
+                      (default: 8888, or $SPOTIC_OAUTH_PORT)
+  --limit <N>         (Web API lists) Page size, 1-50 (artist-albums, search: 1-10;
+                      default 20; artist-albums 10; search 5 per type)
+  --offset <N>        (Web API lists except artists) First item, 0-1000000 (search: 0-1000)
+  --after <ID>        (artists) Cursor printed by the previous page
+  --type <LIST>       (search) Comma-separated types to search: track,album,artist,
+                      playlist,show,episode (default: all six)
+  --json              (Web API lists, search, auth-status) Machine-readable output
 
 Global options:
   --spotic-dir <DIR>  Base directory for binary, data, cache and log
                       (default: $SPOTIC_HOME or ~/.spotic)
-  --addr <IP>         (play, stop) Soloist WebSocket address (default: 127.0.0.1)
-  --port <PORT>       (play, stop) Soloist WebSocket port (default: 9090)
+  --addr <IP>         (play, stop, next, prev, shuffle, repeat) Soloist WebSocket address
+                      (default: 127.0.0.1)
+  --port <PORT>       (play, stop, next, prev, shuffle, repeat) Soloist WebSocket port
+                      (default: 9090)
   --data-dir <DIR>    Soloist data directory (default: <spotic-dir>/data)
-  --timeout <MS>      Network/startup timeout in milliseconds
-                      (default: 3000; 5000 for soloist-start and run)
+  --timeout <MS>      Network/startup timeout in milliseconds (default: 3000;
+                      5000 for soloist-start and run; 10000 for Web API requests;
+                      120000 for the auth-login callback wait)
   -h, --help          Show this help message and exit
   -v, --version       Show version information and exit
+
+Exit codes: 0 ok, 1 usage, 2 network/provisioning, 3 protocol/state, 4 Soloist build expired.
 ```
 
 Options that make no sense for the chosen command are rejected (exit `1`) instead of being silently
-ignored: `--force` only with `soloist-download`, `--stdin` only with `soloist-key`, `--addr` /
-`--port` only with `play` and `stop`.
+ignored: `--force` only with `soloist-download`, `--stdin` only with `soloist-key` and `auth-login`,
+`--addr` / `--port` only with the Soloist playback commands (`play`, `stop`, `next`, `prev`, `shuffle`,
+`repeat`), `--client-id` / `--redirect-port` only with `auth-login`, `--limit` / `--offset` / `--after` /
+`--json` only with the Web API lists and `search` (`--offset` not with `artists`, `--after` only with
+`artists`, `--json` also with `auth-status`), `--type` only with `search`.
 
 Only canonical URIs of type `track`, `album`, `playlist` or `episode` are accepted, with a Base62
 identifier of 1 to 64 characters. Web links (`https://open.spotify.com/...`) are rejected.
+
+### Playback controls (`next`, `prev`, `shuffle`, `repeat`)
+
+Soloist exposes the transport controls, so they are plain commands (they need a running, paired
+Soloist and accept `--addr` / `--port` like `play` and `stop`):
+
+| Command | Sends | Output |
+| :--- | :--- | :--- |
+| `spotic next` | `skip_next` | `skipped to the next track` |
+| `spotic prev` | `skip_prev` (Soloist may restart the current track instead: it is Spotify's usual "previous" behaviour) | `skipped to the previous track` |
+| `spotic shuffle on\|off` | `set_shuffle` with a JSON boolean (`true`/`false`/`1`/`0` also work) | `shuffle on` / `shuffle off` |
+| `spotic repeat off\|context\|track` | the two repeat commands, see below | `repeat <mode>` |
+
+Soloist keeps two independent repeat flags, so `repeat` sends both, always turning the one that is
+being switched *off* first (the two are never enabled together): `off` = `set_repeat_track false`,
+then `set_repeat_context false`; `context` = track `false`, then context `true`; `track` = context
+`false`, then track `true`. `context` repeats the current album, playlist or artist. If a step fails
+the rest is not sent and the command exits `3` with Soloist's message.
+
+`shuffle` and `repeat` need their value (a missing or unknown one exits `1` before any connection,
+there is no toggle) and they do not read the current state. The current values are
+`options.shuffle` / `options.repeat` of Soloist's `playback_state`.
+
+### Spotify Web API commands (`auth-*` and library browsing)
+
+Soloist plays but cannot browse. Since Iteration 3 `spotic` also reads your library through the
+**Spotify Web API**, so every item it lists can be played with `spotic play <uri>` (or drilled into
+with the next command). The Web API plane is independent from Soloist: no daemon is needed, nothing is
+sent to Soloist, and `play`/`stop` never call the Web API.
+
+**Login (`auth-login`, OAuth 2.0 Authorization Code with PKCE).** You bring your own application:
+
+1. Create an app at <https://developer.spotify.com/dashboard> and add this exact **Redirect URI**
+   in its settings: `http://127.0.0.1:8888/callback` (Spotify rejects `localhost`; use another
+   port with `--redirect-port` or `SPOTIC_OAUTH_PORT`, and register that one instead).
+2. In *User Management* of a Development Mode app, add your Spotify account.
+3. Run `spotic auth-login`. The client id comes from `--client-id`, else `$SPOTIC_CLIENT_ID`, else
+   it is asked on the terminal (`--stdin` reads it from stdin without a prompt). It is not a secret.
+4. `spotic` listens on `127.0.0.1` only, prints the authorization URL (it never starts a browser),
+   waits for the redirect (120 s, `--timeout` changes it), checks the `state`, exchanges the code with
+   the PKCE verifier and stores the session in `<data-dir>/web_auth.json` (atomic write, mode `0600`
+   on POSIX). Tokens are refreshed automatically: before a request when they are about to expire, and
+   once after an unexpected `401`.
+
+`auth-status` shows the stored login without any network access (`--json` available; the client id is
+shortened and tokens are never shown). `auth-logout` deletes only `web_auth.json`; Soloist's own
+credentials in `<data-dir>/credentials/` are never touched.
+
+**Browsing.** `albums`, `playlists`, `artists` and `shows` list your library; `album-tracks`,
+`playlist-items`, `artist-albums` and `show-episodes` take an id or a `spotify:<type>:<id>` URI.
+Every row shows its canonical URI:
+
+```text
+$ spotic albums --limit 2
+1. Random Access Memories — Daft Punk (2013, 13 tracks)  spotify:album:4m2880jivSbbyEGAKfITCa
+2. Discovery — Daft Punk (2001, 14 tracks)               spotify:album:2noRn2Aes5aoNVsU6iWThc
+Showing 1-2 of 48 (next: --offset 2)
+
+$ spotic album-tracks spotify:album:4m2880jivSbbyEGAKfITCa --limit 1
+1. Give Life Back to Music — Daft Punk [04:35]  spotify:track:0dEIca2nhcxDUV8C5QkPYb
+Showing 1-1 of 13 (next: --offset 1)
+
+$ spotic play spotify:track:0dEIca2nhcxDUV8C5QkPYb
+```
+
+- `--limit` is 1-50 (default 20); `artist-albums` accepts 1-10 (default 10), Spotify's 2026 limit
+  (and `search` too, see below).
+  `--offset` is 0-1000000. `artists` is cursor-paginated: use the id printed as `next: --after <id>`
+  (`--offset` is rejected there). Out-of-range values exit `1` before any request.
+- Paging is always built by `spotic` from the endpoint, `limit` and `offset`/`after`; the `next` URLs
+  returned by Spotify are never requested (one of them points to a removed endpoint, and following
+  server-supplied URLs could send your token elsewhere).
+- Text output replaces control characters of every Spotify-supplied string with `?`, so a hostile
+  title cannot inject terminal escape sequences. Durations are `MM:SS` (`H:MM:SS` from one hour).
+- `--json` prints one compact document built from `spotic`'s own structures, never Spotify's raw body:
+  `{"kind":"albums","pagination":{...},"items":[...]}`. `pagination` has `mode` (`offset` or
+  `cursor`), `limit`, `count`, `total`, `has_next` and `next_offset` (offset mode, with `offset`) or
+  `next_after` (cursor mode); the next position is `null` on the last page. Errors go to stderr only.
+- Empty lists print a single friendly line (`No saved albums found.`) and exit `0`.
+- In Development Mode Spotify lists the items of playlists you **own or collaborate on** only. Other
+  playlists are marked `[restricted: items not listable]` in `playlists`, and `playlist-items` on them
+  answers HTTP 403: `spotic` explains it and suggests `spotic play spotify:playlist:<id>`, which still
+  works. `playlist-items` uses the 2026 endpoint `GET /v1/playlists/{id}/items` (`items[].item`) and
+  lists podcast episodes too; a `null` entry (removed or unavailable content) is skipped, a local file
+  is listed without a URI.
+- HTTP 429 is reported with its `Retry-After` (`spotic` never sleeps for it); redirects are never
+  followed; every other 4xx exits `3`, 5xx and transport failures exit `2`.
+
+**Search.** `spotic search "<query>"` searches the catalog (`GET /v1/search`) and prints one section
+per type: tracks, albums, artists, playlists, shows and episodes, each row ending with the canonical URI:
+
+```text
+$ spotic search "daft punk" --type track,artist --limit 2
+Tracks
+1. One More Time — Daft Punk (Discovery) [05:20]  spotify:track:0DiWol3AO6WpXZgp0goxAV
+2. Get Lucky — Daft Punk, Pharrell Williams (Random Access Memories) [06:09]  spotify:track:2Foc5Q5nqNiosCNqttzHof
+
+Artists
+1. Daft Punk [electro, french house]  spotify:artist:4tZwfgrHOc3mvqYlEYSvVi
+2. Thomas Bangalter  spotify:artist:1eVVSuHqUPV9ItLjJdJTBs
+
+Next page: --offset 2
+
+$ spotic play spotify:track:0DiWol3AO6WpXZgp0goxAV
+```
+
+- The query is **one argument**: quote it. It has 1 to 200 bytes, no control characters and at least one
+  non-space character; Spotify's field filters work as usual (`artist:"Miles Davis" year:1959`).
+  A query that starts with `-` is read as an option and cannot be given. On Windows the query is read
+  from the wide command line, so accented and non-Latin text arrives intact whatever the code page.
+- `--type` takes a comma-separated list of `track`, `album`, `artist`, `playlist`, `show`, `episode`
+  (default: all six). The sections always appear in that order, whatever the order given.
+- Spotify's 2026 limits apply: `--limit` is 1-10 **per type** (default 5) and `--offset` 0-1000, shared by
+  all the types. `Next page: --offset N` appears while any type has more results (`N` = offset + limit);
+  a type that has run out simply prints fewer rows. Spotify never serves past offset 1000, so no hint is
+  given beyond it. `market` is not sent: with a user token Spotify uses the country of the account.
+- `--json` prints `{"kind":"search","query":...,"limit":...,"offset":...,"has_next":...,"next_offset":...,
+  "types":[...],"results":{"tracks":{"pagination":{...},"items":[...]},...}}`, one entry in `results` per
+  requested type (`tracks`, `albums`, `artists`, `playlists`, `shows`, `episodes`). Each `pagination` is the
+  same object as in the library views (with that type's own `total` and `next_offset`); the top-level
+  `has_next` / `next_offset` follow the same rule (`next_offset` is `null` on the last page). Track items also carry the `album` title
+  (an empty string outside search results, e.g. in `album-tracks`).
+- `null` entries (Spotify sometimes returns them) are skipped; a type that Spotify leaves out of the answer
+  is reported as `no results`. Nothing found prints `No results for "<query>".` and exits `0`.
+- Search results do **not** tell whether the items of a playlist can be listed, so playlists found by
+  `search` carry no `[restricted]` marker. **Spotify's own algorithmic and editorial playlists (This Is...,
+  Radio, Daily Mix, Discover Weekly) are not served to new apps and will not appear**; if you have such
+  a URI (the *Share* menu of the Spotify app), `spotic play spotify:playlist:<id>` still plays it.
+- The same Web API plumbing as the library views applies: the stored login is required (`auth-login`),
+  an expired token is refreshed once, redirects are never followed and failures exit `2`/`3` as described
+  under *Exit codes*. No scope is needed for search.
+
+Environment overrides meant for the test suite: `SPOTIC_WEB_API_URL` and `SPOTIC_ACCOUNTS_URL` replace
+the two Spotify origins. Only `https://api.spotify.com`, `https://accounts.spotify.com` and plain-HTTP
+`http://127.0.0.1:<port>` / `http://localhost:<port>` origins are accepted (exit `1` otherwise).
 
 ### Directory layout
 
@@ -243,7 +461,7 @@ stopped on every exit path:
 `run` refuses to start while a background daemon holds `soloist.pid`. If Soloist dies on its own,
 `run` reports it and exits `3` (`4` for an expired build).
 
-### Endpoint discovery (play, stop)
+### Endpoint discovery (play, stop, next, prev, shuffle, repeat)
 
 For each of address and port, the first available source wins:
 
@@ -253,7 +471,7 @@ For each of address and port, the first available source wins:
    from `--data-dir`, `SPOTIC_SOLOIST_DATA_DIR`, or `<spotic-dir>/data`.
 4. Built-in default `127.0.0.1:9090`.
 
-On `play` and `stop` `spotic` ensures `<spotic-dir>/data` and `<spotic-dir>/cache` exist (owner-only
+On the Soloist playback commands `spotic` ensures `<spotic-dir>/data` and `<spotic-dir>/cache` exist (owner-only
 permissions on POSIX). Informational commands (`--help`, `--version`) and rejected commands create
 nothing.
 
@@ -284,10 +502,10 @@ that bound (IP literals skip it).
 
 | Code | Meaning |
 | :--- | :--- |
-| `0` | Success (command acknowledged, binary installed, key stored, daemon started/stopped, `run` ended by the user) |
-| `1` | Invalid arguments, unknown command, invalid URI, invalid API key / download URL, unsupported platform |
-| `2` | Network failure (Soloist not running, handshake failure, timeout), Soloist binary missing, download or extraction failure |
-| `3` | Soloist protocol/state error: not logged in, `error` event, failed or unfinished start, daemon stopped/unreachable (`soloist-status`), unusable binary |
+| `0` | Success (command acknowledged, binary installed, key stored, daemon started/stopped, `run` ended by the user, Web API data listed - an empty list included) |
+| `1` | Invalid arguments, unknown command, invalid URI/id, out-of-range `--limit`/`--offset`, invalid client id, unsafe `SPOTIC_*_URL`, invalid API key / download URL, unsupported platform |
+| `2` | Network failure (Soloist not running, handshake failure, timeout, Web API unreachable, HTTP 5xx, oversized response, OAuth port busy or callback timeout), Soloist binary missing, download or extraction failure |
+| `3` | Protocol/state error: Soloist not logged in, `error` event, failed start, unusable binary; Web API not logged in (`auth-login` needed), OAuth denied or `state` mismatch, refresh rejected, HTTP 3xx/401/403/404/429, malformed JSON |
 | `4` | Soloist build expired (90-day limit): run `spotic soloist-download` |
 
 Soloist opens its WebSocket before the stored session has finished restoring, so a "not logged in" answer is
@@ -302,14 +520,14 @@ remembered in the data directory. Then retry.
 ## Testing
 
 ```bash
-# C unit tests (no sockets or external programs): URI validation, JSON builders, event parsing,
-# SHA-1/Base64 vectors, frame encoding, endpoint parsing, file/process helpers (the test binary
-# re-runs itself as the child program)
+# C unit tests (no external programs): URI validation, JSON builders, event parsing, SHA-1/SHA-256/
+# Base64 vectors (RFC 7636 PKCE included), frame encoding, endpoint parsing, file/process helpers
+# (the test binary re-runs itself as the child program), Web API parsers and the OAuth callback
 ./tmp/build-debug/test_c_units.exe          # Linux/macOS: ./tmp/build-debug/test_c_units
 # or via CTest (scratch files go to the build tree); works with the minimum CMake 3.16
 cmake --build tmp/build-debug --target test
 
-# Python integration tests (mock WebSocket Soloist + mock `soloist` executable)
+# Python integration tests (mock WebSocket Soloist + mock `soloist` executable + mock Web API)
 # -B keeps __pycache__ out of tests/ (caches belong under tmp/)
 python -B -m pytest tests/ -v
 
@@ -321,8 +539,17 @@ uv run ruff format --check tests/
 `SPOTIC_BIN=/path/to/spotic` overrides the binary under test (the mock launcher is taken from the
 same directory); otherwise the first `tmp/build-*/spotic(.exe)` in alphabetical order is used.
 The playback tests run with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`), the lifecycle tests
-with one directory per test under `tmp/lifecycle`: your real `~/.spotic` and any Soloist you run are
-never touched.
+with one directory per test under `tmp/lifecycle` and the Web API tests under `tmp/webapi`: your real
+`~/.spotic` and any Soloist you run are never touched.
+
+`tests/mock_web_api.py` serves the accounts service (`/api/token`, verifying the PKCE challenge) and the
+library endpoints of the 2026 contract on loopback, driven by `SPOTIC_ACCOUNTS_URL` /
+`SPOTIC_WEB_API_URL`. Its *quirks* (`expired_token_once`, `refresh_no_rotate`, `refresh_revoked`,
+`always_401`, `rate_limited_429`, `playlist_forbidden_403`, `broken_next_url`, `playlist_null_and_mixed`,
+`redirect_302`, `oversized_body`, `malformed_json`, `hostile_ansi_names`, `hang`, `server_error_500`,
+`empty`, `search_nulls`, `search_omits_sections`) each back a test of one rule; `/v1/search` enforces
+the 2026 limits (at most 10 results per type, offset up to 1000) so an over-limit request fails the test. TLS certificate verification cannot be exercised offline (the
+allow-list forbids HTTPS to loopback): it was checked once against the real Spotify endpoints.
 
 `tests/mock_soloist.py` is a standard-library-only RFC 6455 server. Two knobs configure it:
 
@@ -339,6 +566,11 @@ copied to `<spotic-dir>/soloist[.exe]` that starts it. Environment switches such
 `MOCK_SOLOIST_HANG` and `MOCK_SOLOIST_START_DELAY_MS` simulate the failure modes (see
 `emulate_soloist`).
 
+The mock also behaves like Soloist for the playback controls: it rejects an `enabled` that is not a JSON
+boolean, keeps the shuffle and the two repeat flags (reported as `options.shuffle` / `options.repeat` by
+`get_state`) and can be told that given commands fail (`failing_commands`), which is how the second step
+of `repeat` is tested.
+
 It also fails the test run if the client ever sends an unmasked, fragmented or oversized frame, and
 the WebSocket part can be run standalone:
 
@@ -353,7 +585,7 @@ Version and packaging are handled by the `release-packager` skill
 `src/main.c` and `pyproject.toml`, runs the whole test suite and writes
 `tmp/dist/spotic-<version>-<windows|linux|macos>-<arch>.zip` plus a `.sha256`. Every package is built
 on its own operating system (no cross-compilation); the ZIP contains the executable, `README.md`,
-`LICENSE`, `CHANGELOG.md` and the cJSON license, never Soloist. The release notes go in
+`LICENSE`, `CHANGELOG.md` and the cJSON and curl licenses, never Soloist. The release notes go in
 `CHANGELOG.md` (`## [x.y.z]`) before running the script.
 
 ```bash
@@ -366,24 +598,34 @@ python .agents/skills/release-packager/scripts/release.py 0.3.0 --package-only #
 
 ```text
 cJSON/                upstream cJSON git submodule (MIT), built as spotic_cjson
+curl/                 upstream curl git submodule (libcurl, static on Windows); never patched
 src/
   main.c              CLI parsing, directory/endpoint resolution, dispatch
   exit_codes.h        exit codes shared by all commands
-  platform.h/.c       sockets, CSPRNG, clock, files/directories, path helpers
+  platform.h/.c       sockets, CSPRNG, clock, files/directories, path helpers, UTF-8 arguments
   platform_proc.c     child processes, terminal input, termination signals (POSIX/Win32)
   endpoint.h/.c       ws.addr / ws.port parsing and validation
   uri_parser.h/.c     canonical Spotify URI validation (Base62)
   ws_client.h/.c      RFC 6455 client: SHA-1, Base64, handshake, framing, masking
-  soloist_proto.h/.c  Soloist JSON commands and event parsing
+  soloist_proto.h/.c  Soloist JSON commands (play, pause, skip, shuffle, repeat) and event parsing
   soloist_install.h/.c  binary check, download/extract/install, API key setup
   soloist_proc.h/.c   daemon start/stop/status and supervised run
+  crypto_util.h/.c    SHA-256, Base64URL, percent-encoding, constant-time compare (PKCE primitives)
+  http_client.h/.c    libcurl HTTPS client: origin allow-list, no redirects, 2 MiB cap, Retry-After
+  spotify_common.h/.c status codes, terminal-safe text copies, bounded JSON parsing
+  spotify_auth.h/.c   OAuth 2.0 PKCE login, token refresh, web_auth.json storage (never prints)
+  spotify_api.h/.c    Web API parsers and fetches: the eight library endpoints and search (never prints)
+  spotify_browse.h/.c CLI presentation of the Web API plane: auth commands, tables, --json
 tests/
   test_c_units.c      dependency-free C unit tests
   mock_soloist.py     mock Soloist (WebSocket server and `soloist` executable emulation)
   mock_soloist_launcher.c  native stand-in for the soloist executable (tests only)
   spotic_harness.py   shared helpers for the integration tests
   test_cli_integration.py   playback commands and WebSocket robustness
+  test_playback_controls.py next, prev, shuffle and repeat
   test_soloist_lifecycle.py download, key, daemon and run commands
+  mock_web_api.py     mock Spotify accounts service and Web API (HTTP, with quirks)
+  test_web_api_integration.py  auth-login/refresh flows, library views, search, quirks, CLI validation
 CHANGELOG.md          release notes (one `## [x.y.z]` section per version)
 scripts/
   build.sh            configure + build into tmp/build-{debug,release}
@@ -405,4 +647,12 @@ scripts/
 - Outbound client frames are always masked with a fresh CSPRNG mask key; inbound frames are capped
   at 64 KiB and control frames are validated per RFC 6455.
 - Socket connect/send/receive timeouts are mandatory and configurable via `--timeout`.
+- Web API plane: access/refresh tokens, the PKCE verifier, the authorization code and the
+  `Authorization` header are never printed, logged or passed on the command line, and every buffer
+  that held one is wiped. `web_auth.json` is written atomically with owner-only permissions and read
+  with a 64 KiB cap. HTTPS requests go only to `api.spotify.com` and `accounts.spotify.com`
+  (certificate and host verified, TLS >= 1.2), redirects are never followed, responses are capped at
+  2 MiB and entity ids are validated as Base62 before they reach a URL. The OAuth callback listener
+  binds `127.0.0.1` only (exclusively on Windows, so no other program can share the port), reads at
+  most 4 KiB per request, and the `state` is compared in constant time.
 - No temporary files are created outside `tmp/` (the build and test output) or `<spotic-dir>/tmp`.

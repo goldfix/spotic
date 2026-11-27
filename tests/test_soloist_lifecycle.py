@@ -937,7 +937,7 @@ async def test_run_reports_expiry_at_launch(installed: Path) -> None:
         (("soloist-status", "--force"), "--force is only valid"),
         (("stop", "--stdin"), "--stdin is only valid with soloist-key"),
         (("soloist-download", "--stdin"), "--stdin is only valid"),
-        (("soloist-status", "--addr", "127.0.0.1"), "--addr and --port are only valid with play and stop"),
+        (("soloist-status", "--addr", "127.0.0.1"), "--addr and --port are only valid with play, stop, next, prev, shuffle and repeat"),
         (("run", "--port", "9"), "--addr and --port are only valid"),
         (("soloist-start", "extra"), "unexpected argument"),
         (("soloist-stop", "--timeout", "0"), "invalid --timeout"),

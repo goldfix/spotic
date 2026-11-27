@@ -10,7 +10,9 @@ This document defines the architecture, coding standards, compiler flags, securi
 
 1. **Phase 1 — CLI Prototype (Completed for Iteration 1):** Minimal command-line executable supporting `play <canonical_uri>` (resume when no URI is given), `stop`, `--help` and `--version`, communicating locally with **Spotify Soloist** via its WebSocket API. Web links are intentionally rejected in this iteration.
 2. **Phase 2 — Soloist Lifecycle & Provisioning (Completed for Iteration 2):** `spotic` downloads and installs the official Soloist binary (`soloist-download`), configures the API key through `soloist setup-api-key` over stdin (`soloist-key`), and manages the daemon (`soloist-start`, `soloist-stop`, `soloist-status`) or a supervised foreground session (`run`). The iteration specs are closed and no longer kept in `tmp/`: `MEMORY.md` and `README.md` record the implemented behaviour and its deviations.
-3. **Phase 3 — Full TUI (Target):** Interactive terminal user interface featuring track search, play/pause, next/previous, track metadata (title, artist, duration, progress bar), short artist biography, shuffle, and repeat.
+3. **Phase 3 — Spotify Web API & Library Navigation (Iteration 3):** OAuth 2.0 PKCE login (`auth-login`, `auth-status`, `auth-logout`, bring-your-own client id) and read-only browsing of the user's library (`albums`, `playlists`, `artists`, `shows` and the drill-downs `album-tracks`, `playlist-items`, `artist-albums`, `show-episodes`) over HTTPS (libcurl), as text tables or `--json`. The plane is independent from Soloist and meets playback only at the canonical Spotify URI. The spec lives in `tmp/` while the iteration is open; `MEMORY.md` and `README.md` record the implemented behaviour and its deviations.
+4. **Iteration 3.1 — Playback controls & Search (no spec file; tracked here and in `MEMORY.md`):** `next`, `prev`, `shuffle on|off`, `repeat off|context|track` through Soloist's `skip_next`, `skip_prev`, `set_shuffle` and the two `set_repeat_*` commands (no toggle: the value is required and never read from the state), and `search "<query>"` (`GET /v1/search`: six types, `--type`, `--limit` 1-10 per type, `--offset` 0-1000, text or `--json`). The query is a single quoted argument (the CLI parser was deliberately left unchanged).
+5. **Phase 5 — Full TUI (Target):** Interactive terminal user interface featuring track search, play/pause, next/previous, track metadata (title, artist, duration, progress bar), short artist biography, shuffle, and repeat.
 
 ### Target Platforms
 
@@ -23,9 +25,10 @@ The repository enforces a strict separation between the core application and sup
 
 * **Application Core (`src/`) — Pure C Only (C11 Standard):**
   * No C++ code or heavy external runtimes.
-  * Dependencies kept to an absolute minimum: native OS sockets (POSIX / Winsock2) and single-file pure-C libraries (`cJSON`, tracked as a git submodule).
+  * Dependencies kept to an absolute minimum: native OS sockets (POSIX / Winsock2), the single-file pure-C library `cJSON` and, since Iteration 3, `libcurl` (both git submodules; `libcurl` may come from the system on Linux/macOS). Nothing else.
   * OS-specific differences must be completely isolated within a dedicated platform abstraction layer (`platform.h` / `platform.c`).
   * **Process boundary (Iteration 2):** `spotic` manages the *local lifecycle* of the official `soloist` binary only: provisioning (`soloist-download`, `soloist-key`), background daemon (`soloist-start`, `soloist-stop`, `soloist-status`) and supervised foreground run (`run`). It stays pure C11 with no external C libraries: child processes are created exclusively through `platform.c` (`CreateProcessA` / `fork`+`execvp`) with explicit `argv[]` arrays, **never** through a shell (`system`, `popen`, `/bin/sh -c`, `cmd.exe /c`). The external tools `curl` and `tar` are invoked the same way. Outside `platform.c` no module may spawn or signal processes.
+  * **Web API plane (Iteration 3):** `http_client.c` is the only module that includes `<curl/curl.h>` and the only HTTPS path; `spotify_common`, `spotify_auth` and `spotify_api` return typed structs and `spotify_status_t` and **never print** (the future TUI calls them directly); all presentation (tables, `--json`, messages, exit codes) lives in `spotify_browse.c` and `main.c`. The Web API and Soloist planes never call each other: `play`/`stop` need no login, Web API commands need no Soloist, and `auth-logout` never touches `<data_dir>/credentials/` (Soloist's own key). The submodule `curl/` is **never modified** (that would be a fork): it is configured only through its documented CMake options.
 * **Tooling, Testing, and Automation (`tests/`, helper scripts) — Python:**
   * Used as a *Swiss-army knife* for functional and integration tests, mock WebSocket/HTTP servers (to simulate Spotify Soloist and Spotify Web APIs offline), environment simulation, packaging scripts, and agent skills.
   * Environment managed exclusively via **`uv`** (`pyproject.toml`, `uv.lock`, `py_env.sh`) and linted/formatted with **`ruff`** (`ruff.toml`).
@@ -43,6 +46,7 @@ spotic/
 ├── .pi/
 │   └── allowlist-gate.json
 ├── cJSON/                  # upstream cJSON clone (git submodule, built as spotic_cjson)
+├── curl/                   # upstream curl clone (git submodule; static libcurl + Schannel on Windows, never patched)
 ├── scripts/
 │   ├── build.sh            # configure + build into tmp/build-{debug,release}
 │   └── check_posix.sh      # compile-only check of the Linux/macOS code paths (zig cc via uvx)
@@ -54,16 +58,25 @@ spotic/
 │   ├── endpoint.h / endpoint.c   # ws.addr / ws.port parsing and validation
 │   ├── soloist_install.h / soloist_install.c  # binary check, download, API key
 │   ├── soloist_proc.h / soloist_proc.c        # daemon start/stop/status, supervised run
-│   ├── uri_parser.h / uri_parser.c
+│   ├── uri_parser.h / uri_parser.c   # playable URIs and spotic_extract_entity_id() for the Web API ids
 │   ├── ws_client.h / ws_client.c
-│   └── soloist_proto.h / soloist_proto.c
+│   ├── soloist_proto.h / soloist_proto.c   # Soloist commands (play, pause, skip, shuffle, repeat) and events
+│   ├── crypto_util.h / crypto_util.c   # SHA-256, Base64URL, percent-encoding, constant-time compare
+│   ├── http_client.h / http_client.c   # libcurl HTTPS client (origin allow-list, no redirects, 2 MiB cap)
+│   ├── spotify_common.h / spotify_common.c  # status codes, sanitizing, bounded JSON parse
+│   ├── spotify_auth.h / spotify_auth.c  # OAuth PKCE, token refresh, web_auth.json
+│   ├── spotify_api.h / spotify_api.c    # Web API parsers and fetches (no printing)
+│   └── spotify_browse.h / spotify_browse.c  # CLI presentation of the Web API plane
 ├── tests/
 │   ├── test_c_units.c
 │   ├── mock_soloist.py
 │   ├── mock_soloist_launcher.c   # tiny native `soloist` stand-in that runs the Python mock
 │   ├── spotic_harness.py   # shared helpers (binary lookup, run_spotic, process utilities)
 │   ├── test_cli_integration.py   # playback commands and WebSocket robustness
-│   └── test_soloist_lifecycle.py # download, key, daemon and run commands
+│   ├── test_playback_controls.py # next, prev, shuffle, repeat
+│   ├── test_soloist_lifecycle.py # download, key, daemon and run commands
+│   ├── mock_web_api.py     # mock Spotify accounts service + Web API (quirks)
+│   └── test_web_api_integration.py # auth flows, library views, quirks, CLI validation
 ├── tmp/                    # temporary workspace directory (git-ignored)
 │   └── soloist/            # local Soloist binary (e.g., soloist.exe) and third-party licenses
 ├── .env                    # Local environment variables and API keys (NEVER commit)
@@ -94,7 +107,8 @@ spotic/
 * Standard C11 library (`stdio`, `stdlib`, `string`, `stdint`, `stdbool`).
 * Native sockets: Winsock2 (`ws2_32`) + `bcrypt` on Windows, POSIX sockets on Linux/macOS.
 * `cJSON` (MIT license) as a git submodule in `cJSON/`, compiled as a dedicated CMake target (`spotic_cjson`). Builds fail with a clear message when the submodule is not initialised.
-* No TLS/OpenSSL/libcurl/libwebsockets: Soloist is reached over plaintext loopback only.
+* `libcurl` (curl license) as a git submodule in `curl/` (`spotic` links `CURL::libcurl`): on Windows it is built as a minimal static library over Schannel (HTTP(S) only, no zlib/psl/idn/ssh/ldap, static CRT matching spotic's) so `spotic.exe` stays one file; `SPOTIC_USE_SYSTEM_CURL` (default ON on Linux/macOS, OFF on Windows) selects `find_package(CURL)` instead. Only `http_client.c` uses it; the submodule needs CMake >= 3.18 when it is built (the project minimum stays 3.16). The old `HTTP_ONLY` switch no longer exists in curl: protocols are disabled one by one.
+* No OpenSSL/libwebsockets in our own code: Soloist is reached over plaintext loopback only, and every TLS connection (Spotify Web API / accounts) goes through libcurl.
 
 **Python tooling (`tests/`, helper scripts)** — declared in `pyproject.toml` and managed with `uv`:
 
@@ -107,7 +121,7 @@ spotic/
 
 | Skill | Quando usarla |
 | :--- | :--- |
-| **docs-mcp** | Documentazione aggiornata tramite il server MCP `docs-mcp-server`, sempre via `codemode`. Indicizzati e rilevanti qui: `spotify_soloist` (protocollo WebSocket, `soloist ctl`, directory dati/cache, scadenza build), `cjson`, `c-language`, `c-run-time-library-reference` (CRT MSVC), `c-cpp-building-reference` (opzioni `cl`/`link`), `spotify_web-api`. `cmake` (comandi, proprietà, policy: verificare qui le scelte di `CMakeLists.txt`). **Non indicizzati:** uv, pytest, ruff. Prima di toccare il protocollo Soloist consultare `spotify_soloist`: una specifica di iterazione (quando presente in `tmp/`) non lo sostituisce. |
+| **docs-mcp** | Documentazione aggiornata tramite il server MCP `docs-mcp-server`, sempre via `codemode`. Indicizzati e rilevanti qui: `spotify_soloist` (protocollo WebSocket, `soloist ctl`, directory dati/cache, scadenza build), `cjson`, `c-language`, `c-run-time-library-reference` (CRT MSVC), `c-cpp-building-reference` (opzioni `cl`/`link`), `spotify_web-api` (contratto di febbraio 2026), `libcurl` (opzioni `curl_easy_setopt`). `cmake` (comandi, proprietà, policy: verificare qui le scelte di `CMakeLists.txt`). **Non indicizzati:** uv, pytest, ruff. Prima di toccare il protocollo Soloist consultare `spotify_soloist`: una specifica di iterazione (quando presente in `tmp/`) non lo sostituisce. |
 | **kroki-diagrams** | Diagrammi e mappe per la documentazione (C4-PlantUML, Mermaid, PlantUML, ecc.) tramite Kroki. Non usarla nel codice dell'applicazione. |
 | **memory-updater** | Dopo modifiche rilevanti ad architettura, moduli o comandi, e obbligatoriamente prima di comprimere la sessione, per allineare `AGENTS.md`, `MEMORY.md` e `README.md`. |
 | **release-packager** | Release e versioning: bump di `CMakeLists.txt`/`src/main.c`/`pyproject.toml`, test completi e ZIP `tmp/dist/spotic-<ver>-<windows\|linux\|macos>-<arch>.zip`, uno per piattaforma e costruito sulla propria macchina (nessuna cross-compilazione). Richiede la sezione `## [x.y.z]` in `CHANGELOG.md`, scritta a mano. Mai il binario di Soloist nel pacchetto. |
@@ -117,7 +131,7 @@ spotic/
 ```bash
 source py_env.sh activate            # carica .env e attiva .venv
 uv sync                              # ruff, pytest, cmake, ninja
-git submodule update --init --recursive   # una tantum: cJSON
+git submodule update --init --recursive   # una tantum: cJSON e curl
 bash scripts/build.sh debug          # -> tmp/build-debug/spotic.exe
 bash scripts/build.sh release        # -> tmp/build-release/spotic.exe
 ./tmp/build-debug/test_c_units.exe   # unit test C
@@ -153,8 +167,10 @@ Windows specifiche: `.env` definisce `PATH`/`INCLUDE`/`LIB` con path in stile PO
 
 ### Test Strategy
 
-* **Unit (`tests/test_c_units.c`):** socket-free and dependency-free (`CHECK()` macro). Parsing must stay separable from I/O so it can be tested here (e.g. `soloist_parse_event()`). Filesystem scratch data goes under `tmp/` (or `$SPOTIC_TEST_TMPDIR`, set by CTest) and is removed afterwards.
+* **Unit (`tests/test_c_units.c`):** free of external programs and network access (loopback sockets only; `CHECK()` macro). Parsing must stay separable from I/O so it can be tested here (e.g. `soloist_parse_event()`). Filesystem scratch data goes under `tmp/` (or `$SPOTIC_TEST_TMPDIR`, set by CTest) and is removed afterwards.
 * **Integration (`tests/test_cli_integration.py`, `tests/test_soloist_lifecycle.py`):** the real binary against `tests/mock_soloist.py`, with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`) or a per-test `--spotic-dir` under `tmp/lifecycle`. Every spec item of an iteration spec must map to at least one test (Iterations 1 and 2 are covered; the coverage maps sit in the docstrings of the test modules). Lifecycle tests run a mock `soloist` executable (`tests/mock_soloist_launcher.c` + `MOCK_SOLOIST_EMULATE=1`); never test against the user's real `~/.spotic` or a Soloist they are running.
+* **Web API (`tests/test_web_api_integration.py`):** the real binary against `tests/mock_web_api.py` (accounts + API on loopback, selected through `SPOTIC_ACCOUNTS_URL` / `SPOTIC_WEB_API_URL`), one directory per test under `tmp/webapi`. Every API/OAuth rule needs a quirk and a test of the accepted *and* the rejected side. TLS certificate verification cannot be tested offline (the allow-list forbids HTTPS to loopback): check it by hand against the real endpoints after touching `http_client.c`.
+* **Playback controls (`tests/test_playback_controls.py`):** the mock Soloist validates what Soloist validates (`enabled` must be a JSON boolean), keeps the shuffle/repeat state and can make chosen commands fail (`failing_commands`); tests assert both the exact commands sent and the resulting state.
 * **Wire-level behaviour is tested with mock "quirks"** (`--quirk`/`quirk=`): any new protocol rule in `ws_client.c` or `soloist_proto.c` (strictness, tolerance, limits) needs a matching quirk plus a test for the accepted *and* the rejected side.
 * Process-handling code (`platform_proc.c`) is tested through the unit binary re-running itself as the child program (`--child-*` modes), so no shell or external tool is needed.
 * Check a new test can fail: temporarily break the code under test and confirm the suite goes red (mutation spot-check).
@@ -228,6 +244,16 @@ In `CMakeLists.txt` sanitizer and hardening flags are attached **per target** (`
 3. **PID Reuse Safety:** Before signalling or killing the PID found in `soloist.pid`, `platform_pid_is_soloist()` must confirm that the process is alive and that its executable name contains `soloist`. The orphan sweep of `soloist-stop` (`platform_list_processes`) may only kill processes whose executable path is the managed `<spotic_dir>/soloist[.exe]` (`platform_same_file_path`, which resolves symlinks/junctions); every other process named `soloist` belongs to the user and is only reported. A reaped child handle is invalidated so it cannot be signalled twice. Helper processes of the daemon (Soloist's crashpad handler, a copy of the same binary) are stopped with it: on Windows only children created after the daemon and running the same image, on POSIX the daemon's own process group.
 4. **Archive Extraction:** Extract only into `<spotic_dir>/tmp/extract`, install only the expected hard-coded file name, and delete `tmp/` afterwards. Download URLs must be `https://` (or `http://127.0.0.1:` / `http://localhost:` for tests) and are restricted with `curl --proto`.
 
+### Web API Plane (Iteration 3)
+
+1. **Secrets:** access/refresh tokens, the PKCE `code_verifier`, the authorization `code` and the `Authorization` header never reach stdout, stderr, logs, `argv` or messages; every buffer that held one (tokens, form bodies, the `web_auth.json` text, the curl header copy) is wiped with `platform_secure_zero()` on every exit path. `web_auth.json` is written atomically with `0600` and read with a 64 KiB cap.
+2. **Origins and redirects:** requests go only to `https://api.spotify.com/` and `https://accounts.spotify.com/` (plus `http://127.0.0.1|localhost:<port>/` when a test override is set); `http_validate_url()` runs before every transfer, `CURLOPT_FOLLOWLOCATION` is `0L`, TLS verification is on (>= 1.2). Never request a `next` URL returned by Spotify: pagination is built from endpoint + `limit` + `offset`/`after`.
+3. **Ids in URLs:** entity ids and cursors are Base62 (1..64) and validated (`spotic_extract_entity_id`) before they reach a path; OAuth parameters are percent-encoded (`crypto_url_encode`).
+4. **Bounds:** responses are capped at 2 MiB, JSON nesting at 32, pages at 50 items; the OAuth callback reads at most 4 KiB per request with a 2 s per-connection limit and binds `127.0.0.1` only (`SO_EXCLUSIVEADDRUSE` on Windows so the port cannot be shared).
+5. **Terminal safety:** every Spotify-supplied string is sanitized (`spotify_sanitize_copy`: control bytes and C1 become `?`) before it is stored in a struct, so nothing printed or serialized can carry an escape sequence.
+6. **No browser launching** and no shell: the authorization URL is only printed.
+7. **Search (3.1):** the query (1..200 bytes, no control characters, not only spaces) is percent-encoded with `crypto_url_encode` and can never add or change a parameter; `limit` is 1..10 and `offset` 0..1000 (checked before any request, Spotify's 2026 values, not those of the library views); `market` is not sent. On Windows the query is taken from the wide command line with `platform_arg_utf8()` (argv is ANSI and loses characters); use that function only for text sent to Unicode-aware services, never for file paths.
+
 ### Network Security and Input Validation
 
 1. **Untrusted Input:** Treat all CLI arguments, environment variables, and incoming WebSocket/JSON messages as untrusted.
@@ -239,9 +265,10 @@ In `CMakeLists.txt` sanitizer and hardening flags are attached **per target** (`
 1. **Permission Checks:** Always adhere to the command restrictions defined in `.pi/allowlist-gate.json` before executing system commands.
 2. **Skill Usage:** Leverage the skills in `.agents/skills/` whenever applicable (`docs-mcp` for technical documentation lookup, `kroki-diagrams` for architectural diagrams, `memory-updater` for memory consistency).
 3. **Updating `MEMORY.md`:** Whenever key architectural decisions are made, new modules are added to `src/`, or interfaces change, update `MEMORY.md` and run the consistency verification script provided by the `memory-updater` skill.
-4. **Review checklist before declaring a change done:** consult `spotify_soloist` docs for any protocol assumption; look for unreachable/unused code and remove it; verify every untrusted input has a bound; re-read POSIX-only branches by hand when no POSIX toolchain is available (they are not compiled on Windows). Soloist state is asynchronous: the first `auth_state` after a start can be a transient `logged_in=false` (session restore), so never act on it without `soloist_wait_logged_in()`; when a live behaviour is reported, read the real `soloist.log` before forming a hypothesis.
-5. **User preferences (durable):** reply in Italian and concisely; take technical documentation from the MCP server first and ask the user to index anything missing; never run git commands that change state (the user handles commits, staging, submodules); sanitizers are explicitly deferred; Soloist process management is in scope since Iteration 2 (never touch the user's real `~/.spotic` or a Soloist they are running: use isolated `--spotic-dir` / `SPOTIC_HOME` under `tmp/`); do not print or log `.env` values.
-6. **Definition of Done (DoD):** A C code change is considered complete only when:
+4. **Review checklist before declaring a change done (also run `bash scripts/check_posix.sh`: clang flags unused `static` functions that MSVC does not report):** consult `spotify_soloist` docs for any Soloist protocol assumption and `spotify_web-api` (including its February 2026 changelog: renamed/removed endpoints and fields) for any Web API one; look for unreachable/unused code and remove it; verify every untrusted input has a bound; re-read POSIX-only branches by hand when no POSIX toolchain is available (they are not compiled on Windows). Soloist state is asynchronous: the first `auth_state` after a start can be a transient `logged_in=false` (session restore), so never act on it without `soloist_wait_logged_in()`; when a live behaviour is reported, read the real `soloist.log` before forming a hypothesis.
+5. **Agent tooling trap (durable):** in the `bash` tool backslashes in heredocs and inline Python are altered (`\n`, `\0`, `\\`). Write patch scripts and any code containing backslashes with the `write`/`edit` tools (helper `tmp/patchlib.py`), run them from bash, and check for NUL bytes afterwards. A patch that slips a literal newline or NUL into a C string literal only shows up as confusing compiler errors: grep for NUL bytes and build after every scripted patch. `release.py` (even with `--no-build`) appends an entry to `MEMORY.md`: never run it as a mere check.
+6. **User preferences (durable):** reply in Italian and concisely; take technical documentation from the MCP server first and ask the user to index anything missing; never run git commands that change state (the user handles commits, staging, submodules); sanitizers are explicitly deferred; Soloist process management is in scope since Iteration 2 (never touch the user's real `~/.spotic` or a Soloist they are running: use isolated `--spotic-dir` / `SPOTIC_HOME` under `tmp/`); do not print or log `.env` values.
+7. **Definition of Done (DoD):** A C code change is considered complete only when:
    * It compiles with zero warnings under the strict flags in Section 5 (MSVC: `/W4 /WX`, first-party targets only).
    * It passes all unit and simulated tests in `tests/` (`test_c_units` and `uv run pytest`).
    * When a GCC/Clang environment is available, it also passes with zero errors reported by AddressSanitizer / UndefinedBehaviorSanitizer (on Windows/MSVC-only hosts this check is deferred to CI or WSL and must be noted in `MEMORY.md`).

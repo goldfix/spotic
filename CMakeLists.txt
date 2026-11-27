@@ -30,6 +30,12 @@ option(SPOTIC_ENABLE_SANITIZERS "Enable ASan/UBSan (GCC/Clang only)" ${SPOTIC_EN
 set(SPOTIC_CORE_SOURCES
     src/platform.c
     src/platform_proc.c
+    src/crypto_util.c
+    src/http_client.c
+    src/spotify_common.c
+    src/spotify_auth.c
+    src/spotify_api.c
+    src/spotify_browse.c
     src/endpoint.c
     src/uri_parser.c
     src/ws_client.c
@@ -53,17 +59,76 @@ endif()
 add_library(spotic_cjson STATIC ${SPOTIC_CJSON_DIR}/cJSON.c)
 target_include_directories(spotic_cjson PUBLIC ${SPOTIC_CJSON_DIR})
 
+# ---------------------------------------------------------------------------
+# libcurl (HTTPS for the Spotify Web API). Windows builds the git submodule curl/ as a
+# minimal static library on top of Schannel, so spotic.exe stays a single file with no DLLs.
+# Linux/macOS use the system libcurl by default; -DSPOTIC_USE_SYSTEM_CURL=OFF builds the
+# submodule everywhere. The submodule is never patched: every setting below is a documented
+# curl CMake option.
+# ---------------------------------------------------------------------------
+if(WIN32)
+    set(SPOTIC_USE_SYSTEM_CURL_DEFAULT OFF)
+else()
+    set(SPOTIC_USE_SYSTEM_CURL_DEFAULT ON)
+endif()
+option(SPOTIC_USE_SYSTEM_CURL "Use the system libcurl instead of the curl/ submodule" ${SPOTIC_USE_SYSTEM_CURL_DEFAULT})
+
+if(SPOTIC_USE_SYSTEM_CURL)
+    find_package(CURL REQUIRED)
+    set(SPOTIC_CURL_INCLUDE_DIRS "")
+else()
+    set(SPOTIC_CURL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/curl)
+    if(NOT EXISTS ${SPOTIC_CURL_DIR}/CMakeLists.txt)
+        message(FATAL_ERROR
+            "curl submodule not initialised. Run: git submodule update --init --recursive "
+            "(or configure with -DSPOTIC_USE_SYSTEM_CURL=ON)")
+    endif()
+    if(CMAKE_VERSION VERSION_LESS 3.18)
+        message(FATAL_ERROR
+            "Building the curl/ submodule needs CMake >= 3.18 (found ${CMAKE_VERSION}); "
+            "'uv sync' installs a recent one in .venv")
+    endif()
+    set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+    set(BUILD_STATIC_LIBS ON CACHE BOOL "" FORCE)
+    set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+    set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    set(BUILD_LIBCURL_DOCS OFF CACHE BOOL "" FORCE)
+    set(BUILD_MISC_DOCS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_CURL_MANUAL OFF CACHE BOOL "" FORCE)
+    set(CURL_DISABLE_INSTALL ON CACHE BOOL "" FORCE)
+    set(CURL_ENABLE_SSL ON CACHE BOOL "" FORCE)
+    if(WIN32)
+        set(CURL_USE_SCHANNEL ON CACHE BOOL "" FORCE)
+    endif()
+    # Only HTTP(S) is needed. The old HTTP_ONLY switch no longer exists: switch the other
+    # protocols and optional libraries off one by one.
+    foreach(opt CURL_DISABLE_DICT CURL_DISABLE_FILE CURL_DISABLE_FTP CURL_DISABLE_GOPHER
+                CURL_DISABLE_IMAP CURL_DISABLE_LDAP CURL_DISABLE_LDAPS CURL_DISABLE_MQTT
+                CURL_DISABLE_POP3 CURL_DISABLE_RTSP CURL_DISABLE_SMTP CURL_DISABLE_TELNET
+                CURL_DISABLE_TFTP CURL_DISABLE_WEBSOCKETS)
+        set(${opt} ON CACHE BOOL "" FORCE)
+    endforeach()
+    foreach(opt CURL_USE_LIBPSL CURL_USE_LIBIDN2 CURL_USE_LIBSSH2 CURL_BROTLI CURL_ZSTD
+                CURL_ZLIB USE_NGHTTP2)
+        set(${opt} OFF CACHE BOOL "" FORCE)
+    endforeach()
+    add_subdirectory(${SPOTIC_CURL_DIR} EXCLUDE_FROM_ALL)
+endif()
+
 add_library(spotic_core STATIC ${SPOTIC_CORE_SOURCES})
 target_include_directories(spotic_core
     PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${SPOTIC_CJSON_DIR}
 )
-target_link_libraries(spotic_core PUBLIC spotic_cjson)
+target_link_libraries(spotic_core PUBLIC spotic_cjson CURL::libcurl)
+# User-Agent of the Web API client; the version has a single source of truth (project()).
+target_compile_definitions(spotic_core PRIVATE SPOTIC_BUILD_VERSION="${PROJECT_VERSION}")
 
 if(WIN32)
     # Winsock2 for sockets, BCrypt for the CSPRNG used by the WS handshake.
-    target_link_libraries(spotic_core PUBLIC ws2_32 bcrypt)
+    target_link_libraries(spotic_core PUBLIC ws2_32 bcrypt shell32)
 endif()
 
 add_executable(spotic src/main.c)

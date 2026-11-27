@@ -29,6 +29,7 @@
 #include <windows.h>
 #include <bcrypt.h>
 #include <direct.h>
+#include <shellapi.h>
 
 #else /* POSIX */
 
@@ -429,6 +430,303 @@ uint64_t platform_now_ms(void)
     }
     return ((uint64_t)ts.tv_sec * 1000U) + ((uint64_t)ts.tv_nsec / 1000000U);
 #endif
+}
+
+int platform_arg_utf8(int argc, char **argv, int index, char *out, size_t out_cap)
+{
+    if (argv == NULL || out == NULL || out_cap == 0U || index < 0 || index >= argc || argv[index] == NULL) {
+        return -1;
+    }
+#if defined(_WIN32)
+    {
+        /* main()'s argv is in the ANSI code page: characters it cannot represent are already lost.
+         * The wide command line still has them, and CommandLineToArgvW splits it like the CRT does. */
+        int wide_argc = 0;
+        LPWSTR *wide_argv = CommandLineToArgvW(GetCommandLineW(), &wide_argc);
+        int written = 0;
+
+        if (wide_argv != NULL && wide_argc == argc && out_cap <= (size_t)INT_MAX) {
+            written = WideCharToMultiByte(CP_UTF8, 0, wide_argv[index], -1, out, (int)out_cap, NULL, NULL);
+        }
+        if (wide_argv != NULL) {
+            (void)LocalFree(wide_argv);
+        }
+        if (written > 0) {
+            return 0;
+        }
+    }
+#endif
+    /* POSIX passes the raw bytes (UTF-8 on every sane system); also the fallback when the wide line
+     * cannot be matched with argv. */
+    if (strlen(argv[index]) >= out_cap) {
+        return -1;
+    }
+    memcpy(out, argv[index], strlen(argv[index]) + 1U);
+    return 0;
+}
+
+unsigned platform_console_set_utf8(void)
+{
+#if defined(_WIN32)
+    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    const UINT previous = GetConsoleOutputCP();
+
+    if (out == INVALID_HANDLE_VALUE || GetFileType(out) != FILE_TYPE_CHAR || previous == 0U ||
+        previous == CP_UTF8) {
+        return 0U;
+    }
+    return (SetConsoleOutputCP(CP_UTF8) != 0) ? (unsigned)previous : 0U;
+#else
+    return 0U;
+#endif
+}
+
+void platform_console_restore(unsigned previous_codepage)
+{
+#if defined(_WIN32)
+    if (previous_codepage != 0U) {
+        (void)SetConsoleOutputCP((UINT)previous_codepage);
+    }
+#else
+    (void)previous_codepage;
+#endif
+}
+
+int64_t platform_unix_time_s(void)
+{
+#if defined(_WIN32)
+    FILETIME ft;
+    ULARGE_INTEGER ticks;
+
+    GetSystemTimeAsFileTime(&ft);
+    ticks.LowPart = ft.dwLowDateTime;
+    ticks.HighPart = ft.dwHighDateTime;
+    /* FILETIME counts 100 ns intervals since 1601-01-01; the Unix epoch is 11644473600 s later. */
+    if (ticks.QuadPart < 116444736000000000ULL) {
+        return 0;
+    }
+    return (int64_t)((ticks.QuadPart - 116444736000000000ULL) / 10000000ULL);
+#else
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec;
+#endif
+}
+
+int platform_tcp_listen_loopback(uint16_t port, spotic_socket_t *out_sock)
+{
+    struct sockaddr_in addr;
+    spotic_socket_t sock;
+
+    if (out_sock == NULL) {
+        return -1;
+    }
+    *out_sock = SPOTIC_INVALID_SOCKET;
+    if (port == 0U) {
+        return -1;
+    }
+    sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (!spotic_sock_is_valid(sock)) {
+        return -1;
+    }
+#if defined(_WIN32)
+    {
+        const BOOL exclusive = TRUE;
+
+        if (setsockopt(sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&exclusive,
+                       (int)sizeof(exclusive)) != 0) {
+            platform_tcp_close(&sock);
+            return -1;
+        }
+    }
+#else
+    {
+        const int reuse = 1;
+
+        if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, (socklen_t)sizeof(reuse)) != 0) {
+            platform_tcp_close(&sock);
+            return -1;
+        }
+    }
+#endif
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (bind(sock, (const struct sockaddr *)&addr, (int)sizeof(addr)) != 0 || listen(sock, 4) != 0) {
+        platform_tcp_close(&sock);
+        return -1;
+    }
+    *out_sock = sock;
+    return 0;
+}
+
+int platform_tcp_accept(spotic_socket_t listen_sock, uint32_t timeout_ms, uint32_t io_timeout_ms,
+                        spotic_socket_t *out_client)
+{
+    const uint64_t deadline = platform_now_ms() + (uint64_t)timeout_ms;
+    spotic_socket_t client;
+
+    if (out_client == NULL) {
+        return -1;
+    }
+    *out_client = SPOTIC_INVALID_SOCKET;
+    if (!spotic_sock_is_valid(listen_sock) || io_timeout_ms == 0U) {
+        return -1;
+    }
+
+    for (;;) {
+        const uint64_t now = platform_now_ms();
+        const uint32_t remaining = (now >= deadline) ? 0U : (uint32_t)(deadline - now);
+        int ready;
+
+#if defined(_WIN32)
+        fd_set read_set;
+        struct timeval tv;
+
+        FD_ZERO(&read_set);
+        FD_SET(listen_sock, &read_set);
+        tv.tv_sec = (long)(remaining / 1000U);
+        tv.tv_usec = (long)((remaining % 1000U) * 1000U);
+        ready = select(0, &read_set, NULL, NULL, &tv);
+#else
+        struct pollfd pfd;
+
+        memset(&pfd, 0, sizeof(pfd));
+        pfd.fd = listen_sock;
+        pfd.events = POLLIN;
+        ready = poll(&pfd, 1, (remaining > (uint32_t)INT_MAX) ? INT_MAX : (int)remaining);
+        if (ready < 0 && errno == EINTR) {
+            continue; /* the deadline is absolute, so retrying cannot extend it */
+        }
+#endif
+        if (ready < 0) {
+            return -1;
+        }
+        if (ready == 0) {
+            return 1;
+        }
+        break;
+    }
+
+    client = accept(listen_sock, NULL, NULL);
+    if (!spotic_sock_is_valid(client)) {
+        return -1;
+    }
+    if (spotic_sock_configure(client, io_timeout_ms) != 0) {
+        platform_tcp_close(&client);
+        return -1;
+    }
+    *out_client = client;
+    return 0;
+}
+
+int platform_tcp_recv_some(spotic_socket_t sock, uint8_t *buf, size_t cap)
+{
+    const int chunk = (cap > (size_t)INT_MAX) ? INT_MAX : (int)cap;
+    int got;
+
+    if (!spotic_sock_is_valid(sock) || buf == NULL || cap == 0U) {
+        return -1;
+    }
+#if defined(_WIN32)
+    got = recv(sock, (char *)buf, chunk, 0);
+#else
+    got = (int)recv(sock, buf, (size_t)chunk, 0);
+#endif
+    return (got < 0) ? -1 : got;
+}
+
+int platform_write_file_atomic(const char *path, const void *data, size_t len, bool owner_only)
+{
+    char tmp_path[SPOTIC_PATH_CAP];
+    const uint8_t *bytes = (const uint8_t *)data;
+    size_t written = 0U;
+    int tmp_len;
+    bool failed = false;
+
+    if (path == NULL || path[0] == '\0' || (data == NULL && len != 0U)) {
+        return -1;
+    }
+    tmp_len = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
+    if (tmp_len < 0 || (size_t)tmp_len >= sizeof(tmp_path)) {
+        return -1;
+    }
+    /* A stale temp file (crash) may carry other permissions: always start from a fresh one. */
+    if (platform_remove_file(tmp_path) != 0) {
+        return -1;
+    }
+
+#if defined(_WIN32)
+    {
+        HANDLE file;
+
+        (void)owner_only; /* no mode bits on Windows: the directory ACL applies */
+        file = CreateFileA(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            return -1;
+        }
+        while (written < len && !failed) {
+            const size_t remaining = len - written;
+            const DWORD chunk = (remaining > 0x40000000U) ? 0x40000000U : (DWORD)remaining;
+            DWORD done = 0U;
+
+            if (WriteFile(file, bytes + written, chunk, &done, NULL) == 0 || done == 0U) {
+                failed = true;
+            } else {
+                written += (size_t)done;
+            }
+        }
+        if (!failed && FlushFileBuffers(file) == 0) {
+            failed = true;
+        }
+        if (CloseHandle(file) == 0) {
+            failed = true;
+        }
+        if (!failed &&
+            MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+            failed = true;
+        }
+    }
+#else
+    {
+        const mode_t mode = owner_only ? (mode_t)0600 : (mode_t)0644;
+        const int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL, mode);
+
+        if (fd < 0) {
+            return -1;
+        }
+        while (written < len && !failed) {
+            const ssize_t done = write(fd, bytes + written, len - written);
+
+            if (done < 0 && errno == EINTR) {
+                continue;
+            }
+            if (done <= 0) {
+                failed = true;
+            } else {
+                written += (size_t)done;
+            }
+        }
+        if (!failed && fsync(fd) != 0) {
+            failed = true;
+        }
+        if (close(fd) != 0) {
+            failed = true;
+        }
+        if (!failed && rename(tmp_path, path) != 0) {
+            failed = true;
+        }
+    }
+#endif
+    if (failed) {
+        (void)platform_remove_file(tmp_path);
+        return -1;
+    }
+    return 0;
 }
 
 int platform_read_file(const char *path, char *buf, size_t cap, size_t *out_len)

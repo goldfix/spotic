@@ -21,7 +21,7 @@ Usage (from anywhere; the repository root is detected automatically):
 
 Requirements: the project virtual environment (``uv sync``: cmake, ninja, pytest, ruff),
 ``bash`` in PATH (Git Bash on Windows), a C toolchain (MSVC on Windows, GCC/Clang elsewhere)
-and the ``cJSON`` submodule.
+and the ``cJSON`` and ``curl`` submodules.
 """
 
 from __future__ import annotations
@@ -52,13 +52,14 @@ DIST_DIR = ROOT / "tmp" / "dist"
 PLATFORMS = ("windows", "linux", "macos")
 
 # Files copied next to the executable (name inside the package -> source in the repository).
-# cJSON is MIT licensed: its notice must travel with the binary that embeds it.
+# cJSON (MIT) and libcurl (curl license) are linked into the binary: their notices must travel with it.
 # Soloist is proprietary and is never part of the package (spotic downloads it at run time).
 PACKAGE_DOCS = {
     "README.md": ROOT / "README.md",
     "LICENSE": ROOT / "LICENSE",
     "CHANGELOG.md": CHANGELOG,
     "LICENSE-cJSON": ROOT / "cJSON" / "LICENSE",
+    "LICENSE-curl": ROOT / "curl" / "COPYING",
 }
 
 # Machine identifiers expected in the executable header, per normalized architecture.
@@ -455,6 +456,8 @@ def main() -> int:
         )
     if builds and not (ROOT / "cJSON" / "cJSON.c").is_file():
         raise SystemExit("The cJSON submodule is missing: git submodule update --init --recursive")
+    if builds and not (ROOT / "curl" / "COPYING").is_file():
+        raise SystemExit("The curl submodule is missing: git submodule update --init --recursive")
 
     if args.dry_run:
         steps = "Release build + tests" if args.skip_tests else "Debug (sanitizers on GCC/Clang) + Release build, unit tests, pytest, ruff"

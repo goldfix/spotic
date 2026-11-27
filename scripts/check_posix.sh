@@ -15,7 +15,7 @@ mkdir -p tmp
 
 FLAGS="-std=c11 -Wall -Wextra -Wpedantic -Werror -Wshadow -Wconversion -Wformat=2 \
 -Wformat-security -Wnull-dereference -Wdouble-promotion -Wundef -Wstrict-prototypes \
--Wmissing-prototypes -Isrc -IcJSON"
+-Wmissing-prototypes -Isrc -IcJSON -Icurl/include"
 TARGETS="x86_64-linux-gnu aarch64-linux-gnu arm-linux-gnueabihf aarch64-macos x86_64-macos"
 status=0
 

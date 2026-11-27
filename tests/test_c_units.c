@@ -12,10 +12,15 @@
 #endif
 
 #include "cJSON.h"
+#include "crypto_util.h"
 #include "endpoint.h"
+#include "http_client.h"
 #include "platform.h"
 #include "soloist_install.h"
 #include "soloist_proto.h"
+#include "spotify_api.h"
+#include "spotify_auth.h"
+#include "spotify_common.h"
 #include "uri_parser.h"
 #include "ws_client.h"
 
@@ -1342,6 +1347,2051 @@ static void test_platform_list_processes_and_paths(void)
 
 /* ------------------------------------------------------------------- main */
 
+/* ---------------------------------------------------- Iteration 3: crypto_util */
+
+static void sha256_hex(const uint8_t *data, size_t len, char out[65])
+{
+    uint8_t digest[CRYPTO_SHA256_DIGEST_LEN];
+    size_t i;
+
+    crypto_sha256(data, len, digest);
+    for (i = 0U; i < sizeof(digest); ++i) {
+        (void)snprintf(out + i * 2U, 3U, "%02x", (unsigned)digest[i]);
+    }
+}
+
+static void test_crypto_sha256_vectors(void)
+{
+    char hex[65];
+    uint8_t block[130];
+    const char *const two_blocks = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+    static const struct {
+        size_t len;
+        const char *digest;
+    } k_a_runs[] = {
+        {55U, "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"},
+        {56U, "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a"},
+        {57U, "f13b2d724659eb3bf47f2dd6af1accc87b81f09f59f2b75e5c0bed6589dfe8c6"},
+        {63U, "7d3e74a05d7db15bce4ad9ec0658ea98e3f06eeecf16b4c6fff2da457ddc2f34"},
+        {64U, "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"},
+        {65U, "635361c48bb9eab14198e76ea8ab7f1a41685d6ad62aa9146d301d4f17eb0ae0"},
+        {119U, "31eba51c313a5c08226adf18d4a359cfdfd8d2e816b13f4af952f7ea6584dcfb"},
+        {120U, "2f3d335432c70b580af0e8e1b3674a7c020d683aa5f73aaaedfdc55af904c21c"},
+        {128U, "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e"},
+    };
+    size_t i;
+
+    /* FIPS 180-4 / NIST examples. */
+    sha256_hex(NULL, 0U, hex);
+    CHECK_STR(hex, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    sha256_hex((const uint8_t *)"abc", 3U, hex);
+    CHECK_STR(hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    sha256_hex((const uint8_t *)two_blocks, strlen(two_blocks), hex);
+    CHECK_STR(hex, "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
+
+    /* Padding boundaries around 55/56 and 63/64 bytes (the length field spills into a new block). */
+    memset(block, 'a', sizeof(block));
+    for (i = 0U; i < sizeof(k_a_runs) / sizeof(k_a_runs[0]); ++i) {
+        sha256_hex(block, k_a_runs[i].len, hex);
+        CHECK_STR(hex, k_a_runs[i].digest);
+    }
+
+    /* One million 'a' (NIST long message): many blocks, streamed through one call. */
+    {
+        uint8_t *million = (uint8_t *)malloc(1000000U);
+
+        CHECK(million != NULL);
+        if (million != NULL) {
+            memset(million, 'a', 1000000U);
+            sha256_hex(million, 1000000U, hex);
+            CHECK_STR(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+            free(million);
+        }
+    }
+}
+
+static void test_crypto_base64url(void)
+{
+    char out[64];
+    static const uint8_t special[] = {0xfbU, 0xffU, 0xfeU};
+    static const uint8_t two_special[] = {0xfbU, 0xffU};
+    uint8_t digest[CRYPTO_SHA256_DIGEST_LEN];
+    const char *const verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+
+    /* RFC 4648 section 10 vectors, minus the padding. */
+    CHECK(crypto_base64url_encode((const uint8_t *)"", 0U, out, sizeof(out)) == 0 && out[0] == '\0');
+    CHECK(crypto_base64url_encode((const uint8_t *)"f", 1U, out, sizeof(out)) == 2);
+    CHECK_STR(out, "Zg");
+    CHECK(crypto_base64url_encode((const uint8_t *)"fo", 2U, out, sizeof(out)) == 3);
+    CHECK_STR(out, "Zm8");
+    CHECK(crypto_base64url_encode((const uint8_t *)"foo", 3U, out, sizeof(out)) == 4);
+    CHECK_STR(out, "Zm9v");
+    CHECK(crypto_base64url_encode((const uint8_t *)"foobar", 6U, out, sizeof(out)) == 8);
+    CHECK_STR(out, "Zm9vYmFy");
+
+    /* URL-safe alphabet: '+' and '/' become '-' and '_', and no '=' padding is ever emitted. */
+    CHECK(crypto_base64url_encode(special, sizeof(special), out, sizeof(out)) == 4);
+    CHECK_STR(out, "-__-");
+    CHECK(crypto_base64url_encode(two_special, sizeof(two_special), out, sizeof(out)) == 3);
+    CHECK_STR(out, "-_8");
+    CHECK(strchr(out, '=') == NULL && strchr(out, '+') == NULL && strchr(out, '/') == NULL);
+
+    /* Capacity: the terminator must fit too. */
+    CHECK(crypto_base64url_encode((const uint8_t *)"foo", 3U, out, 4U) == -1);
+    CHECK(crypto_base64url_encode((const uint8_t *)"foo", 3U, out, 5U) == 4);
+    CHECK(crypto_base64url_encode((const uint8_t *)"foo", 3U, NULL, 8U) == -1);
+    CHECK(crypto_base64url_encode((const uint8_t *)"foo", 3U, out, 0U) == -1);
+    CHECK(crypto_base64url_encode(NULL, 3U, out, sizeof(out)) == -1);
+    CHECK(CRYPTO_BASE64URL_CAP(32U) == 45U);
+
+    /* RFC 7636 appendix B: S256 challenge of the sample verifier. */
+    crypto_sha256((const uint8_t *)verifier, strlen(verifier), digest);
+    CHECK(crypto_base64url_encode(digest, sizeof(digest), out, sizeof(out)) == 43);
+    CHECK_STR(out, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+}
+
+static void test_crypto_url_coding(void)
+{
+    char out[64];
+    static const char encoded_nul[] = "a%00b";
+
+    /* Encoding: only unreserved characters survive, everything else is %XX in upper case. */
+    CHECK(crypto_url_encode("AZaz09-._~", out, sizeof(out)) == 10);
+    CHECK_STR(out, "AZaz09-._~");
+    CHECK(crypto_url_encode("http://127.0.0.1:8888/callback", out, sizeof(out)) > 0);
+    CHECK_STR(out, "http%3A%2F%2F127.0.0.1%3A8888%2Fcallback");
+    CHECK(crypto_url_encode("user-library-read user-follow-read", out, sizeof(out)) > 0);
+    CHECK_STR(out, "user-library-read%20user-follow-read");
+    CHECK(crypto_url_encode("a+b&c=d\"\xC3\xA9", out, sizeof(out)) > 0);
+    CHECK_STR(out, "a%2Bb%26c%3Dd%22%C3%A9");
+    CHECK(crypto_url_encode("", out, sizeof(out)) == 0 && out[0] == '\0');
+    CHECK(crypto_url_encode("a b", out, 5U) == -1);  /* "a%20b" needs 5 + terminator */
+    CHECK(crypto_url_encode("a b", out, 6U) == 5);
+    CHECK(crypto_url_encode("abc", out, 3U) == -1);  /* no room for the terminator */
+    CHECK(crypto_url_encode(NULL, out, sizeof(out)) == -1);
+    CHECK(crypto_url_encode("a", NULL, 8U) == -1);
+    CHECK(crypto_url_encode("a", out, 0U) == -1);
+
+    /* Decoding. */
+    CHECK(crypto_url_decode("a%20b%2fc%2Fd", 13U, out, sizeof(out)) == 7);
+    CHECK_STR(out, "a b/c/d");
+    CHECK(crypto_url_decode("plain", 5U, out, sizeof(out)) == 5);
+    CHECK_STR(out, "plain");
+    CHECK(crypto_url_decode("a+b", 3U, out, sizeof(out)) == 3);  /* '+' is not a space here */
+    CHECK_STR(out, "a+b");
+    CHECK(crypto_url_decode("abcdef", 3U, out, sizeof(out)) == 3);  /* honours the explicit length */
+    CHECK_STR(out, "abc");
+    CHECK(crypto_url_decode("", 0U, out, sizeof(out)) == 0 && out[0] == '\0');
+    CHECK(crypto_url_decode("%C3%A9", 6U, out, sizeof(out)) == 2);
+    CHECK((unsigned char)out[0] == 0xC3U && (unsigned char)out[1] == 0xA9U);
+
+    /* Malformed or hostile input is rejected as a whole. */
+    CHECK(crypto_url_decode("%ZZ", 3U, out, sizeof(out)) == -1);
+    CHECK(crypto_url_decode("%2", 2U, out, sizeof(out)) == -1);
+    CHECK(crypto_url_decode("%", 1U, out, sizeof(out)) == -1);
+    CHECK(crypto_url_decode("%2G", 3U, out, sizeof(out)) == -1);
+    CHECK(crypto_url_decode(encoded_nul, 5U, out, sizeof(out)) == -1);  /* %00 */
+    CHECK(crypto_url_decode("a\0b", 3U, out, sizeof(out)) == -1);       /* raw NUL inside the length */
+    CHECK(crypto_url_decode("abcd", 4U, out, 4U) == -1);                /* terminator does not fit */
+    CHECK(crypto_url_decode("abc", 3U, out, 4U) == 3);
+    CHECK(crypto_url_decode(NULL, 1U, out, sizeof(out)) == -1);
+    CHECK(crypto_url_decode("a", 1U, NULL, 8U) == -1);
+    CHECK(crypto_url_decode("a", 1U, out, 0U) == -1);
+
+    /* Round trip of every byte value except NUL. */
+    {
+        char raw[256];
+        char enc[1024];
+        char dec[256];
+        unsigned value;
+
+        for (value = 1U; value < 256U; ++value) {
+            raw[value - 1U] = (char)value;
+        }
+        raw[255] = '\0';
+        CHECK(crypto_url_encode(raw, enc, sizeof(enc)) > 0);
+        CHECK(crypto_url_decode(enc, strlen(enc), dec, sizeof(dec)) == 255);
+        CHECK(memcmp(raw, dec, 256U) == 0);
+    }
+}
+
+static void test_crypto_ct_equal(void)
+{
+    CHECK(crypto_ct_equal("", ""));
+    CHECK(crypto_ct_equal("state-123", "state-123"));
+    CHECK(!crypto_ct_equal("state-123", "state-124"));
+    CHECK(!crypto_ct_equal("state-123", "state-12"));
+    CHECK(!crypto_ct_equal("state-12", "state-123"));
+    CHECK(!crypto_ct_equal("", "x"));
+    CHECK(!crypto_ct_equal("abc", "ABC"));
+    CHECK(!crypto_ct_equal(NULL, "a"));
+    CHECK(!crypto_ct_equal("a", NULL));
+    CHECK(!crypto_ct_equal(NULL, NULL));
+}
+
+/* -------------------------------------------- Iteration 3: entity id parsing */
+
+static void test_extract_entity_id(void)
+{
+    static const struct {
+        const char *type;
+        const char *id;
+    } k_entities[] = {
+        {"album", "4aawyAB9vmqN3uQ7FjRGTy"},
+        {"playlist", "37i9dQZF1DXcBWIGoYBM5M"},
+        {"artist", "0OdUWJ0sBjDrqHygGUXeCF"},
+        {"show", "38bS44xjbVVZ3No3ByF1dJ"},
+        {"track", "4cOdK2wGLETKBW3PvgPWqT"},
+        {"episode", "512ojhOuo1ktJprKbVcKyQ"},
+    };
+    char out[SPOTIC_MAX_URI_ID_LEN + 1U];
+    char uri[160];
+    char long_id[80];
+    size_t i;
+
+    for (i = 0U; i < sizeof(k_entities) / sizeof(k_entities[0]); ++i) {
+        /* Raw id and canonical URI give the same result. */
+        CHECK(spotic_extract_entity_id(k_entities[i].id, k_entities[i].type, out, sizeof(out)) == 0);
+        CHECK_STR(out, k_entities[i].id);
+        (void)snprintf(uri, sizeof(uri), "spotify:%s:%s", k_entities[i].type, k_entities[i].id);
+        out[0] = '\0';
+        CHECK(spotic_extract_entity_id(uri, k_entities[i].type, out, sizeof(out)) == 0);
+        CHECK_STR(out, k_entities[i].id);
+    }
+
+    /* Wrong entity type: a track URI is not an album. */
+    CHECK(spotic_extract_entity_id("spotify:track:4cOdK2wGLETKBW3PvgPWqT", "album", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("spotify:episode:512ojhOuo1ktJprKbVcKyQ", "show", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("spotify:albumx:4aawyAB9vmqN3uQ7FjRGTy", "album", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("spotify:album:", "album", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("spotify:album", "album", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("spotify:album:abc:def", "album", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("Spotify:album:4aawyAB9vmqN3uQ7FjRGTy", "album", out, sizeof(out)) == -1);
+
+    /* Anything that is not plain Base62 must never reach a request path. */
+    CHECK(spotic_extract_entity_id("", "album", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("../me/player", "album", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("abc/def", "album", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("id?foo=1", "playlist", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("id#frag", "playlist", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("a b", "show", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("a\"b", "show", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("ab%2Fcd", "show", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("ab\r\ncd", "artist", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("https://open.spotify.com/album/4aawyAB9vmqN3uQ7FjRGTy", "album", out, sizeof(out)) == -1);
+
+    /* Length: 64 characters pass, 65 do not; the output buffer must hold the terminator. */
+    memset(long_id, 'A', 64U);
+    long_id[64] = '\0';
+    CHECK(spotic_extract_entity_id(long_id, "artist", out, sizeof(out)) == 0);
+    CHECK(strlen(out) == 64U);
+    long_id[64] = 'A';
+    long_id[65] = '\0';
+    CHECK(spotic_extract_entity_id(long_id, "artist", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("abcd", "album", out, 4U) == -1);
+    CHECK(spotic_extract_entity_id("abcd", "album", out, 5U) == 0);
+
+    /* Failure leaves the output untouched. */
+    (void)snprintf(out, sizeof(out), "%s", "keep");
+    CHECK(spotic_extract_entity_id("../x", "album", out, sizeof(out)) == -1);
+    CHECK_STR(out, "keep");
+
+    /* Programming errors: unknown type, NULL arguments, empty buffer. */
+    CHECK(spotic_extract_entity_id("abc", "user", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("abc", "", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id(NULL, "album", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("abc", NULL, out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("abc", "album", NULL, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("abc", "album", out, 0U) == -1);
+
+    /* Playback validation is unchanged: artists and shows are still not playable here. */
+    CHECK(spotic_validate_uri("spotify:artist:0OdUWJ0sBjDrqHygGUXeCF") == -1);
+    CHECK(spotic_validate_uri("spotify:show:38bS44xjbVVZ3No3ByF1dJ") == -1);
+}
+
+/* ------------------------------------- Iteration 3: loopback server, atomic file */
+
+static void test_platform_unix_time(void)
+{
+    const int64_t first = platform_unix_time_s();
+    const int64_t second = platform_unix_time_s();
+
+    CHECK(first > 1700000000);  /* after November 2023 */
+    CHECK(first < 4102444800);  /* before year 2100 */
+    CHECK(second >= first);
+}
+
+static void test_platform_write_file_atomic(void)
+{
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    char dir[512];
+    char file[512];
+    char tmp_file[512];
+    char missing_dir_file[512];
+    char big_path[SPOTIC_PATH_CAP + 16U];
+    char buf[64];
+    size_t len = 0U;
+    static const unsigned char binary[] = {'a', 0U, 'b', 13U, 10U, 0xFFU};
+
+    make_path(dir, sizeof(dir), root, "atomic");
+    make_path(file, sizeof(file), dir, "web_auth.json");
+    make_path(tmp_file, sizeof(tmp_file), dir, "web_auth.json.tmp");
+    make_path(missing_dir_file, sizeof(missing_dir_file), dir, "nope/x.json");
+    CHECK(platform_ensure_dir(dir) == 0);
+    (void)platform_remove_file(file);
+    (void)platform_remove_file(tmp_file);
+
+    /* Create, then replace; no temporary file is ever left behind. */
+    CHECK(platform_write_file_atomic(file, "first", 5U, true) == 0);
+    CHECK(platform_read_file(file, buf, sizeof(buf), &len) == 0 && len == 5U && memcmp(buf, "first", 5U) == 0);
+    CHECK(!platform_file_exists(tmp_file));
+    CHECK(platform_write_file_atomic(file, "second-longer", 13U, true) == 0);
+    CHECK(platform_read_file(file, buf, sizeof(buf), &len) == 0 && len == 13U);
+    CHECK(platform_write_file_atomic(file, "x", 1U, false) == 0);
+    CHECK(platform_read_file(file, buf, sizeof(buf), &len) == 0 && len == 1U && buf[0] == 'x');
+    CHECK(!platform_file_exists(tmp_file));
+
+    /* Binary safe, and an empty file is valid. */
+    CHECK(platform_write_file_atomic(file, binary, sizeof(binary), true) == 0);
+    CHECK(platform_read_file(file, buf, sizeof(buf), &len) == 0 && len == sizeof(binary));
+    CHECK(memcmp(buf, binary, sizeof(binary)) == 0);
+    CHECK(platform_write_file_atomic(file, NULL, 0U, true) == 0);
+    CHECK(platform_read_file(file, buf, sizeof(buf), &len) == 0 && len == 0U);
+
+    /* A stale temporary file from a crashed run is overwritten, not trusted. */
+    CHECK(write_file(tmp_file, "stale garbage that is longer than the new content"));
+    CHECK(platform_write_file_atomic(file, "fresh", 5U, true) == 0);
+    CHECK(platform_read_file(file, buf, sizeof(buf), &len) == 0 && len == 5U && memcmp(buf, "fresh", 5U) == 0);
+    CHECK(!platform_file_exists(tmp_file));
+
+    /* Failure keeps the old content: the parent directory is missing, or the path is invalid. */
+    CHECK(platform_write_file_atomic(missing_dir_file, "z", 1U, true) == -1);
+    CHECK(platform_write_file_atomic(NULL, "z", 1U, true) == -1);
+    CHECK(platform_write_file_atomic("", "z", 1U, true) == -1);
+    CHECK(platform_write_file_atomic(file, NULL, 3U, true) == -1);
+    memset(big_path, 'p', sizeof(big_path) - 1U);
+    big_path[sizeof(big_path) - 1U] = '\0';
+    CHECK(platform_write_file_atomic(big_path, "z", 1U, true) == -1);
+    CHECK(platform_read_file(file, buf, sizeof(buf), &len) == 0 && len == 5U && memcmp(buf, "fresh", 5U) == 0);
+
+    (void)platform_remove_file(file);
+    (void)platform_remove_file(tmp_file);
+    (void)TEST_RMDIR(dir);
+}
+
+static void test_platform_loopback_server(void)
+{
+    spotic_socket_t listener = SPOTIC_INVALID_SOCKET;
+    spotic_socket_t second = SPOTIC_INVALID_SOCKET;
+    spotic_socket_t client = SPOTIC_INVALID_SOCKET;
+    spotic_socket_t accepted = SPOTIC_INVALID_SOCKET;
+    uint8_t buf[32];
+    uint16_t port = 0U;
+    uint16_t candidate;
+    int received;
+    uint64_t started;
+
+    CHECK(platform_net_init() == 0);
+
+    /* Invalid arguments. */
+    CHECK(platform_tcp_listen_loopback(40000U, NULL) == -1);
+    CHECK(platform_tcp_listen_loopback(0U, &listener) == -1);
+    CHECK(listener == SPOTIC_INVALID_SOCKET);
+    CHECK(platform_tcp_accept(SPOTIC_INVALID_SOCKET, 10U, 10U, &accepted) == -1);
+    CHECK(platform_tcp_accept(SPOTIC_INVALID_SOCKET, 10U, 10U, NULL) == -1);
+    CHECK(platform_tcp_recv_some(SPOTIC_INVALID_SOCKET, buf, sizeof(buf)) == -1);
+
+    /* Find a free port in a private range (the OS may hand some of them to other programs). */
+    for (candidate = 47200U; candidate < 47260U && port == 0U; ++candidate) {
+        if (platform_tcp_listen_loopback(candidate, &listener) == 0) {
+            port = candidate;
+        }
+    }
+    CHECK(port != 0U);
+    if (port == 0U) {
+        platform_net_cleanup();
+        return;
+    }
+
+    /* The same port cannot be bound twice (this is what auth-login reports as "port in use"). */
+    CHECK(platform_tcp_listen_loopback(port, &second) == -1);
+    CHECK(second == SPOTIC_INVALID_SOCKET);
+
+    /* Nobody connected: the wait ends with a timeout, after about the requested time. */
+    started = platform_now_ms();
+    CHECK(platform_tcp_accept(listener, 150U, 500U, &accepted) == 1);
+    CHECK(accepted == SPOTIC_INVALID_SOCKET);
+    CHECK(platform_now_ms() - started >= 100U);
+    CHECK(platform_tcp_accept(listener, 0U, 500U, &accepted) == 1);
+    CHECK(platform_tcp_accept(listener, 10U, 0U, &accepted) == -1);
+
+    /* A loopback client connects, sends part of a request and the server reads it back. */
+    CHECK(platform_tcp_connect("127.0.0.1", port, 2000U, &client) == 0);
+    CHECK(platform_tcp_accept(listener, 2000U, 500U, &accepted) == 0);
+    CHECK(accepted != SPOTIC_INVALID_SOCKET);
+    CHECK(platform_tcp_send_all(client, (const uint8_t *)"GET /x", 6U) == 0);
+    received = platform_tcp_recv_some(accepted, buf, sizeof(buf));
+    CHECK(received == 6 && memcmp(buf, "GET /x", 6U) == 0);
+    CHECK(platform_tcp_send_all(accepted, (const uint8_t *)"ok", 2U) == 0);
+    CHECK(platform_tcp_recv_exact(client, buf, 2U) == 0 && memcmp(buf, "ok", 2U) == 0);
+
+    /* The per-client receive timeout turns a silent peer into an error, not a hang. */
+    started = platform_now_ms();
+    CHECK(platform_tcp_recv_some(accepted, buf, sizeof(buf)) == -1);
+    CHECK(platform_now_ms() - started < 5000U);
+
+    /* A clean close is reported as 0 (EOF), distinct from an error. */
+    platform_tcp_close(&client);
+    CHECK(platform_tcp_recv_some(accepted, buf, sizeof(buf)) == 0);
+    CHECK(platform_tcp_recv_some(accepted, NULL, sizeof(buf)) == -1);
+    CHECK(platform_tcp_recv_some(accepted, buf, 0U) == -1);
+
+    platform_tcp_close(&accepted);
+    platform_tcp_close(&listener);
+
+    /* Once closed the port can be bound again. */
+    CHECK(platform_tcp_listen_loopback(port, &listener) == 0);
+    platform_tcp_close(&listener);
+    platform_net_cleanup();
+}
+
+/* ------------------------------------------------ Iteration 3: http_client helpers */
+
+static void test_http_validate_url(void)
+{
+    char long_url[SPOTIC_MAX_URL_LEN + 64U];
+
+    /* The two production origins. */
+    CHECK(http_validate_url("https://api.spotify.com/v1/me/albums?limit=20&offset=0", false) == 0);
+    CHECK(http_validate_url("https://accounts.spotify.com/api/token", false) == 0);
+    CHECK(http_validate_url("https://accounts.spotify.com/authorize?client_id=x", false) == 0);
+    CHECK(http_validate_url("https://api.spotify.com/", false) == 0);
+
+    /* Wrong scheme, host or shape. */
+    CHECK(http_validate_url("http://api.spotify.com/v1/me", false) == -1);
+    CHECK(http_validate_url("http://api.spotify.com/v1/me", true) == -1);  /* plain http only on loopback */
+    CHECK(http_validate_url("https://evil.com/v1/me", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com.evil.com/v1/me", false) == -1);
+    CHECK(http_validate_url("https://evil.com/api.spotify.com/", false) == -1);
+    CHECK(http_validate_url("https://evilapi.spotify.com/", false) == -1);
+    CHECK(http_validate_url("https://spotify.com/", false) == -1);
+    CHECK(http_validate_url("https://API.SPOTIFY.COM/v1/me", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com", false) == -1);  /* no path */
+    CHECK(http_validate_url("https://api.spotify.com?x=/v1", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com:443/v1/me", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com:8443/v1/me", false) == -1);
+    CHECK(http_validate_url("file:///etc/passwd", false) == -1);
+    CHECK(http_validate_url("ftp://api.spotify.com/", false) == -1);
+    CHECK(http_validate_url("//api.spotify.com/v1", false) == -1);
+    CHECK(http_validate_url("api.spotify.com/v1", false) == -1);
+
+    /* Credentials in the authority, in any position. */
+    CHECK(http_validate_url("https://user:pass@api.spotify.com/v1/me", false) == -1);
+    CHECK(http_validate_url("https://user@api.spotify.com/v1/me", false) == -1);
+    CHECK(http_validate_url("https://evil.com@api.spotify.com/v1/me", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com@evil.com/v1/me", false) == -1);
+
+    /* Control characters, whitespace, non-ASCII, backslash and fragments. */
+    CHECK(http_validate_url("https://api.spotify.com/v1/me\r\nHost: evil.com", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com/v1/me x", false) == -1);
+    CHECK(http_validate_url(" https://api.spotify.com/v1/me", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com/v1/me\t", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com/v1/m\xC3\xA9", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com\\@evil.com/", false) == -1);
+    CHECK(http_validate_url("https://api.spotify.com/v1/me#frag", false) == -1);
+
+    /* Loopback http: only when explicitly enabled, only with a valid port. */
+    CHECK(http_validate_url("http://127.0.0.1:8080/v1/me/albums", true) == 0);
+    CHECK(http_validate_url("http://localhost:9/api/token", true) == 0);
+    CHECK(http_validate_url("http://127.0.0.1:65535/", true) == 0);
+    CHECK(http_validate_url("http://127.0.0.1:8080/v1/me/albums", false) == -1);
+    CHECK(http_validate_url("http://localhost:8080/v1/me", false) == -1);
+    CHECK(http_validate_url("https://127.0.0.1:8080/v1/me", true) == -1);  /* https allows spotify hosts only */
+    CHECK(http_validate_url("http://127.0.0.1/v1/me", true) == -1);         /* port is mandatory */
+    CHECK(http_validate_url("http://127.0.0.1:/v1/me", true) == -1);
+    CHECK(http_validate_url("http://127.0.0.1:0/v1/me", true) == -1);
+    CHECK(http_validate_url("http://127.0.0.1:65536/v1/me", true) == -1);
+    CHECK(http_validate_url("http://127.0.0.1:80a/v1/me", true) == -1);
+    CHECK(http_validate_url("http://127.0.0.1:123456/v1/me", true) == -1);
+    CHECK(http_validate_url("http://127.0.0.2:8080/v1/me", true) == -1);
+    CHECK(http_validate_url("http://127.0.0.1.evil.com:8080/v1/me", true) == -1);
+    CHECK(http_validate_url("http://localhost.evil.com:8080/v1/me", true) == -1);
+    CHECK(http_validate_url("http://evil.com:8080/v1/me", true) == -1);
+    CHECK(http_validate_url("http://[::1]:8080/v1/me", true) == -1);
+    CHECK(http_validate_url("http://user@127.0.0.1:8080/v1/me", true) == -1);
+    CHECK(http_validate_url("http://127.0.0.1:8080", true) == -1);
+
+    /* Degenerate input and the length limit. */
+    CHECK(http_validate_url(NULL, false) == -1);
+    CHECK(http_validate_url("", false) == -1);
+    memset(long_url, 'a', sizeof(long_url) - 1U);
+    long_url[sizeof(long_url) - 1U] = '\0';
+    memcpy(long_url, "https://api.spotify.com/", 24U);
+    CHECK(http_validate_url(long_url, false) == -1);
+    long_url[SPOTIC_MAX_URL_LEN - 1U] = '\0';
+    CHECK(http_validate_url(long_url, false) == 0);
+}
+
+static void test_http_retry_after(void)
+{
+    uint32_t seconds = 99U;
+
+    CHECK(http_parse_retry_after_header("Retry-After: 5", 14U, &seconds) && seconds == 5U);
+    CHECK(http_parse_retry_after_header("retry-after: 120\r\n", 18U, &seconds) && seconds == 120U);
+    CHECK(http_parse_retry_after_header("RETRY-AFTER:17", 14U, &seconds) && seconds == 17U);
+    CHECK(http_parse_retry_after_header("Retry-After:\t  0 \r\n", 19U, &seconds) && seconds == 0U);
+    CHECK(http_parse_retry_after_header("Retry-After: 007", 16U, &seconds) && seconds == 7U);
+
+    /* Huge values saturate at the documented maximum instead of wrapping to something small. */
+    CHECK(http_parse_retry_after_header("Retry-After: 86400", 18U, &seconds) && seconds == SPOTIC_MAX_RETRY_AFTER_S);
+    CHECK(http_parse_retry_after_header("Retry-After: 86401", 18U, &seconds) && seconds == SPOTIC_MAX_RETRY_AFTER_S);
+    CHECK(http_parse_retry_after_header("Retry-After: 4294967297", 23U, &seconds) &&
+          seconds == SPOTIC_MAX_RETRY_AFTER_S);
+    CHECK(http_parse_retry_after_header("Retry-After: 99999999999999999999999", 35U, &seconds) &&
+          seconds == SPOTIC_MAX_RETRY_AFTER_S);
+
+    /* Anything that is not plain integer seconds is refused, leaving the output alone. */
+    seconds = 42U;
+    CHECK(!http_parse_retry_after_header("Retry-After: Wed, 21 Oct 2026 07:28:00 GMT", 42U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After: -5", 15U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After: +5", 15U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After: 1.5", 16U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After: 5s", 15U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After: 5 6", 16U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After:", 12U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After:   \r\n", 17U, &seconds));
+    CHECK(!http_parse_retry_after_header("X-Retry-After: 5", 16U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After 5", 13U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-Afte: 5", 13U, &seconds));
+    CHECK(!http_parse_retry_after_header("Content-Length: 5", 17U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After: 5\0", 15U, &seconds));  /* embedded NUL */
+    CHECK(!http_parse_retry_after_header("Retry-After: 5", 0U, &seconds));
+    CHECK(!http_parse_retry_after_header(NULL, 5U, &seconds));
+    CHECK(!http_parse_retry_after_header("Retry-After: 5", 14U, NULL));
+    CHECK(seconds == 42U);
+
+    /* The length bounds the parse: the trailing bytes are not looked at. */
+    CHECK(http_parse_retry_after_header("Retry-After: 5999", 14U, &seconds) && seconds == 5U);
+}
+
+static void test_http_client_rejects_bad_requests(void)
+{
+    http_request_t req;
+    http_response_t resp;
+    char err[128];
+    http_response_t cleared;
+
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0xA5, sizeof(resp));
+    memset(&cleared, 0, sizeof(cleared));
+
+    /* Before init nothing is sent and the response is left in a safe, empty state. */
+    req.url = "https://api.spotify.com/v1/me/albums";
+    req.timeout_ms = 1000U;
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    CHECK(memcmp(&resp, &cleared, sizeof(resp)) == 0);
+    CHECK(err[0] != '\0');
+
+    CHECK(http_client_global_init() == 0);
+    CHECK(http_client_global_init() == 0);  /* idempotent */
+
+    /* Every rejection happens before any connection is attempted. */
+    CHECK(http_client_perform(NULL, &resp, err, sizeof(err)) == -1);
+    CHECK(http_client_perform(&req, NULL, err, sizeof(err)) == -1);
+    req.url = "https://evil.com/v1/me";
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    CHECK(strstr(err, "origin") != NULL);
+    req.url = "http://127.0.0.1:9/v1/me"; /* loopback http without the explicit permission */
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    req.url = "https://api.spotify.com/v1/me";
+    req.timeout_ms = 0U;
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    req.timeout_ms = 600001U;
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    req.timeout_ms = 1000U;
+    req.bearer_token = "has space";
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    req.bearer_token = "bad\r\nX-Injected: 1";
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    CHECK(strstr(err, "bad") == NULL);  /* the token is never echoed back */
+    req.bearer_token = "";
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    req.bearer_token = NULL;
+    req.method = HTTP_METHOD_POST;  /* no content type, no body */
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    req.content_type = "application/x-www-form-urlencoded\r\nX: y";
+    req.body = "a=b";
+    req.body_len = 3U;
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    req.content_type = "application/x-www-form-urlencoded";
+    req.body_len = 64U * 1024U + 1U;
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    req.method = (http_method_t)7;
+    CHECK(http_client_perform(&req, &resp, err, sizeof(err)) == -1);
+    CHECK(http_client_perform(&req, &resp, NULL, 0U) == -1);  /* the message buffer is optional */
+
+    http_response_free(&resp);  /* idempotent on an empty response */
+    http_response_free(NULL);
+    http_client_global_cleanup();
+    http_client_global_cleanup();
+}
+
+/* A string literal followed by its exact length (without the terminator). */
+#define LIT(s) (s), (sizeof(s) - 1U)
+
+/* ----------------------------------------- Iteration 3: spotify_common / spotify_auth */
+
+static void set_env_var(const char *name, const char *value)
+{
+#if defined(_WIN32)
+    (void)_putenv_s(name, (value != NULL) ? value : "");
+#else
+    if (value == NULL || value[0] == '\0') {
+        (void)unsetenv(name);
+    } else {
+        (void)setenv(name, value, 1);
+    }
+#endif
+}
+
+static void test_spotify_sanitize_and_json(void)
+{
+    char out[64];
+    char small[4];
+    char deep[512];
+    cJSON *parsed;
+    const cJSON *object;
+    uint32_t number = 7U;
+    size_t i;
+
+    /* Terminal escape injection: every control byte becomes '?'. */
+    spotify_sanitize_copy(out, sizeof(out), "\x1b[31mRED\x07 x\r\ny\x7f");
+    CHECK_STR(out, "?[31mRED? x??y?");
+    spotify_sanitize_copy(out, sizeof(out), "plain text");
+    CHECK_STR(out, "plain text");
+    spotify_sanitize_copy(out, sizeof(out), "caf\xC3\xA9 \xE2\x82\xAC");  /* UTF-8 passes through */
+    CHECK_STR(out, "caf\xC3\xA9 \xE2\x82\xAC");
+    spotify_sanitize_copy(out, sizeof(out), "a\xC2\x9B" "31m");  /* C1 CSI */
+    CHECK_STR(out, "a?31m");
+    spotify_sanitize_copy(out, sizeof(out), "a\xFF" "b");  /* stray byte */
+    CHECK_STR(out, "a?b");
+    spotify_sanitize_copy(out, sizeof(out), "a\xC3");  /* truncated sequence at the end */
+    CHECK(out[0] == 'a' && out[1] == '?' && out[2] == '\0');
+    spotify_sanitize_copy(out, sizeof(out), NULL);
+    CHECK_STR(out, "");
+    spotify_sanitize_copy(out, sizeof(out), "");
+    CHECK_STR(out, "");
+
+    /* Truncation always leaves a terminated string and never half a character. */
+    spotify_sanitize_copy(small, sizeof(small), "abcdef");
+    CHECK_STR(small, "abc");
+    spotify_sanitize_copy(small, sizeof(small), "ab\xC3\xA9");  /* needs 2 + 2 bytes: does not fit */
+    CHECK_STR(small, "ab");
+    spotify_sanitize_copy(small, 1U, "abc");
+    CHECK_STR(small, "");
+    spotify_sanitize_copy(NULL, 4U, "abc");  /* must not crash */
+    spotify_sanitize_copy(small, 0U, "abc");
+
+    /* JSON nesting is bounded well below cJSON's own 1000-level limit. */
+    for (i = 0U; i < SPOTIFY_JSON_MAX_DEPTH; ++i) {
+        deep[i] = '[';
+        deep[SPOTIFY_JSON_MAX_DEPTH + i] = ']';
+    }
+    parsed = spotify_json_parse(deep, SPOTIFY_JSON_MAX_DEPTH * 2U);
+    CHECK(parsed != NULL);
+    cJSON_Delete(parsed);
+    for (i = 0U; i < SPOTIFY_JSON_MAX_DEPTH + 1U; ++i) {
+        deep[i] = '[';
+        deep[SPOTIFY_JSON_MAX_DEPTH + 1U + i] = ']';
+    }
+    CHECK(spotify_json_parse(deep, (SPOTIFY_JSON_MAX_DEPTH + 1U) * 2U) == NULL);
+    parsed = spotify_json_parse(LIT("{\"a\":\"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\\\"[[[[\"}"));
+    CHECK(parsed != NULL);  /* brackets inside strings (and escaped quotes) are not nesting */
+    cJSON_Delete(parsed);
+    CHECK(spotify_json_parse(LIT("{broken")) == NULL);
+    CHECK(spotify_json_parse(NULL, 5U) == NULL);
+    CHECK(spotify_json_parse("{}", 0U) == NULL);
+
+    /* Typed accessors tolerate any shape. */
+    parsed = spotify_json_parse(LIT("{\"s\":\"v\\u001b\",\"n\":12,\"neg\":-1,\"big\":1e20,\"o\":{},\"a\":[],\"z\":null}"));
+    CHECK(parsed != NULL);
+    if (parsed != NULL) {
+        CHECK(spotify_json_copy_string(parsed, "s", out, sizeof(out)) && strcmp(out, "v?") == 0);
+        CHECK(!spotify_json_copy_string(parsed, "n", out, sizeof(out)) && out[0] == '\0');
+        CHECK(!spotify_json_copy_string(parsed, "missing", out, sizeof(out)));
+        CHECK(!spotify_json_copy_string(NULL, "s", out, sizeof(out)));
+        CHECK(spotify_json_get_u32(parsed, "n", &number) && number == 12U);
+        CHECK(!spotify_json_get_u32(parsed, "neg", &number) && number == 12U);
+        CHECK(spotify_json_get_u32(parsed, "big", &number) && number == UINT32_MAX);
+        CHECK(!spotify_json_get_u32(parsed, "s", &number));
+        CHECK(!spotify_json_get_u32(parsed, "z", &number));
+        CHECK(!spotify_json_get_u32(NULL, "n", &number));
+        object = spotify_json_object(parsed, "o");
+        CHECK(object != NULL);
+        CHECK(spotify_json_object(parsed, "a") == NULL && spotify_json_object(parsed, "n") == NULL);
+        CHECK(spotify_json_array(parsed, "a") != NULL && spotify_json_array(parsed, "o") == NULL);
+        CHECK(spotify_json_object(NULL, "o") == NULL && spotify_json_array(NULL, "a") == NULL);
+        cJSON_Delete(parsed);
+    }
+
+    spotify_set_error(out, sizeof(out), "bad\x1b[0m");
+    CHECK_STR(out, "bad?[0m");
+    spotify_set_error(NULL, 0U, "ignored");  /* the message buffer is optional */
+}
+
+static void test_spotify_config_and_client_id(void)
+{
+    spotify_config_t cfg;
+    char err[SPOTIFY_ERR_CAP];
+    char masked[32];
+    char long_id[160];
+
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    set_env_var("SPOTIC_WEB_API_URL", NULL);
+
+    /* Production defaults: HTTPS only, no loopback exception. */
+    CHECK(spotify_config_init(&cfg, "some/dir", 5000U, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK_STR(cfg.accounts_url, "https://accounts.spotify.com");
+    CHECK_STR(cfg.api_url, "https://api.spotify.com");
+    CHECK_STR(cfg.data_dir, "some/dir");
+    CHECK(!cfg.allow_loopback_http && cfg.timeout_ms == 5000U);
+
+    /* Test overrides: loopback http and the Spotify origins are fine, trailing '/' is dropped. */
+    set_env_var("SPOTIC_WEB_API_URL", "http://127.0.0.1:5555/");
+    set_env_var("SPOTIC_ACCOUNTS_URL", "http://localhost:5556");
+    CHECK(spotify_config_init(&cfg, "d", 1000U, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK_STR(cfg.api_url, "http://127.0.0.1:5555");
+    CHECK_STR(cfg.accounts_url, "http://localhost:5556");
+    CHECK(cfg.allow_loopback_http);
+    set_env_var("SPOTIC_WEB_API_URL", "https://api.spotify.com");
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    CHECK(spotify_config_init(&cfg, "d", 1000U, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(!cfg.allow_loopback_http);  /* an https override does not unlock plain http */
+
+    /* Unsafe overrides are a usage error that names the variable. */
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    set_env_var("SPOTIC_WEB_API_URL", "http://evil.com:80");
+    CHECK(spotify_config_init(&cfg, "d", 1000U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(strstr(err, "SPOTIC_WEB_API_URL") != NULL);
+    set_env_var("SPOTIC_WEB_API_URL", "https://evil.com");
+    CHECK(spotify_config_init(&cfg, "d", 1000U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    set_env_var("SPOTIC_WEB_API_URL", "http://127.0.0.1:5555/v1");  /* a path is not an origin */
+    CHECK(spotify_config_init(&cfg, "d", 1000U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    set_env_var("SPOTIC_WEB_API_URL", "http://127.0.0.1:5555?x=1");
+    CHECK(spotify_config_init(&cfg, "d", 1000U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    set_env_var("SPOTIC_WEB_API_URL", "http://127.0.0.1");  /* the port is mandatory */
+    CHECK(spotify_config_init(&cfg, "d", 1000U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    set_env_var("SPOTIC_WEB_API_URL", "http://user@127.0.0.1:5555");
+    CHECK(spotify_config_init(&cfg, "d", 1000U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    set_env_var("SPOTIC_WEB_API_URL", NULL);
+    set_env_var("SPOTIC_ACCOUNTS_URL", "file:///x");
+    CHECK(spotify_config_init(&cfg, "d", 1000U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(strstr(err, "SPOTIC_ACCOUNTS_URL") != NULL);
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    CHECK(spotify_config_init(&cfg, "", 1000U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_config_init(NULL, "d", 1000U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+
+    /* Client ids. */
+    CHECK(spotify_client_id_valid("4f8c9d0e1a2b3c4d5e6f7a8b9c0d1e2f"));
+    CHECK(spotify_client_id_valid("a"));
+    CHECK(spotify_client_id_valid("id-with_punct.~"));
+    CHECK(!spotify_client_id_valid(""));
+    CHECK(!spotify_client_id_valid(NULL));
+    CHECK(!spotify_client_id_valid("has space"));
+    CHECK(!spotify_client_id_valid("tab\there"));
+    CHECK(!spotify_client_id_valid("new\nline"));
+    CHECK(!spotify_client_id_valid("caf\xC3\xA9"));
+    memset(long_id, 'a', 128U);
+    long_id[128] = '\0';
+    CHECK(spotify_client_id_valid(long_id));
+    long_id[128] = 'a';
+    long_id[129] = '\0';
+    CHECK(!spotify_client_id_valid(long_id));
+
+    spotify_mask_client_id("4f8c9d0e1a2b3c4d5e6f7a8b9c0d1e2f", masked, sizeof(masked));
+    CHECK_STR(masked, "4f8c9d...");
+    spotify_mask_client_id("abc", masked, sizeof(masked));
+    CHECK_STR(masked, "abc");
+    spotify_mask_client_id("abcdef", masked, sizeof(masked));
+    CHECK_STR(masked, "abcdef");
+    spotify_mask_client_id("abcdefg", masked, 8U);  /* too small for "abcdef..." */
+    CHECK_STR(masked, "");
+    spotify_mask_client_id(NULL, masked, sizeof(masked));
+    CHECK_STR(masked, "");
+}
+
+static void fill_credentials(spotify_credentials_t *creds)
+{
+    memset(creds, 0, sizeof(*creds));
+    (void)snprintf(creds->client_id, sizeof(creds->client_id), "%s", "client-123");
+    (void)snprintf(creds->access_token, sizeof(creds->access_token), "%s", "ACCESS.token-1");
+    (void)snprintf(creds->refresh_token, sizeof(creds->refresh_token), "%s", "REFRESH.token-1");
+    creds->expires_at = 1795705200;
+    (void)snprintf(creds->scope, sizeof(creds->scope), "%s", "user-library-read user-follow-read");
+}
+
+static void test_spotify_credentials_json_and_tokens(void)
+{
+    spotify_credentials_t creds;
+    spotify_credentials_t parsed;
+    spotify_credentials_t before;
+    char err[SPOTIFY_ERR_CAP];
+    char error_code[64];
+    char description[128];
+    size_t len = 0U;
+    char *json;
+    static const char refresh_rotated[] =
+        "{\"access_token\":\"NEW.access\",\"token_type\":\"Bearer\",\"expires_in\":3600,"
+        "\"refresh_token\":\"NEW.refresh\",\"scope\":\"user-library-read\"}";
+    static const char refresh_plain[] =
+        "{\"access_token\":\"NEW.access\",\"token_type\":\"Bearer\",\"expires_in\":3600}";
+
+    /* On-disk document: round trip and strict validation. */
+    fill_credentials(&creds);
+    json = spotify_credentials_to_json(&creds, &len);
+    CHECK(json != NULL && len == strlen(json));
+    if (json != NULL) {
+        CHECK(strstr(json, "\"version\":1") != NULL && strstr(json, "\"expires_at\":1795705200") != NULL);
+        memset(&parsed, 0, sizeof(parsed));
+        CHECK(spotify_credentials_from_json(json, len, &parsed) == SPOTIFY_OK);
+        CHECK(memcmp(&parsed, &creds, sizeof(creds)) == 0);
+        free(json);
+    }
+    memset(&parsed, 0, sizeof(parsed));
+    CHECK(spotify_credentials_from_json(LIT("{\"version\":2,\"client_id\":\"c\",\"access_token\":\"a\","
+                                        "\"refresh_token\":\"r\",\"expires_at\":1}"), &parsed) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_credentials_from_json(LIT("{\"client_id\":\"c\",\"access_token\":\"a\",\"refresh_token\":\"r\","
+                                        "\"expires_at\":1}"), &parsed) == SPOTIFY_ERR_PROTOCOL);  /* no version */
+    CHECK(spotify_credentials_from_json(LIT("{\"version\":1,\"client_id\":\"c\",\"access_token\":\"\","
+                                        "\"refresh_token\":\"r\",\"expires_at\":1}"), &parsed) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_credentials_from_json(LIT("{\"version\":1,\"client_id\":\"c\",\"access_token\":\"a b\","
+                                        "\"refresh_token\":\"r\",\"expires_at\":1}"), &parsed) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_credentials_from_json(LIT("{\"version\":1,\"client_id\":\"c\",\"access_token\":\"a\","
+                                        "\"refresh_token\":\"r\",\"expires_at\":\"soon\"}"), &parsed) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_credentials_from_json(LIT("{\"version\":1,\"client_id\":\"c\",\"access_token\":\"a\","
+                                        "\"refresh_token\":\"r\",\"expires_at\":-5}"), &parsed) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_credentials_from_json(LIT("[1,2]"), &parsed) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_credentials_from_json(LIT("{broken"), &parsed) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_credentials_from_json(NULL, 0U, &parsed) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_credentials_from_json(LIT("{}"), NULL) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_credentials_to_json(NULL, &len) == NULL);
+
+    /* Validity with the 60 s refresh margin. */
+    creds.expires_at = 10000;
+    CHECK(spotify_credentials_token_valid(&creds, 9000));
+    CHECK(spotify_credentials_token_valid(&creds, 9939));
+    CHECK(!spotify_credentials_token_valid(&creds, 9940));  /* now + 60 >= expires_at */
+    CHECK(!spotify_credentials_token_valid(&creds, 10000));
+    CHECK(!spotify_credentials_token_valid(NULL, 0));
+    creds.access_token[0] = '\0';
+    CHECK(!spotify_credentials_token_valid(&creds, 0));
+
+    /* Initial exchange: everything required. */
+    memset(&creds, 0, sizeof(creds));
+    (void)snprintf(creds.client_id, sizeof(creds.client_id), "%s", "client-123");
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"AT\",\"refresh_token\":\"RT\",\"expires_in\":3600,"
+                                       "\"scope\":\"a b\",\"token_type\":\"Bearer\"}"), 1000, true, &creds,
+                                       err, sizeof(err)) == SPOTIFY_OK);
+    CHECK_STR(creds.access_token, "AT");
+    CHECK_STR(creds.refresh_token, "RT");
+    CHECK(creds.expires_at == 4600);
+    CHECK_STR(creds.scope, "a b");
+    CHECK_STR(creds.client_id, "client-123");
+
+    /* Refresh without rotation keeps the old refresh token; with rotation replaces it. */
+    fill_credentials(&creds);
+    CHECK(spotify_parse_token_response(refresh_plain, strlen(refresh_plain), 2000, false, &creds, err, sizeof(err)) ==
+          SPOTIFY_OK);
+    CHECK_STR(creds.access_token, "NEW.access");
+    CHECK_STR(creds.refresh_token, "REFRESH.token-1");
+    CHECK(creds.expires_at == 5600);
+    CHECK_STR(creds.scope, "user-library-read user-follow-read");  /* no scope in the answer: unchanged */
+    CHECK(spotify_parse_token_response(refresh_rotated, strlen(refresh_rotated), 2000, false, &creds, err,
+                                       sizeof(err)) == SPOTIFY_OK);
+    CHECK_STR(creds.refresh_token, "NEW.refresh");
+    CHECK_STR(creds.scope, "user-library-read");
+
+    /* An empty or null refresh_token also means "not rotated". */
+    fill_credentials(&creds);
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"A2\",\"expires_in\":60,\"refresh_token\":\"\"}"), 0,
+                                       false, &creds, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK_STR(creds.refresh_token, "REFRESH.token-1");
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"A3\",\"expires_in\":60,\"refresh_token\":null}"), 0,
+                                       false, &creds, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK_STR(creds.refresh_token, "REFRESH.token-1");
+
+    /* Rejections never modify the credentials. */
+    fill_credentials(&creds);
+    before = creds;
+    CHECK(spotify_parse_token_response(refresh_plain, strlen(refresh_plain), 0, true, &creds, err, sizeof(err)) ==
+          SPOTIFY_ERR_PROTOCOL);  /* the initial exchange must carry a refresh token */
+    CHECK(strstr(err, "refresh_token") != NULL);
+    CHECK(spotify_parse_token_response(LIT("{\"expires_in\":3600,\"refresh_token\":\"r\"}"), 0, true, &creds, err,
+                                       sizeof(err)) == SPOTIFY_ERR_PROTOCOL);  /* no access_token */
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"\",\"expires_in\":3600,\"refresh_token\":\"r\"}"), 0,
+                                       true, &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"a b\",\"expires_in\":3600,\"refresh_token\":\"r\"}"),
+                                       0, true, &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"a\",\"refresh_token\":\"r\"}"), 0, true, &creds, err,
+                                       sizeof(err)) == SPOTIFY_ERR_PROTOCOL);  /* no expires_in */
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"a\",\"expires_in\":0,\"refresh_token\":\"r\"}"), 0,
+                                       true, &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"a\",\"expires_in\":-5,\"refresh_token\":\"r\"}"), 0,
+                                       true, &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"a\",\"expires_in\":\"3600\",\"refresh_token\":\"r\"}"),
+                                       0, true, &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"a\",\"expires_in\":1e12,\"refresh_token\":\"r\"}"), 0,
+                                       true, &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(LIT("{\"access_token\":\"a\",\"expires_in\":60,\"refresh_token\":5}"), 0, false,
+                                       &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(LIT("not json"), 0, true, &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(LIT("[]"), 0, true, &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(NULL, 0U, 0, true, &creds, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_token_response(refresh_rotated, strlen(refresh_rotated), 0, false, NULL, err, sizeof(err)) ==
+          SPOTIFY_ERR_PROTOCOL);
+    CHECK(memcmp(&before, &creds, sizeof(creds)) == 0);
+    {
+        /* A refresh with nothing to refresh from: neither stored nor returned. */
+        spotify_credentials_t empty;
+
+        memset(&empty, 0, sizeof(empty));
+        CHECK(spotify_parse_token_response(refresh_plain, strlen(refresh_plain), 0, false, &empty, err, sizeof(err)) ==
+              SPOTIFY_ERR_PROTOCOL);
+    }
+
+    /* A token longer than the buffer is refused, not truncated. */
+    {
+        char huge[SPOTIFY_TOKEN_CAP + 64U];
+        char document[SPOTIFY_TOKEN_CAP + 160U];
+
+        memset(huge, 'T', sizeof(huge) - 1U);
+        huge[sizeof(huge) - 1U] = '\0';
+        (void)snprintf(document, sizeof(document), "{\"access_token\":\"%s\",\"expires_in\":60,\"refresh_token\":\"r\"}", huge);
+        CHECK(spotify_parse_token_response(document, strlen(document), 0, true, &creds, err, sizeof(err)) ==
+              SPOTIFY_ERR_PROTOCOL);
+    }
+
+    /* OAuth error bodies. */
+    CHECK(spotify_parse_oauth_error(LIT("{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token revoked\"}"),
+                                    error_code, sizeof(error_code), description, sizeof(description)));
+    CHECK_STR(error_code, "invalid_grant");
+    CHECK_STR(description, "Refresh token revoked");
+    CHECK(spotify_parse_oauth_error(LIT("{\"error\":\"x\\u001b[0m\"}"), error_code, sizeof(error_code), description,
+                                    sizeof(description)));
+    CHECK_STR(error_code, "x?[0m");
+    CHECK_STR(description, "");
+    CHECK(!spotify_parse_oauth_error(LIT("{\"error\":{\"status\":400}}"), error_code, sizeof(error_code), description,
+                                     sizeof(description)));  /* the Web API error shape is not an OAuth error */
+    CHECK(!spotify_parse_oauth_error(LIT("<html>"), error_code, sizeof(error_code), description, sizeof(description)));
+    CHECK(!spotify_parse_oauth_error(NULL, 0U, error_code, sizeof(error_code), NULL, 0U));
+    spotify_credentials_wipe(&creds);
+    CHECK(creds.access_token[0] == '\0' && creds.expires_at == 0);
+    spotify_credentials_wipe(NULL);
+}
+
+static void test_spotify_callback_parser(void)
+{
+    spotify_callback_t cb;
+    char request[1024];
+    char big_code[700];
+
+    /* The redirect Spotify sends. */
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?code=abc&state=xyz HTTP/1.1\r\nHost: 127.0.0.1:8888\r\n\r\n"),
+                                         &cb) == SPOTIFY_CALLBACK_RESULT);
+    CHECK_STR(cb.code, "abc");
+    CHECK_STR(cb.state, "xyz");
+    CHECK_STR(cb.error, "");
+
+    /* Percent-encoding, HTTP/1.0, bare-LF line ends and parameter order. */
+    (void)snprintf(request, sizeof(request), "GET /callback?state=a%%2Bb%%2Fc&code=AQ%%20D-_x~ HTTP/1.0\r\n\r\n");
+    CHECK(spotify_parse_callback_request(request, strlen(request), &cb) == SPOTIFY_CALLBACK_RESULT);
+    CHECK_STR(cb.state, "a+b/c");
+    CHECK_STR(cb.code, "AQ D-_x~");
+    (void)snprintf(request, sizeof(request), "GET /callback?code=c1&state=s1 HTTP/1.1\nHost: x\n\n");
+    CHECK(spotify_parse_callback_request(request, strlen(request), &cb) == SPOTIFY_CALLBACK_RESULT);
+    CHECK_STR(cb.code, "c1");
+
+    /* Denial: the error text is sanitized for display. */
+    (void)snprintf(request, sizeof(request),
+                   "GET /callback?error=access_denied&error_description=User%%20said%%20no%%1B%%5B31m&state=s HTTP/1.1\r\n\r\n");
+    CHECK(spotify_parse_callback_request(request, strlen(request), &cb) == SPOTIFY_CALLBACK_RESULT);
+    CHECK_STR(cb.error, "access_denied");
+    CHECK_STR(cb.error_description, "User said no?[31m");
+    CHECK_STR(cb.state, "s");
+
+    /* The callback path without parameters is still a RESULT (the caller then fails the state check). */
+    CHECK(spotify_parse_callback_request(LIT("GET /callback HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_RESULT);
+    CHECK_STR(cb.state, "");
+    CHECK(spotify_parse_callback_request(LIT("GET /callback? HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_RESULT);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?code&state= HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_RESULT);
+    CHECK_STR(cb.code, "");
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?code=a&code=b&state=s HTTP/1.1\r\n\r\n"), &cb) ==
+          SPOTIFY_CALLBACK_RESULT);
+    CHECK_STR(cb.code, "a");  /* the first occurrence wins */
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?x=1&unknown_param_with_a_very_long_name_here=2&code=c HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_RESULT);
+    CHECK_STR(cb.code, "c");
+
+    /* Other paths are recognised but never treated as the callback. */
+    CHECK(spotify_parse_callback_request(LIT("GET /favicon.ico HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_OTHER_PATH);
+    CHECK(spotify_parse_callback_request(LIT("GET / HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_OTHER_PATH);
+    CHECK(spotify_parse_callback_request(LIT("GET /callbackx?code=a HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_OTHER_PATH);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback/?code=a HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_OTHER_PATH);
+    CHECK(spotify_parse_callback_request(LIT("GET /Callback?code=a HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_OTHER_PATH);
+    CHECK_STR(cb.code, "");
+
+    /* Malformed requests. */
+    CHECK(spotify_parse_callback_request(LIT("POST /callback?code=a HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("get /callback HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback HTTP/2.0\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback HTTP/1.1 extra\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET callback HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET  HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback HTTP/1.1"), &cb) == SPOTIFY_CALLBACK_MALFORMED);  /* no line end */
+    CHECK(spotify_parse_callback_request(LIT("garbage\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?code=a\x01 HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?code=%ZZ HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?code=%2 HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?code=a%00b HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK_STR(cb.code, "");  /* a rejected query leaves nothing behind */
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?code=a\0b HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback?state=%41 HTTP/1.1\r\n\r\n"), &cb) == SPOTIFY_CALLBACK_RESULT);
+    CHECK_STR(cb.state, "A");
+    CHECK(spotify_parse_callback_request(NULL, 10U, &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request("GET /callback HTTP/1.1\r\n\r\n", 0U, &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    CHECK(spotify_parse_callback_request(LIT("GET /callback HTTP/1.1\r\n\r\n"), NULL) == SPOTIFY_CALLBACK_MALFORMED);
+
+    /* Values longer than the buffers are rejected, not truncated. */
+    memset(big_code, 'c', sizeof(big_code) - 1U);
+    big_code[sizeof(big_code) - 1U] = '\0';
+    (void)snprintf(request, sizeof(request), "GET /callback?code=%s&state=s HTTP/1.1\r\n\r\n", big_code);
+    CHECK(spotify_parse_callback_request(request, strlen(request), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+    (void)snprintf(request, sizeof(request), "GET /callback?state=%s HTTP/1.1\r\n\r\n", big_code);
+    CHECK(spotify_parse_callback_request(request, strlen(request), &cb) == SPOTIFY_CALLBACK_MALFORMED);
+}
+
+static void test_spotify_credentials_storage(void)
+{
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    spotify_config_t cfg;
+    spotify_credentials_t creds;
+    spotify_credentials_t loaded;
+    char err[SPOTIFY_ERR_CAP];
+    char dir[512];
+    char file[512];
+    char tmp_file[512];
+    char *big;
+
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    set_env_var("SPOTIC_WEB_API_URL", NULL);
+    make_path(dir, sizeof(dir), root, "webauth");
+    make_path(file, sizeof(file), dir, "web_auth.json");
+    make_path(tmp_file, sizeof(tmp_file), dir, "web_auth.json.tmp");
+    (void)platform_remove_file(file);
+    (void)platform_remove_file(tmp_file);
+    CHECK(spotify_config_init(&cfg, dir, 1000U, err, sizeof(err)) == SPOTIFY_OK);
+    fill_credentials(&creds);
+
+    /* Missing file: not logged in (exit 3 material), with a hint. */
+    CHECK(spotify_credentials_load(&cfg, &loaded, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(strstr(err, "auth-login") != NULL);
+
+    /* Save creates the directory and the file; load returns identical data. */
+    CHECK(spotify_credentials_save(&cfg, &creds, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(platform_file_exists(file) && !platform_file_exists(tmp_file));
+    memset(&loaded, 0, sizeof(loaded));
+    CHECK(spotify_credentials_load(&cfg, &loaded, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(memcmp(&loaded, &creds, sizeof(creds)) == 0);
+
+    /* Soloist's own files in the same directory are never touched by logout. */
+    {
+        char other[512];
+
+        make_path(other, sizeof(other), dir, "soloist.pid");
+        CHECK(write_file(other, "123\n"));
+        CHECK(spotify_credentials_delete(&cfg, err, sizeof(err)) == SPOTIFY_OK);
+        CHECK(!platform_file_exists(file));
+        CHECK(platform_file_exists(other));
+        CHECK(spotify_credentials_delete(&cfg, err, sizeof(err)) == SPOTIFY_OK);  /* idempotent */
+        CHECK(platform_remove_file(other) == 0);
+    }
+
+    /* Corrupt or hostile files are reported as unreadable and never crash. */
+    CHECK(write_file(file, "{not json"));
+    CHECK(spotify_credentials_load(&cfg, &loaded, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(strstr(err, "unreadable") != NULL);
+    CHECK(write_file(file, "{\"version\":1}"));
+    CHECK(spotify_credentials_load(&cfg, &loaded, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(write_file(file, ""));
+    CHECK(spotify_credentials_load(&cfg, &loaded, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    big = (char *)malloc(SPOTIFY_AUTH_FILE_MAX_BYTES + 2U);
+    CHECK(big != NULL);
+    if (big != NULL) {
+        memset(big, ' ', SPOTIFY_AUTH_FILE_MAX_BYTES + 1U);
+        big[SPOTIFY_AUTH_FILE_MAX_BYTES + 1U] = '\0';
+        CHECK(write_file(file, big));  /* one byte over the 64 KiB cap */
+        CHECK(spotify_credentials_load(&cfg, &loaded, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+        free(big);
+    }
+    CHECK(spotify_credentials_delete(&cfg, err, sizeof(err)) == SPOTIFY_OK);
+    (void)TEST_RMDIR(dir);
+}
+
+static void test_spotify_login_flow(void)
+{
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    spotify_config_t cfg;
+    spotify_login_t login;
+    spotify_login_t second;
+    char err[SPOTIFY_ERR_CAP];
+    char dir[512];
+    char file[512];
+    char request[512];
+    char reply[256];
+    uint8_t digest[CRYPTO_SHA256_DIGEST_LEN];
+    char challenge[CRYPTO_BASE64URL_CAP(CRYPTO_SHA256_DIGEST_LEN)];
+    char expected[160];
+    spotic_socket_t client = SPOTIC_INVALID_SOCKET;
+    uint16_t port = 0U;
+    uint16_t candidate;
+    int got;
+
+    CHECK(platform_net_init() == 0);
+    make_path(dir, sizeof(dir), root, "login");
+    make_path(file, sizeof(file), dir, "web_auth.json");
+    /* The token endpoint is a closed loopback port: every exchange attempt fails fast. */
+    set_env_var("SPOTIC_ACCOUNTS_URL", "http://127.0.0.1:9");
+    set_env_var("SPOTIC_WEB_API_URL", NULL);
+    CHECK(spotify_config_init(&cfg, dir, 2000U, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(http_client_global_init() == 0);
+
+    /* Invalid input is refused before anything is bound. */
+    CHECK(spotify_login_begin(&cfg, "has space", 47300U, &login, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(login.listener == SPOTIC_INVALID_SOCKET);
+    CHECK(spotify_login_begin(&cfg, "", 47300U, &login, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_login_begin(&cfg, "client-1", 0U, &login, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_login_begin(NULL, "client-1", 47300U, &login, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_login_wait(&cfg, &login, 100U, err, sizeof(err)) == SPOTIFY_ERR_USAGE);  /* nothing is listening */
+    spotify_login_end(&login);
+    spotify_login_end(NULL);
+
+    for (candidate = 47300U; candidate < 47360U && port == 0U; ++candidate) {
+        if (spotify_login_begin(&cfg, "client-1", candidate, &login, err, sizeof(err)) == SPOTIFY_OK) {
+            port = candidate;
+        }
+    }
+    CHECK(port != 0U);
+    if (port == 0U) {
+        http_client_global_cleanup();
+        platform_net_cleanup();
+        return;
+    }
+
+    /* PKCE material and URL. */
+    CHECK(strlen(login.code_verifier) == 64U && strlen(login.state) == 32U);
+    CHECK(strspn(login.code_verifier, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") == 64U);
+    crypto_sha256((const uint8_t *)login.code_verifier, strlen(login.code_verifier), digest);
+    CHECK(crypto_base64url_encode(digest, sizeof(digest), challenge, sizeof(challenge)) == 43);
+    (void)snprintf(expected, sizeof(expected), "code_challenge_method=S256&code_challenge=%s&state=%s&scope=", challenge, login.state);
+    CHECK(strncmp(login.authorize_url, "http://127.0.0.1:9/authorize?client_id=client-1&response_type=code", 63U) == 0);
+    CHECK(strstr(login.authorize_url, expected) != NULL);
+    (void)snprintf(expected, sizeof(expected), "redirect_uri=http%%3A%%2F%%2F127.0.0.1%%3A%u%%2Fcallback&", (unsigned)port);
+    CHECK(strstr(login.authorize_url, expected) != NULL);
+    CHECK(strstr(login.authorize_url, "scope=user-library-read%20playlist-read-private%20playlist-read-collaborative"
+                                      "%20user-follow-read%20user-read-playback-position") != NULL);
+    CHECK(strstr(login.authorize_url, login.code_verifier) == NULL);  /* the verifier never leaves the process */
+    CHECK_STR(login.redirect_uri + strlen(login.redirect_uri) - 9U, "/callback");
+
+    /* A second login on the same port reports the bind failure and the way out. */
+    CHECK(spotify_login_begin(&cfg, "client-2", port, &second, err, sizeof(err)) == SPOTIFY_ERR_NETWORK);
+    CHECK(strstr(err, "--redirect-port") != NULL);
+    CHECK(second.listener == SPOTIC_INVALID_SOCKET);
+
+    /* Wrong state: aborted with a 400 page, and no credentials are written. */
+    (void)snprintf(request, sizeof(request), "GET /callback?code=abc&state=WRONG HTTP/1.1\r\nHost: x\r\n\r\n");
+    CHECK(platform_tcp_connect("127.0.0.1", port, 2000U, &client) == 0);
+    CHECK(platform_tcp_send_all(client, (const uint8_t *)request, strlen(request)) == 0);
+    CHECK(spotify_login_wait(&cfg, &login, 3000U, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(strstr(err, "state") != NULL);
+    got = platform_tcp_recv_some(client, (uint8_t *)reply, sizeof(reply) - 1U);
+    CHECK(got > 12);
+    if (got > 12) {
+        reply[got] = '\0';
+        CHECK(strncmp(reply, "HTTP/1.1 400", 12U) == 0);
+    }
+    platform_tcp_close(&client);
+    CHECK(!platform_file_exists(file));
+
+    /* A missing state is a mismatch too. */
+    CHECK(platform_tcp_connect("127.0.0.1", port, 2000U, &client) == 0);
+    (void)snprintf(request, sizeof(request), "GET /callback?code=abc HTTP/1.1\r\n\r\n");
+    CHECK(platform_tcp_send_all(client, (const uint8_t *)request, strlen(request)) == 0);
+    CHECK(spotify_login_wait(&cfg, &login, 3000U, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    platform_tcp_close(&client);
+
+    /* The user denied access (state is right): reported with Spotify's reason, 200 page. */
+    (void)snprintf(request, sizeof(request),
+                   "GET /callback?error=access_denied&error_description=User%%20denied&state=%s HTTP/1.1\r\n\r\n", login.state);
+    CHECK(platform_tcp_connect("127.0.0.1", port, 2000U, &client) == 0);
+    CHECK(platform_tcp_send_all(client, (const uint8_t *)request, strlen(request)) == 0);
+    CHECK(spotify_login_wait(&cfg, &login, 3000U, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(strstr(err, "access_denied") != NULL && strstr(err, "User denied") != NULL);
+    got = platform_tcp_recv_some(client, (uint8_t *)reply, sizeof(reply) - 1U);
+    CHECK(got > 12 && strncmp(reply, "HTTP/1.1 200", 12U) == 0);
+    platform_tcp_close(&client);
+
+    /* Right state but no code. */
+    (void)snprintf(request, sizeof(request), "GET /callback?state=%s HTTP/1.1\r\n\r\n", login.state);
+    CHECK(platform_tcp_connect("127.0.0.1", port, 2000U, &client) == 0);
+    CHECK(platform_tcp_send_all(client, (const uint8_t *)request, strlen(request)) == 0);
+    CHECK(spotify_login_wait(&cfg, &login, 3000U, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(strstr(err, "code") != NULL);
+    platform_tcp_close(&client);
+
+    /* A favicon request and a malformed one are answered and ignored: the wait ends on its own timeout. */
+    {
+        spotic_socket_t favicon = SPOTIC_INVALID_SOCKET;
+        spotic_socket_t junk = SPOTIC_INVALID_SOCKET;
+        char favicon_reply[64];
+
+        CHECK(platform_tcp_connect("127.0.0.1", port, 2000U, &favicon) == 0);
+        CHECK(platform_tcp_connect("127.0.0.1", port, 2000U, &junk) == 0);
+        (void)snprintf(request, sizeof(request), "GET /favicon.ico HTTP/1.1\r\n\r\n");
+        CHECK(platform_tcp_send_all(favicon, (const uint8_t *)request, strlen(request)) == 0);
+        (void)snprintf(request, sizeof(request), "POST /callback HTTP/1.1\r\n\r\n");
+        CHECK(platform_tcp_send_all(junk, (const uint8_t *)request, strlen(request)) == 0);
+        CHECK(spotify_login_wait(&cfg, &login, 400U, err, sizeof(err)) == SPOTIFY_ERR_NETWORK);
+        CHECK(strstr(err, "timed out") != NULL);
+        got = platform_tcp_recv_some(favicon, (uint8_t *)favicon_reply, sizeof(favicon_reply) - 1U);
+        CHECK(got > 12 && strncmp(favicon_reply, "HTTP/1.1 404", 12U) == 0);
+        got = platform_tcp_recv_some(junk, (uint8_t *)favicon_reply, sizeof(favicon_reply) - 1U);
+        CHECK(got > 12 && strncmp(favicon_reply, "HTTP/1.1 400", 12U) == 0);
+        platform_tcp_close(&favicon);
+        platform_tcp_close(&junk);
+    }
+
+    /* A connection that never sends anything does not hang the wait past its deadline. */
+    CHECK(platform_tcp_connect("127.0.0.1", port, 2000U, &client) == 0);
+    {
+        const uint64_t started = platform_now_ms();
+
+        CHECK(spotify_login_wait(&cfg, &login, 500U, err, sizeof(err)) == SPOTIFY_ERR_NETWORK);
+        CHECK(platform_now_ms() - started < 6000U);
+    }
+    platform_tcp_close(&client);
+
+    /* A good callback reaches the token endpoint; here it is unreachable: network failure, nothing stored. */
+    (void)snprintf(request, sizeof(request), "GET /callback?code=GOODCODE&state=%s HTTP/1.1\r\n\r\n", login.state);
+    CHECK(platform_tcp_connect("127.0.0.1", port, 2000U, &client) == 0);
+    CHECK(platform_tcp_send_all(client, (const uint8_t *)request, strlen(request)) == 0);
+    CHECK(spotify_login_wait(&cfg, &login, 3000U, err, sizeof(err)) == SPOTIFY_ERR_NETWORK);
+    CHECK(strstr(err, "accounts service") != NULL);
+    CHECK(strstr(err, "GOODCODE") == NULL && strstr(err, login.code_verifier) == NULL);
+    got = platform_tcp_recv_some(client, (uint8_t *)reply, sizeof(reply) - 1U);
+    CHECK(got > 12 && strncmp(reply, "HTTP/1.1 200", 12U) == 0);
+    platform_tcp_close(&client);
+    CHECK(!platform_file_exists(file));
+
+    /* Ending the login wipes the verifier and releases the port. */
+    spotify_login_end(&login);
+    CHECK(login.listener == SPOTIC_INVALID_SOCKET && login.code_verifier[0] == '\0' && login.state[0] == '\0');
+    CHECK(spotify_login_begin(&cfg, "client-1", port, &second, err, sizeof(err)) == SPOTIFY_OK);
+    spotify_login_end(&second);
+
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    (void)TEST_RMDIR(dir);
+    http_client_global_cleanup();
+    platform_net_cleanup();
+}
+
+/* --------------------------------------------- Iteration 3: spotify_api parsers */
+
+#define SAMPLE_ALBUM_ID "4m2880jivSbbyEGAKfITCa"
+#define SAMPLE_TRACK_ID "4cOdK2wGLETKBW3PvgPWqT"
+
+static void test_spotify_parse_albums_and_artist_albums(void)
+{
+    spotify_album_page_t page;
+    char err[SPOTIFY_ERR_CAP];
+    static const char saved[] =
+        "{\"limit\":2,\"offset\":0,\"total\":48,\"next\":\"https://api.spotify.com/v1/me/albums?offset=2&limit=2\","
+        "\"items\":["
+        "{\"added_at\":\"2026-03-15T10:00:00Z\",\"album\":{\"id\":\"" SAMPLE_ALBUM_ID "\","
+        "\"uri\":\"spotify:album:" SAMPLE_ALBUM_ID "\",\"name\":\"Random Access Memories\","
+        "\"album_type\":\"album\",\"release_date\":\"2013-05-17\",\"total_tracks\":13,"
+        "\"artists\":[{\"id\":\"4tZwfgrHOc3mvqYlEYSvVi\",\"name\":\"Daft Punk\"},{\"name\":\"Pharrell\"}]}},"
+        "{\"album\":{\"id\":\"2noRn2Aes5aoNVsU6iWThc\",\"name\":\"Discovery\",\"artists\":[]}},"
+        "{\"album\":null},{\"added_at\":\"x\"},"
+        "{\"album\":{\"id\":\"bad/id\",\"uri\":\"spotify:album:also/bad\",\"name\":\"Injected\"}},"
+        "{\"album\":{\"id\":\"1\",\"uri\":\"spotify:track:" SAMPLE_TRACK_ID "\",\"name\":\"Wrong type\"}}"
+        "]}";
+
+    /* Saved albums: wrapper unwrapped, removed 2026 fields not needed, bad entries skipped. */
+    CHECK(spotify_parse_albums_json(saved, strlen(saved), 0U, 2U, &page, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(page.items != NULL && page.info.count == 3U && page.info.fetched == 6U);
+    if (page.items != NULL && page.info.count == 3U) {
+        CHECK_STR(page.items[0].id, SAMPLE_ALBUM_ID);
+        CHECK_STR(page.items[0].uri, "spotify:album:" SAMPLE_ALBUM_ID);
+        CHECK_STR(page.items[0].name, "Random Access Memories");
+        CHECK_STR(page.items[0].artists, "Daft Punk, Pharrell");
+        CHECK_STR(page.items[0].release_date, "2013-05-17");
+        CHECK_STR(page.items[0].album_type, "album");
+        CHECK(page.items[0].total_tracks == 13U);
+        /* Only an id: the URI is derived from it. */
+        CHECK_STR(page.items[1].uri, "spotify:album:2noRn2Aes5aoNVsU6iWThc");
+        CHECK_STR(page.items[1].name, "Discovery");
+        CHECK_STR(page.items[1].artists, "");
+        CHECK(page.items[1].total_tracks == 0U && page.items[1].release_date[0] == '\0');
+        /* A mismatching URI type falls back to the (valid) id. */
+        CHECK_STR(page.items[2].uri, "spotify:album:1");
+    }
+    CHECK(!page.info.is_cursor && page.info.limit == 2U && page.info.offset == 0U && page.info.total == 48U);
+    CHECK(page.info.has_next && page.info.next_offset == 6U);  /* offset + what was fetched, not the limit */
+    spotify_album_page_free(&page);
+    CHECK(page.items == NULL && page.info.count == 0U);
+    spotify_album_page_free(&page);  /* idempotent */
+    spotify_album_page_free(NULL);
+
+    /* Last page: nothing more, even though the request asked for more. */
+    CHECK(spotify_parse_albums_json(LIT("{\"total\":3,\"offset\":2,\"next\":null,\"items\":[{\"album\":{\"id\":\"a1\"}}]}"),
+                                    2U, 20U, &page, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(page.info.count == 1U && !page.info.has_next && page.info.offset == 2U && page.info.total == 3U);
+    spotify_album_page_free(&page);
+
+    /* An empty list is fine; "next" cannot invent a page when nothing came back. */
+    CHECK(spotify_parse_albums_json(LIT("{\"total\":0,\"next\":\"https://x/\",\"items\":[]}"), 0U, 20U, &page, err,
+                                    sizeof(err)) == SPOTIFY_OK);
+    CHECK(page.items == NULL && page.info.count == 0U && !page.info.has_next);
+    spotify_album_page_free(&page);
+
+    /* Artist albums are plain simplified albums (no wrapper). */
+    CHECK(spotify_parse_artist_albums_json(LIT("{\"total\":15,\"limit\":10,\"offset\":0,\"items\":["
+                                               "{\"id\":\"" SAMPLE_ALBUM_ID "\",\"name\":\"RAM\",\"album_type\":\"single\","
+                                               "\"artists\":[{\"name\":\"Daft Punk\"}],\"total_tracks\":1}]}"),
+                                           0U, 10U, &page, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(page.info.count == 1U && page.info.has_next && page.info.next_offset == 1U);
+    CHECK(page.items != NULL && strcmp(page.items[0].album_type, "single") == 0);
+    spotify_album_page_free(&page);
+
+    /* Hostile text is neutralized. */
+    CHECK(spotify_parse_albums_json(LIT("{\"items\":[{\"album\":{\"id\":\"a1\",\"name\":\"\\u001b[31mRED\\u0007\","
+                                         "\"artists\":[{\"name\":\"x\\u001b]0;pwn\\u0007\"}]}}],\"total\":1}"),
+                                    0U, 20U, &page, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(page.items != NULL && strcmp(page.items[0].name, "?[31mRED?") == 0);
+    CHECK(page.items != NULL && strcmp(page.items[0].artists, "x?]0;pwn?") == 0);
+    spotify_album_page_free(&page);
+
+    /* Wrong documents are protocol errors and leave an empty page. */
+    CHECK(spotify_parse_albums_json(LIT("{broken"), 0U, 20U, &page, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(page.items == NULL && page.info.count == 0U);
+    CHECK(spotify_parse_albums_json(LIT("[]"), 0U, 20U, &page, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_albums_json(LIT("{\"total\":1}"), 0U, 20U, &page, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(strstr(err, "item list") != NULL);
+    CHECK(spotify_parse_albums_json(LIT("{\"items\":{}}"), 0U, 20U, &page, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_albums_json(NULL, 0U, 0U, 20U, &page, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_albums_json(LIT("{\"items\":[]}"), 0U, 20U, NULL, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    {
+        char deep[SPOTIFY_JSON_MAX_DEPTH * 2U + 64U];
+        size_t i;
+        size_t used = 0U;
+
+        used += (size_t)snprintf(deep + used, sizeof(deep) - used, "{\"items\":[");
+        for (i = 0U; i < SPOTIFY_JSON_MAX_DEPTH + 2U; ++i) {
+            deep[used++] = '[';
+        }
+        for (i = 0U; i < SPOTIFY_JSON_MAX_DEPTH + 2U; ++i) {
+            deep[used++] = ']';
+        }
+        used += (size_t)snprintf(deep + used, sizeof(deep) - used, "]}");
+        CHECK(spotify_parse_albums_json(deep, used, 0U, 20U, &page, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    }
+    CHECK(page.items == NULL);
+
+    /* A server that sends more than a page cannot make us allocate more than SPOTIFY_MAX_PAGE_ITEMS. */
+    {
+        char *big = (char *)malloc(16384U);
+        size_t used = 0U;
+        unsigned i;
+
+        CHECK(big != NULL);
+        if (big != NULL) {
+            used += (size_t)snprintf(big, 16384U, "{\"total\":500,\"items\":[");
+            for (i = 0U; i < 80U; ++i) {
+                used += (size_t)snprintf(big + used, 16384U - used, "%s{\"id\":\"a%u\",\"name\":\"n%u\"}", i ? "," : "", i, i);
+            }
+            used += (size_t)snprintf(big + used, 16384U - used, "]}");
+            CHECK(spotify_parse_artist_albums_json(big, used, 0U, 10U, &page, err, sizeof(err)) == SPOTIFY_OK);
+            CHECK(page.info.count == SPOTIFY_MAX_PAGE_ITEMS && page.info.fetched == SPOTIFY_MAX_PAGE_ITEMS);
+            CHECK(page.info.next_offset == SPOTIFY_MAX_PAGE_ITEMS);
+            spotify_album_page_free(&page);
+            free(big);
+        }
+    }
+}
+
+static void test_spotify_parse_playlists(void)
+{
+    spotify_playlist_page_t page;
+    char err[SPOTIFY_ERR_CAP];
+    static const char json[] =
+        "{\"limit\":20,\"offset\":0,\"total\":12,"
+        "\"next\":\"http://127.0.0.1:1/v1/users/evil/playlists?offset=20\",\"items\":["
+        "{\"id\":\"3cEYpjA9oz9GiPac4AsH4n\",\"uri\":\"spotify:playlist:3cEYpjA9oz9GiPac4AsH4n\","
+        "\"name\":\"Late Night Coding\",\"owner\":{\"id\":\"mario\",\"display_name\":\"Mario R.\"},"
+        "\"public\":false,\"collaborative\":true,\"items\":{\"total\":45,\"href\":\"x\"}},"
+        "{\"id\":\"37i9dQZF1DXcBWIGoYBM5M\",\"name\":\"Today's Top Hits\",\"owner\":{\"id\":\"spotify\"},"
+        "\"public\":true,\"collaborative\":false},"
+        "{\"id\":\"37i9dQZF1DX0XUsuxWHRQd\",\"name\":\"Null items\",\"owner\":{\"id\":\"x\",\"display_name\":\"\"},"
+        "\"public\":null,\"items\":null},"
+        "{\"id\":\"1111111111111111111111\",\"name\":\"Old schema\",\"tracks\":{\"total\":9}},"
+        "null,{\"name\":\"no id\"}]}";
+
+    CHECK(spotify_parse_playlists_json(json, strlen(json), 0U, 20U, &page, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(page.items != NULL && page.info.count == 4U && page.info.fetched == 6U);
+    if (page.items != NULL && page.info.count == 4U) {
+        CHECK_STR(page.items[0].name, "Late Night Coding");
+        CHECK_STR(page.items[0].owner, "Mario R.");
+        CHECK(page.items[0].total_items == 45U && !page.items[0].items_restricted);
+        CHECK(!page.items[0].is_public && page.items[0].collaborative);
+        CHECK_STR(page.items[0].uri, "spotify:playlist:3cEYpjA9oz9GiPac4AsH4n");
+
+        /* No "items" object: restricted (Development Mode), and the owner falls back to the id. */
+        CHECK(page.items[1].items_restricted && page.items[1].total_items == 0U);
+        CHECK_STR(page.items[1].owner, "spotify");
+        CHECK(page.items[1].is_public && !page.items[1].collaborative);
+        CHECK_STR(page.items[1].name, "Today's Top Hits");
+        CHECK(page.items[2].items_restricted);  /* items: null */
+        CHECK_STR(page.items[2].owner, "x");     /* empty display name falls back too */
+        CHECK(!page.items[2].is_public);          /* public: null is not true */
+        CHECK(page.items[3].items_restricted && page.items[3].total_items == 0U);  /* pre-2026 "tracks" is ignored */
+    }
+    /* The server's broken "next" is only a hint; the request for the next page is ours to build. */
+    CHECK(page.info.has_next && page.info.next_offset == 6U && page.info.total == 12U);
+    spotify_playlist_page_free(&page);
+
+    CHECK(spotify_parse_playlists_json(LIT("{\"total\":2,\"offset\":0,\"next\":null,\"items\":["
+                                            "{\"id\":\"37i9dQZF1DX0XUsuxWHRQd\",\"name\":\"a\"},"
+                                            "{\"id\":\"37i9dQZF1DX0XUsuxWHRQe\",\"name\":\"b\"}]}"),
+                                       0U, 20U, &page, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(!page.info.has_next);  /* offset + fetched == total */
+    spotify_playlist_page_free(&page);
+    CHECK(spotify_parse_playlists_json(LIT("{\"total\":50,\"next\":null,\"items\":[{\"id\":\"p1\",\"name\":\"a\"}]}"), 20U,
+                                       20U, &page, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(page.info.has_next && page.info.next_offset == 21U);  /* the total says there is more even if next is null */
+    spotify_playlist_page_free(&page);
+}
+
+static void test_spotify_parse_artists_and_shows(void)
+{
+    spotify_artist_page_t artists;
+    spotify_show_page_t shows;
+    char err[SPOTIFY_ERR_CAP];
+    static const char following[] =
+        "{\"artists\":{\"limit\":20,\"total\":15,\"cursors\":{\"after\":\"0OdUWJ0sBjDrqHygGUXeCF\"},"
+        "\"next\":\"https://api.spotify.com/v1/me/following?type=artist&after=0OdUWJ0sBjDrqHygGUXeCF&limit=20\","
+        "\"items\":[{\"id\":\"0OdUWJ0sBjDrqHygGUXeCF\",\"uri\":\"spotify:artist:0OdUWJ0sBjDrqHygGUXeCF\","
+        "\"name\":\"Band of Horses\",\"genres\":[\"indie rock\",\"indie folk\"]},"
+        "{\"id\":\"0gxyHStUsqpMadRV0Di1Qt\",\"name\":\"Rick Astley\"},{\"name\":\"no id\"}]}}";
+
+    CHECK(spotify_parse_artists_json(following, strlen(following), 20U, &artists, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(artists.items != NULL && artists.info.count == 2U);
+    CHECK(artists.info.is_cursor && artists.info.limit == 20U && artists.info.total == 15U);
+    CHECK(artists.info.has_next && strcmp(artists.info.next_after, "0OdUWJ0sBjDrqHygGUXeCF") == 0);
+    if (artists.items != NULL && artists.info.count == 2U) {
+        CHECK_STR(artists.items[0].name, "Band of Horses");
+        CHECK_STR(artists.items[0].genres, "indie rock, indie folk");
+        CHECK_STR(artists.items[1].uri, "spotify:artist:0gxyHStUsqpMadRV0Di1Qt");
+        CHECK_STR(artists.items[1].genres, "");  /* genres are often empty since 2026 */
+    }
+    spotify_artist_page_free(&artists);
+
+    /* The end of the list: a null (or empty, or absent) cursor means no next page. */
+    CHECK(spotify_parse_artists_json(LIT("{\"artists\":{\"total\":1,\"cursors\":{\"after\":null},\"items\":[{\"id\":\"a1\"}]}}"),
+                                     20U, &artists, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(artists.info.count == 1U && !artists.info.has_next && artists.info.next_after[0] == '\0');
+    spotify_artist_page_free(&artists);
+    CHECK(spotify_parse_artists_json(LIT("{\"artists\":{\"total\":1,\"cursors\":{\"after\":\"\"},\"items\":[{\"id\":\"a1\"}]}}"),
+                                     20U, &artists, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(!artists.info.has_next);
+    spotify_artist_page_free(&artists);
+    CHECK(spotify_parse_artists_json(LIT("{\"artists\":{\"items\":[{\"id\":\"a1\"}]}}"), 20U, &artists, err, sizeof(err)) ==
+          SPOTIFY_OK);
+    CHECK(!artists.info.has_next && artists.info.total == 1U);
+    spotify_artist_page_free(&artists);
+    CHECK(spotify_parse_artists_json(LIT("{\"artists\":{\"cursors\":{\"after\":null},\"items\":[]}}"), 20U, &artists, err,
+                                     sizeof(err)) == SPOTIFY_OK);
+    CHECK(artists.items == NULL && artists.info.count == 0U);
+    spotify_artist_page_free(&artists);
+
+    /* A cursor that is not an artist id is refused: it would end up in the next request URL. */
+    CHECK(spotify_parse_artists_json(LIT("{\"artists\":{\"cursors\":{\"after\":\"x/../y\"},\"items\":[{\"id\":\"a1\"}]}}"),
+                                     20U, &artists, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(artists.items == NULL);
+    /* The followed-artists payload is nested under "artists"; a flat one is not accepted. */
+    CHECK(spotify_parse_artists_json(LIT("{\"items\":[{\"id\":\"a1\"}],\"total\":1}"), 20U, &artists, err, sizeof(err)) ==
+          SPOTIFY_ERR_PROTOCOL);
+
+    /* Shows: `publisher` is gone since February 2026 and nothing depends on it. */
+    CHECK(spotify_parse_shows_json(LIT("{\"limit\":20,\"offset\":0,\"total\":1,\"next\":null,\"items\":[{\"added_at\":\"x\","
+                                        "\"show\":{\"id\":\"38bS44xjbVVZ3No3ByF1dJ\","
+                                        "\"uri\":\"spotify:show:38bS44xjbVVZ3No3ByF1dJ\",\"name\":\"Low Level FM\","
+                                        "\"description\":\"Deep dives into C,\\u001b[2J kernels.\",\"total_episodes\":42}},"
+                                        "{\"show\":null}]}"),
+                                   0U, 20U, &shows, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(shows.items != NULL && shows.info.count == 1U && shows.info.fetched == 2U && !shows.info.has_next);
+    if (shows.items != NULL && shows.info.count == 1U) {
+        CHECK_STR(shows.items[0].name, "Low Level FM");
+        CHECK_STR(shows.items[0].uri, "spotify:show:38bS44xjbVVZ3No3ByF1dJ");
+        CHECK(shows.items[0].total_episodes == 42U);
+        CHECK_STR(shows.items[0].description, "Deep dives into C,?[2J kernels.");
+    }
+    spotify_show_page_free(&shows);
+
+    /* A long description is truncated, never overflowed. */
+    {
+        char document[1024];
+        char text[600];
+
+        memset(text, 'd', sizeof(text) - 1U);
+        text[sizeof(text) - 1U] = '\0';
+        (void)snprintf(document, sizeof(document),
+                       "{\"total\":1,\"items\":[{\"show\":{\"id\":\"s1\",\"name\":\"n\",\"description\":\"%s\"}}]}", text);
+        CHECK(spotify_parse_shows_json(document, strlen(document), 0U, 20U, &shows, err, sizeof(err)) == SPOTIFY_OK);
+        CHECK(shows.items != NULL && strlen(shows.items[0].description) == SPOTIFY_SUBTITLE_CAP - 1U);
+        spotify_show_page_free(&shows);
+    }
+}
+
+static void test_spotify_parse_tracks_items_episodes(void)
+{
+    spotify_track_page_t tracks;
+    spotify_playlist_item_page_t entries;
+    spotify_episode_page_t episodes;
+    spotify_show_page_t shows;
+    spotify_playlist_page_t playlists;
+    spotify_artist_page_t artists;
+    char err[SPOTIFY_ERR_CAP];
+    static const char playlist_items[] =
+        "{\"limit\":20,\"offset\":0,\"total\":6,\"next\":null,\"items\":["
+        "{\"added_at\":\"a\",\"is_local\":false,\"item\":{\"type\":\"track\",\"id\":\"" SAMPLE_TRACK_ID "\","
+        "\"uri\":\"spotify:track:" SAMPLE_TRACK_ID "\",\"name\":\"Never Gonna Give You Up\",\"duration_ms\":213573,"
+        "\"explicit\":false,\"artists\":[{\"id\":\"0gxyHStUsqpMadRV0Di1Qt\",\"name\":\"Rick Astley\"}]}},"
+        "{\"added_at\":\"b\",\"is_local\":false,\"item\":null},"
+        "{\"added_at\":\"c\",\"is_local\":false,\"item\":{\"type\":\"episode\",\"id\":\"512ojhOuo1ktJprKbVcKyQ\","
+        "\"uri\":\"spotify:episode:512ojhOuo1ktJprKbVcKyQ\",\"name\":\"Systems Programming in C11\","
+        "\"duration_ms\":2745000,\"show\":{\"id\":\"38bS44xjbVVZ3No3ByF1dJ\",\"name\":\"Low Level FM\"}}},"
+        "null,"
+        "{\"is_local\":true,\"item\":{\"type\":\"track\",\"uri\":\"spotify:local:a:b:My+Song:200\",\"name\":\"My Song\","
+        "\"duration_ms\":200000,\"artists\":[{\"name\":\"Me\"}]}},"
+        "{\"track\":{\"type\":\"track\",\"id\":\"7ouMYWpwJ422jRcDASZB7P\",\"name\":\"Old schema\"}}"
+        "]}";
+
+    /* The 2026 playlist-items contract: items[].item, null skipped, track and episode mixed. */
+    CHECK(spotify_parse_playlist_items_json(playlist_items, strlen(playlist_items), 0U, 20U, &entries, err,
+                                            sizeof(err)) == SPOTIFY_OK);
+    CHECK(entries.items != NULL && entries.info.count == 4U && entries.info.fetched == 6U);
+    CHECK(!entries.info.has_next);  /* offset + fetched == total */
+    if (entries.items != NULL && entries.info.count == 4U) {
+        CHECK_STR(entries.items[0].item_type, "track");
+        CHECK_STR(entries.items[0].uri, "spotify:track:" SAMPLE_TRACK_ID);
+        CHECK_STR(entries.items[0].name, "Never Gonna Give You Up");
+        CHECK_STR(entries.items[0].subtitle, "Rick Astley");
+        CHECK(entries.items[0].duration_ms == 213573U && !entries.items[0].is_local);
+        CHECK_STR(entries.items[1].item_type, "episode");
+        CHECK_STR(entries.items[1].uri, "spotify:episode:512ojhOuo1ktJprKbVcKyQ");
+        CHECK_STR(entries.items[1].subtitle, "Low Level FM");
+        CHECK(entries.items[1].duration_ms == 2745000U);
+        /* A local file has no Spotify URI: listed, but never offered for playback. */
+        CHECK(entries.items[2].is_local && entries.items[2].uri[0] == '\0' && entries.items[2].id[0] == '\0');
+        CHECK_STR(entries.items[2].name, "My Song");
+        CHECK_STR(entries.items[2].subtitle, "Me");
+        /* "track" is only a fallback for a pre-2026 mock when "item" is absent. */
+        CHECK_STR(entries.items[3].uri, "spotify:track:7ouMYWpwJ422jRcDASZB7P");
+    }
+    spotify_playlist_item_page_free(&entries);
+
+    /* "item" wins over "track" when both are present. */
+    CHECK(spotify_parse_playlist_items_json(LIT("{\"total\":1,\"items\":[{\"item\":{\"type\":\"track\",\"id\":\"new1\",\"name\":\"N\"},"
+                                                  "\"track\":{\"type\":\"track\",\"id\":\"old1\",\"name\":\"O\"}}]}"),
+                                             0U, 20U, &entries, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(entries.items != NULL && strcmp(entries.items[0].id, "new1") == 0);
+    spotify_playlist_item_page_free(&entries);
+
+    /* An unknown content type with a playable URI is kept as "unknown"; one without is dropped. */
+    CHECK(spotify_parse_playlist_items_json(LIT("{\"total\":3,\"items\":["
+                                                  "{\"item\":{\"type\":\"chapter\",\"uri\":\"spotify:track:" SAMPLE_TRACK_ID "\","
+                                                  "\"name\":\"Odd\"}},"
+                                                  "{\"item\":{\"type\":\"chapter\",\"uri\":\"spotify:chapter:zzz\",\"name\":\"Odd2\"}},"
+                                                  "{\"item\":{\"name\":\"no type no uri\"}}]}"),
+                                             0U, 20U, &entries, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(entries.info.count == 1U && entries.items != NULL);
+    CHECK(entries.items != NULL && strcmp(entries.items[0].item_type, "unknown") == 0);
+    CHECK(entries.items != NULL && strcmp(entries.items[0].id, SAMPLE_TRACK_ID) == 0);
+    spotify_playlist_item_page_free(&entries);
+
+    /* Items with a bad id are dropped, not fatal. */
+    CHECK(spotify_parse_playlist_items_json(LIT("{\"total\":2,\"items\":[{\"item\":{\"type\":\"track\",\"id\":\"../x\",\"name\":\"bad\"}},"
+                                                  "{\"item\":{\"type\":\"episode\",\"uri\":\"spotify:track:" SAMPLE_TRACK_ID "\"}}]}"),
+                                             0U, 20U, &entries, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(entries.info.count == 0U && entries.info.fetched == 2U && entries.items != NULL);
+    spotify_playlist_item_page_free(&entries);
+
+    /* Album tracks. */
+    CHECK(spotify_parse_album_tracks_json(LIT("{\"total\":13,\"offset\":0,\"next\":\"https://x\",\"items\":["
+                                                "{\"id\":\"0dEIca2nhcxDUV8C5QkPYb\",\"uri\":\"spotify:track:0dEIca2nhcxDUV8C5QkPYb\","
+                                                "\"name\":\"Give Life Back to Music\",\"duration_ms\":275000,\"track_number\":1,"
+                                                "\"disc_number\":1,\"explicit\":true,\"artists\":[{\"name\":\"Daft Punk\"}]},"
+                                                "{\"id\":\"3ctALmweZBapfBdFiIVpji\",\"name\":\"The Game of Love\"}]}"),
+                                           0U, 3U, &tracks, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(tracks.items != NULL && tracks.info.count == 2U && tracks.info.has_next && tracks.info.next_offset == 2U);
+    if (tracks.items != NULL && tracks.info.count == 2U) {
+        CHECK(tracks.items[0].duration_ms == 275000U && tracks.items[0].track_number == 1U);
+        CHECK(tracks.items[0].disc_number == 1U && tracks.items[0].is_explicit);
+        CHECK_STR(tracks.items[0].artists, "Daft Punk");
+        CHECK(!tracks.items[1].is_explicit && tracks.items[1].duration_ms == 0U);
+    }
+    spotify_track_page_free(&tracks);
+
+    /* Show episodes, with and without the optional resume point. */
+    CHECK(spotify_parse_show_episodes_json(LIT("{\"total\":2,\"items\":[{\"id\":\"512ojhOuo1ktJprKbVcKyQ\","
+                                                 "\"name\":\"Ep 1\",\"release_date\":\"2026-04-12\",\"duration_ms\":2745000,"
+                                                 "\"resume_point\":{\"fully_played\":true,\"resume_position_ms\":1234}},"
+                                                 "{\"id\":\"6ouMYWpwJ422jRcDASZB7P\",\"name\":\"Ep 2\",\"release_date\":\"2026-04-13\"}]}"),
+                                            0U, 20U, &episodes, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(episodes.items != NULL && episodes.info.count == 2U && !episodes.info.has_next);
+    if (episodes.items != NULL && episodes.info.count == 2U) {
+        CHECK_STR(episodes.items[0].uri, "spotify:episode:512ojhOuo1ktJprKbVcKyQ");
+        CHECK(episodes.items[0].fully_played && episodes.items[0].resume_position_ms == 1234U);
+        CHECK_STR(episodes.items[0].release_date, "2026-04-12");
+        CHECK(!episodes.items[1].fully_played && episodes.items[1].resume_position_ms == 0U);
+    }
+    spotify_episode_page_free(&episodes);
+    CHECK(spotify_parse_show_episodes_json(LIT("nope"), 0U, 20U, &episodes, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_playlist_items_json(LIT("{\"items\":\"x\"}"), 0U, 20U, &entries, err, sizeof(err)) ==
+          SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_album_tracks_json(LIT("{}"), 0U, 20U, &tracks, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_shows_json(LIT("{}"), 0U, 20U, &shows, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_playlists_json(LIT("{}"), 0U, 20U, &playlists, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_artists_json(LIT("{}"), 20U, &artists, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+}
+
+static void test_spotify_api_error_and_arguments(void)
+{
+    char message[SPOTIFY_ERR_CAP];
+    char err[SPOTIFY_ERR_CAP];
+    spotify_config_t cfg;
+    spotify_credentials_t creds;
+    spotify_album_page_t albums;
+    spotify_playlist_page_t playlists;
+    spotify_artist_page_t artists;
+    spotify_show_page_t shows;
+    spotify_track_page_t tracks;
+    spotify_playlist_item_page_t entries;
+    spotify_episode_page_t episodes;
+
+    /* Error bodies of the Web API and of the accounts service. */
+    CHECK(spotify_parse_api_error(LIT("{\"error\":{\"status\":403,\"message\":\"Forbidden \\u001b[0m\"}}"), message,
+                                  sizeof(message)));
+    CHECK_STR(message, "Forbidden ?[0m");
+    CHECK(spotify_parse_api_error(LIT("{\"error\":\"invalid_grant\",\"error_description\":\"Refresh token revoked\"}"), message,
+                                  sizeof(message)));
+    CHECK_STR(message, "invalid_grant: Refresh token revoked");
+    CHECK(spotify_parse_api_error(LIT("{\"error\":\"invalid_client\"}"), message, sizeof(message)));
+    CHECK_STR(message, "invalid_client");
+    CHECK(!spotify_parse_api_error(LIT("{\"error\":{\"status\":500}}"), message, sizeof(message)) && message[0] == '\0');
+    CHECK(!spotify_parse_api_error(LIT("<html>Bad gateway</html>"), message, sizeof(message)));
+    CHECK(!spotify_parse_api_error(NULL, 0U, message, sizeof(message)));
+    CHECK(!spotify_parse_api_error(LIT("{}"), NULL, 0U));
+
+    /* Invalid arguments are rejected before any network activity: HTTP is not even initialized here,
+     * so a request that was attempted would fail with a NETWORK status instead. */
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    set_env_var("SPOTIC_WEB_API_URL", NULL);
+    CHECK(spotify_config_init(&cfg, "tmp/unit-fs/api-args", 1000U, err, sizeof(err)) == SPOTIFY_OK);
+    fill_credentials(&creds);
+
+    CHECK(spotify_api_get_albums(&cfg, &creds, 0U, 0U, &albums, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(strstr(err, "1 and 50") != NULL);
+    CHECK(spotify_api_get_albums(&cfg, &creds, 51U, 0U, &albums, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_albums(&cfg, &creds, 20U, SPOTIFY_MAX_OFFSET + 1U, &albums, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(strstr(err, "--offset") != NULL);
+    CHECK(spotify_api_get_playlists(&cfg, &creds, 0U, 0U, &playlists, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_shows(&cfg, &creds, 51U, 0U, &shows, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_artists(&cfg, &creds, 0U, NULL, &artists, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_artists(&cfg, &creds, 20U, "not/an/id", &artists, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_artists(&cfg, &creds, 20U, "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF", &artists, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);  /* the cursor is an id, not a URI */
+    CHECK(spotify_api_get_artists(&cfg, &creds, 20U, "", &artists, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_album_tracks(&cfg, &creds, "../me/player", 20U, 0U, &tracks, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(strstr(err, "album") != NULL);
+    CHECK(spotify_api_get_album_tracks(&cfg, &creds, "spotify:track:" SAMPLE_TRACK_ID, 20U, 0U, &tracks, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_album_tracks(&cfg, &creds, NULL, 20U, 0U, &tracks, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_playlist_items(&cfg, &creds, "id?foo=1", 20U, 0U, &entries, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_playlist_items(&cfg, &creds, "spotify:album:4aawyAB9vmqN3uQ7FjRGTy", 20U, 0U, &entries, err,
+                                         sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_playlist_items(&cfg, &creds, "37i9dQZF1DXcBWIGoYBM5M", 0U, 0U, &entries, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_artist_albums(&cfg, &creds, "0OdUWJ0sBjDrqHygGUXeCF", 11U, 0U, &albums, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);  /* Spotify's 2026 cap for this endpoint */
+    CHECK(strstr(err, "1 and 10") != NULL);
+    CHECK(spotify_api_get_artist_albums(&cfg, &creds, "spotify:album:4aawyAB9vmqN3uQ7FjRGTy", 10U, 0U, &albums, err,
+                                        sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_show_episodes(&cfg, &creds, "spotify:episode:512ojhOuo1ktJprKbVcKyQ", 20U, 0U, &episodes, err,
+                                        sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_show_episodes(&cfg, &creds, "a b", 20U, 0U, &episodes, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_albums(NULL, &creds, 20U, 0U, &albums, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_albums(&cfg, NULL, 20U, 0U, &albums, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_albums(&cfg, &creds, 20U, 0U, NULL, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+
+    /* Valid arguments do reach the (uninitialized) HTTP layer, which fails as a network error. */
+    CHECK(spotify_api_get_albums(&cfg, &creds, 20U, 0U, &albums, err, sizeof(err)) == SPOTIFY_ERR_NETWORK);
+    CHECK(albums.items == NULL);
+    CHECK(spotify_api_get_artist_albums(&cfg, &creds, "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF", 10U, 0U, &albums, err,
+                                        sizeof(err)) == SPOTIFY_ERR_NETWORK);
+    spotify_credentials_wipe(&creds);
+}
+
+/* ------------------------------------------- Iteration 3.1: controls and search */
+
+static void test_platform_arg_utf8(int argc, char **argv)
+{
+    char out[1024];
+    char fake_storage[2][8] = {"prog", "abc"};
+    char *fake_argv[2] = {fake_storage[0], fake_storage[1]};
+
+    /* The real command line converts to something non-empty (a wide-to-UTF-8 round trip on Windows). */
+    CHECK(platform_arg_utf8(argc, argv, 0, out, sizeof(out)) == 0 && out[0] != '\0');
+    /* Invalid requests are refused, never guessed. */
+    CHECK(platform_arg_utf8(argc, argv, -1, out, sizeof(out)) == -1);
+    CHECK(platform_arg_utf8(argc, argv, argc, out, sizeof(out)) == -1);
+    CHECK(platform_arg_utf8(argc, NULL, 0, out, sizeof(out)) == -1);
+    CHECK(platform_arg_utf8(argc, argv, 0, NULL, sizeof(out)) == -1);
+    CHECK(platform_arg_utf8(argc, argv, 0, out, 0U) == -1);
+    CHECK(platform_arg_utf8(argc, argv, 0, out, 1U) == -1);  /* does not fit: no truncation */
+    /* An argv that does not match the process command line falls back to a bounded copy. */
+    CHECK(platform_arg_utf8(2, fake_argv, 1, out, sizeof(out)) == 0 && strcmp(out, "abc") == 0);
+    CHECK(platform_arg_utf8(2, fake_argv, 1, out, 3U) == -1);
+    CHECK(platform_arg_utf8(2, fake_argv, 1, out, 4U) == 0 && strcmp(out, "abc") == 0);
+}
+
+static void test_soloist_control_commands(void)
+{
+    static const soloist_cmd_type_t toggles[] = {SOLOIST_CMD_SET_SHUFFLE, SOLOIST_CMD_SET_REPEAT_CONTEXT,
+                                                 SOLOIST_CMD_SET_REPEAT_TRACK};
+    static const char *const toggle_names[] = {"set_shuffle", "set_repeat_context", "set_repeat_track"};
+    static const soloist_cmd_type_t plain[] = {SOLOIST_CMD_SKIP_NEXT, SOLOIST_CMD_SKIP_PREV};
+    static const char *const plain_names[] = {"skip_next", "skip_prev"};
+    size_t i;
+
+    for (i = 0U; i < 2U; ++i) {
+        char *json = soloist_build_command_json(plain[i], NULL);
+        cJSON *root = parse_command(json);
+
+        CHECK_STR(soloist_command_name(plain[i]), plain_names[i]);
+        CHECK(root != NULL);
+        if (root != NULL) {
+            CHECK(cJSON_GetArraySize(root) == 2);
+            CHECK_STR(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "type")), "command");
+            CHECK_STR(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "command")), plain_names[i]);
+        }
+        cJSON_Delete(root);
+        free(json);
+    }
+
+    for (i = 0U; i < 3U; ++i) {
+        unsigned int flag;
+
+        CHECK_STR(soloist_command_name(toggles[i]), toggle_names[i]);
+        /* Without its flag a SET_* command would be rejected by Soloist: the plain builder refuses it. */
+        CHECK(soloist_build_command_json(toggles[i], NULL) == NULL);
+        CHECK(soloist_build_command_json(toggles[i], "spotify:track:" "4cOdK2wGLETKBW3PvgPWqT") == NULL);
+        for (flag = 0U; flag < 2U; ++flag) {
+            char *json = soloist_build_toggle_json(toggles[i], flag != 0U);
+            cJSON *root = parse_command(json);
+            const cJSON *enabled = (root != NULL) ? cJSON_GetObjectItemCaseSensitive(root, "enabled") : NULL;
+
+            CHECK(root != NULL);
+            if (root != NULL) {
+                CHECK(cJSON_GetArraySize(root) == 3);
+                CHECK_STR(cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "command")), toggle_names[i]);
+                CHECK(cJSON_IsBool(enabled));  /* a JSON boolean, never 0/1 or a string */
+                CHECK(cJSON_IsTrue(enabled) == (flag != 0U));
+            }
+            cJSON_Delete(root);
+            free(json);
+        }
+    }
+    /* The toggle builder serves only the SET_* commands. */
+    CHECK(soloist_build_toggle_json(SOLOIST_CMD_PLAY, true) == NULL);
+    CHECK(soloist_build_toggle_json(SOLOIST_CMD_SKIP_NEXT, true) == NULL);
+    CHECK(soloist_build_toggle_json(SOLOIST_CMD_GET_STATE, false) == NULL);
+    CHECK(soloist_build_toggle_json((soloist_cmd_type_t)99, true) == NULL);
+}
+
+static void test_soloist_argument_parsers(void)
+{
+    static const char *const on_values[] = {"on", "true", "1"};
+    static const char *const off_values[] = {"off", "false", "0"};
+    static const char *const bad_switch[] = {"", "ON", "On", "yes", "no", " on", "on ", "2", "-1", "tru", "offf"};
+    static const char *const bad_repeat[] = {"", "Off", "CONTEXT", "all", "one", "track ", " track", "1", "none"};
+    bool flag = false;
+    soloist_repeat_t mode = SOLOIST_REPEAT_TRACK;
+    size_t i;
+
+    for (i = 0U; i < 3U; ++i) {
+        flag = false;
+        CHECK(soloist_parse_switch(on_values[i], &flag) && flag);
+        flag = true;
+        CHECK(soloist_parse_switch(off_values[i], &flag) && !flag);
+    }
+    flag = true;
+    for (i = 0U; i < sizeof(bad_switch) / sizeof(bad_switch[0]); ++i) {
+        CHECK(!soloist_parse_switch(bad_switch[i], &flag));
+    }
+    CHECK(flag);  /* never modified by a rejected value */
+    CHECK(!soloist_parse_switch(NULL, &flag));
+    CHECK(!soloist_parse_switch("on", NULL));
+
+    CHECK(soloist_parse_repeat("off", &mode) && mode == SOLOIST_REPEAT_OFF);
+    CHECK(soloist_parse_repeat("context", &mode) && mode == SOLOIST_REPEAT_CONTEXT);
+    CHECK(soloist_parse_repeat("track", &mode) && mode == SOLOIST_REPEAT_TRACK);
+    mode = SOLOIST_REPEAT_CONTEXT;
+    for (i = 0U; i < sizeof(bad_repeat) / sizeof(bad_repeat[0]); ++i) {
+        CHECK(!soloist_parse_repeat(bad_repeat[i], &mode));
+    }
+    CHECK(mode == SOLOIST_REPEAT_CONTEXT);
+    CHECK(!soloist_parse_repeat(NULL, &mode));
+    CHECK(!soloist_parse_repeat("off", NULL));
+
+    CHECK_STR(soloist_repeat_name(SOLOIST_REPEAT_OFF), "off");
+    CHECK_STR(soloist_repeat_name(SOLOIST_REPEAT_CONTEXT), "context");
+    CHECK_STR(soloist_repeat_name(SOLOIST_REPEAT_TRACK), "track");
+    CHECK(soloist_repeat_name((soloist_repeat_t)7) == NULL);
+}
+
+static void test_spotify_search_helpers(void)
+{
+    uint32_t mask = 0x77U;
+    char query[SPOTIFY_SEARCH_QUERY_MAX + 8U];
+    static const char *const bad_types[] = {"",       ",",         "track,",      ",track",  "track,,album",
+                                            "Track",  "tracks",    "track, album", " track", "audiobook",
+                                            "track;album", "all",  "track\n"};
+    size_t i;
+
+    CHECK(spotify_parse_search_types("track", &mask) && mask == SPOTIFY_SEARCH_TRACK);
+    CHECK(spotify_parse_search_types("album,track", &mask) && mask == (SPOTIFY_SEARCH_TRACK | SPOTIFY_SEARCH_ALBUM));
+    CHECK(spotify_parse_search_types("track,track", &mask) && mask == SPOTIFY_SEARCH_TRACK);
+    CHECK(spotify_parse_search_types("episode,show,playlist,artist,album,track", &mask) &&
+          mask == SPOTIFY_SEARCH_ALL_TYPES);
+    CHECK(spotify_parse_search_types("show", &mask) && mask == SPOTIFY_SEARCH_SHOW);
+    CHECK(spotify_parse_search_types("episode", &mask) && mask == SPOTIFY_SEARCH_EPISODE);
+    CHECK(spotify_parse_search_types("playlist,artist", &mask) &&
+          mask == (SPOTIFY_SEARCH_PLAYLIST | SPOTIFY_SEARCH_ARTIST));
+    mask = 0x77U;
+    for (i = 0U; i < sizeof(bad_types) / sizeof(bad_types[0]); ++i) {
+        CHECK(!spotify_parse_search_types(bad_types[i], &mask));
+    }
+    CHECK(mask == 0x77U);  /* untouched by a rejected list */
+    CHECK(!spotify_parse_search_types(NULL, &mask));
+    CHECK(!spotify_parse_search_types("track", NULL));
+
+    CHECK(spotify_search_query_valid("daft punk"));
+    CHECK(spotify_search_query_valid("a"));
+    CHECK(spotify_search_query_valid("  x "));
+    CHECK(spotify_search_query_valid("artist:Miles track:\"So What\" year:1959-1960"));
+    CHECK(spotify_search_query_valid("caf\xC3\xA9 \xE2\x80\x94 \xE6\x97\xA5\xE6\x9C\xAC"));
+    CHECK(!spotify_search_query_valid(NULL));
+    CHECK(!spotify_search_query_valid(""));
+    CHECK(!spotify_search_query_valid("   "));
+    CHECK(!spotify_search_query_valid("tab\there"));
+    CHECK(!spotify_search_query_valid("new\nline"));
+    CHECK(!spotify_search_query_valid("esc\x1b[31m"));
+    CHECK(!spotify_search_query_valid("del\x7f"));
+    memset(query, 'a', sizeof(query));
+    query[SPOTIFY_SEARCH_QUERY_MAX] = '\0';
+    CHECK(spotify_search_query_valid(query));  /* exactly the maximum */
+    query[SPOTIFY_SEARCH_QUERY_MAX] = 'a';
+    query[SPOTIFY_SEARCH_QUERY_MAX + 1U] = '\0';
+    CHECK(!spotify_search_query_valid(query));  /* one byte too many */
+}
+
+#define SEARCH_ARTIST_ID "0gxyHStUsqpMadRV0Di1Qt"
+#define SEARCH_PLAYLIST_ID "37i9dQZF1DXcBWIGoYBM5M"
+#define SEARCH_SHOW_ID "38bS44xjbVVZ3No3ByF1dJ"
+#define SEARCH_EPISODE_ID "512ojhOuo1ktJprKbVcKyQ"
+
+static void test_spotify_parse_search(void)
+{
+    static const char full[] =
+        "{\"tracks\":{\"limit\":2,\"offset\":0,\"total\":50,\"next\":\"https://api.spotify.com/v1/search?offset=2\","
+        "\"items\":[{\"id\":\"" SAMPLE_TRACK_ID "\",\"uri\":\"spotify:track:" SAMPLE_TRACK_ID "\","
+        "\"name\":\"\\u001b[31mOne More Time\",\"duration_ms\":320357,\"explicit\":true,"
+        "\"artists\":[{\"name\":\"Daft Punk\"}],\"album\":{\"id\":\"" SAMPLE_ALBUM_ID "\",\"name\":\"Discovery\"}},"
+        "null]},"
+        "\"albums\":{\"limit\":2,\"offset\":0,\"total\":2,\"next\":null,\"items\":["
+        "{\"id\":\"" SAMPLE_ALBUM_ID "\",\"uri\":\"spotify:album:" SAMPLE_ALBUM_ID "\",\"name\":\"Discovery\","
+        "\"album_type\":\"album\",\"release_date\":\"2001-03-07\",\"total_tracks\":14,"
+        "\"artists\":[{\"name\":\"Daft Punk\"}]},null]},"
+        "\"artists\":{\"limit\":2,\"offset\":0,\"total\":1,\"next\":null,\"items\":["
+        "{\"id\":\"" SEARCH_ARTIST_ID "\",\"uri\":\"spotify:artist:" SEARCH_ARTIST_ID "\",\"name\":\"Daft Punk\"}]},"
+        "\"playlists\":{\"limit\":2,\"offset\":0,\"total\":2,\"next\":null,\"items\":["
+        "null,{\"id\":\"" SEARCH_PLAYLIST_ID "\",\"name\":\"Daft Punk Essentials\",\"owner\":{\"display_name\":\"Me\"}}]},"
+        "\"shows\":{\"limit\":2,\"offset\":0,\"total\":1,\"next\":null,\"items\":["
+        "{\"id\":\"" SEARCH_SHOW_ID "\",\"uri\":\"spotify:show:" SEARCH_SHOW_ID "\",\"name\":\"Low Level FM\","
+        "\"total_episodes\":42,\"description\":\"d\"}]},"
+        "\"episodes\":{\"limit\":2,\"offset\":0,\"total\":1,\"next\":null,\"items\":["
+        "{\"id\":\"" SEARCH_EPISODE_ID "\",\"name\":\"Systems\",\"duration_ms\":1000,\"release_date\":\"2026-01-02\"}]}}";
+    spotify_search_result_t result;
+    char err[SPOTIFY_ERR_CAP];
+
+    CHECK(spotify_parse_search_json(full, strlen(full), SPOTIFY_SEARCH_ALL_TYPES, 0U, 2U, &result, err, sizeof(err)) ==
+          SPOTIFY_OK);
+    CHECK(result.types == SPOTIFY_SEARCH_ALL_TYPES && result.limit == 2U && result.offset == 0U);
+    CHECK(result.tracks.items != NULL && result.tracks.info.count == 1U && result.tracks.info.fetched == 2U);
+    CHECK(result.tracks.info.total == 50U && result.tracks.info.has_next && result.tracks.info.next_offset == 2U);
+    if (result.tracks.items != NULL && result.tracks.info.count == 1U) {
+        CHECK_STR(result.tracks.items[0].uri, "spotify:track:" SAMPLE_TRACK_ID);
+        CHECK_STR(result.tracks.items[0].name, "?[31mOne More Time");  /* escape sequence neutralized */
+        CHECK_STR(result.tracks.items[0].artists, "Daft Punk");
+        CHECK_STR(result.tracks.items[0].album, "Discovery");
+        CHECK(result.tracks.items[0].is_explicit && result.tracks.items[0].duration_ms == 320357U);
+    }
+    CHECK(result.albums.items != NULL && result.albums.info.count == 1U && result.albums.info.fetched == 2U);
+    CHECK(!result.albums.info.has_next);  /* offset 0 + 2 fetched == total 2 */
+    CHECK(result.artists.items != NULL && result.artists.info.count == 1U && !result.artists.info.is_cursor);
+    if (result.artists.items != NULL && result.artists.info.count == 1U) {
+        CHECK_STR(result.artists.items[0].uri, "spotify:artist:" SEARCH_ARTIST_ID);
+    }
+    CHECK(result.playlists.items != NULL && result.playlists.info.count == 1U && result.playlists.info.fetched == 2U);
+    if (result.playlists.items != NULL && result.playlists.info.count == 1U) {
+        /* The id alone is enough: the canonical URI is derived from it. */
+        CHECK_STR(result.playlists.items[0].uri, "spotify:playlist:" SEARCH_PLAYLIST_ID);
+        CHECK_STR(result.playlists.items[0].owner, "Me");
+    }
+    CHECK(result.shows.items != NULL && result.shows.info.count == 1U);
+    if (result.shows.items != NULL && result.shows.info.count == 1U) {
+        CHECK_STR(result.shows.items[0].uri, "spotify:show:" SEARCH_SHOW_ID);  /* plain objects, not wrapped in "show" */
+        CHECK(result.shows.items[0].total_episodes == 42U);
+    }
+    CHECK(result.episodes.items != NULL && result.episodes.info.count == 1U);
+    if (result.episodes.items != NULL && result.episodes.info.count == 1U) {
+        CHECK_STR(result.episodes.items[0].uri, "spotify:episode:" SEARCH_EPISODE_ID);
+    }
+    spotify_search_result_free(&result);
+    CHECK(result.tracks.items == NULL && result.types == 0U);
+    spotify_search_result_free(&result);  /* idempotent */
+    spotify_search_result_free(NULL);
+
+    /* Only the requested types are parsed, even when the answer holds more. */
+    CHECK(spotify_parse_search_json(full, strlen(full), SPOTIFY_SEARCH_ALBUM, 0U, 2U, &result, err, sizeof(err)) ==
+          SPOTIFY_OK);
+    CHECK(result.albums.info.count == 1U && result.tracks.items == NULL && result.tracks.info.count == 0U);
+    CHECK(result.artists.items == NULL && result.shows.items == NULL && result.episodes.items == NULL);
+    spotify_search_result_free(&result);
+
+    /* A requested type that Spotify left out is an empty page, not an error. */
+    {
+        static const char only_tracks[] = "{\"tracks\":{\"limit\":5,\"offset\":0,\"total\":0,\"items\":[]}}";
+
+        CHECK(spotify_parse_search_json(only_tracks, sizeof(only_tracks) - 1U, SPOTIFY_SEARCH_TRACK | SPOTIFY_SEARCH_ALBUM,
+                                        0U, 5U, &result, err, sizeof(err)) == SPOTIFY_OK);
+        CHECK(result.tracks.info.count == 0U && result.tracks.items == NULL && result.albums.items == NULL);
+        CHECK(result.albums.info.limit == 5U && result.albums.info.offset == 0U && result.albums.info.total == 0U);
+        spotify_search_result_free(&result);
+    }
+
+    /* Nothing usable at all: malformed, wrong shape, or none of the requested sections. */
+    CHECK(spotify_parse_search_json(LIT("{broken"), SPOTIFY_SEARCH_TRACK, 0U, 5U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_PROTOCOL);
+    CHECK(result.tracks.items == NULL);
+    CHECK(spotify_parse_search_json(LIT("[]"), SPOTIFY_SEARCH_TRACK, 0U, 5U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_search_json(LIT("{}"), SPOTIFY_SEARCH_TRACK, 0U, 5U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_PROTOCOL);
+    CHECK(strstr(err, "no search results") != NULL);
+    CHECK(spotify_parse_search_json(LIT("{\"albums\":{\"items\":[]}}"), SPOTIFY_SEARCH_TRACK, 0U, 5U, &result, err,
+                                    sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_search_json(LIT("{\"tracks\":{\"items\":\"x\"}}"), SPOTIFY_SEARCH_TRACK, 0U, 5U, &result, err,
+                                    sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(result.tracks.items == NULL);
+    CHECK(spotify_parse_search_json(LIT("{}"), SPOTIFY_SEARCH_TRACK, 0U, 5U, NULL, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    /* A failure in a later section releases what the earlier ones allocated. */
+    CHECK(spotify_parse_search_json(LIT("{\"tracks\":{\"total\":1,\"items\":[{\"id\":\"" SAMPLE_TRACK_ID "\"}]},"
+                                        "\"albums\":{\"items\":{}}}"),
+                                    SPOTIFY_SEARCH_TRACK | SPOTIFY_SEARCH_ALBUM, 0U, 5U, &result, err,
+                                    sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(result.tracks.items == NULL && result.albums.items == NULL);
+
+    /* Spotify never serves a search past offset 1000: a "next" hint beyond it is dropped. */
+    {
+        static const char at_edge[] = "{\"tracks\":{\"total\":5000,\"next\":\"x\",\"items\":[{\"id\":\"" SAMPLE_TRACK_ID "\"}]}}";
+
+        CHECK(spotify_parse_search_json(at_edge, sizeof(at_edge) - 1U, SPOTIFY_SEARCH_TRACK, 999U, 1U, &result, err,
+                                        sizeof(err)) == SPOTIFY_OK);
+        CHECK(result.tracks.info.has_next && result.tracks.info.next_offset == 1000U);  /* offset 1000 is still valid */
+        spotify_search_result_free(&result);
+        CHECK(spotify_parse_search_json(at_edge, sizeof(at_edge) - 1U, SPOTIFY_SEARCH_TRACK, 1000U, 1U, &result, err,
+                                        sizeof(err)) == SPOTIFY_OK);
+        CHECK(!result.tracks.info.has_next && result.tracks.info.next_offset == 1001U);
+        spotify_search_result_free(&result);
+    }
+}
+
+static void test_spotify_search_arguments(void)
+{
+    char err[SPOTIFY_ERR_CAP];
+    spotify_config_t cfg;
+    spotify_credentials_t creds;
+    spotify_search_result_t result;
+
+    /* As in the other argument tests: HTTP is not initialized, so only a request that passed validation
+     * can fail with a NETWORK status. */
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    set_env_var("SPOTIC_WEB_API_URL", NULL);
+    CHECK(spotify_config_init(&cfg, "tmp/unit-fs/api-args", 1000U, err, sizeof(err)) == SPOTIFY_OK);
+    fill_credentials(&creds);
+
+    CHECK(spotify_api_search(&cfg, &creds, "", SPOTIFY_SEARCH_ALL_TYPES, 5U, 0U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(strstr(err, "query") != NULL);
+    CHECK(spotify_api_search(&cfg, &creds, "  ", SPOTIFY_SEARCH_ALL_TYPES, 5U, 0U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_search(&cfg, &creds, "a\nb", SPOTIFY_SEARCH_ALL_TYPES, 5U, 0U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_search(&cfg, &creds, "x", 0U, 5U, 0U, &result, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_search(&cfg, &creds, "x", 0x40U, 5U, 0U, &result, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_search(&cfg, &creds, "x", SPOTIFY_SEARCH_ALL_TYPES | 0x40U, 5U, 0U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_search(&cfg, &creds, "x", SPOTIFY_SEARCH_ALL_TYPES, 0U, 0U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(strstr(err, "1 and 10") != NULL);  /* Spotify's 2026 cap: not the 50 of the library views */
+    CHECK(spotify_api_search(&cfg, &creds, "x", SPOTIFY_SEARCH_ALL_TYPES, 11U, 0U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_search(&cfg, &creds, "x", SPOTIFY_SEARCH_ALL_TYPES, 5U, SPOTIFY_SEARCH_MAX_OFFSET + 1U, &result,
+                            err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(strstr(err, "0 and 1000") != NULL);
+    CHECK(spotify_api_search(NULL, &creds, "x", SPOTIFY_SEARCH_ALL_TYPES, 5U, 0U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_search(&cfg, NULL, "x", SPOTIFY_SEARCH_ALL_TYPES, 5U, 0U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_search(&cfg, &creds, "x", SPOTIFY_SEARCH_ALL_TYPES, 5U, 0U, NULL, err, sizeof(err)) ==
+          SPOTIFY_ERR_USAGE);
+
+    /* A valid request does reach the (uninitialized) HTTP layer. */
+    CHECK(spotify_api_search(&cfg, &creds, "daft punk", SPOTIFY_SEARCH_ALL_TYPES, 5U, 0U, &result, err, sizeof(err)) ==
+          SPOTIFY_ERR_NETWORK);
+    CHECK(result.tracks.items == NULL);
+    CHECK(spotify_api_search(&cfg, &creds, "x", SPOTIFY_SEARCH_TRACK, SPOTIFY_SEARCH_MAX_LIMIT,
+                            SPOTIFY_SEARCH_MAX_OFFSET, &result, err, sizeof(err)) == SPOTIFY_ERR_NETWORK);
+    spotify_credentials_wipe(&creds);
+}
+
 int main(int argc, char **argv)
 {
     const int child_rc = child_main(argc, argv);
@@ -1360,6 +3410,9 @@ int main(int argc, char **argv)
     test_command_json_pause();
     test_command_json_rejects_unknown();
     test_command_json_escapes_hostile_uri();
+    test_platform_arg_utf8(argc, argv);
+    test_soloist_control_commands();
+    test_soloist_argument_parsers();
 
     test_event_auth_state();
     test_event_auth_state_truncates_device_name();
@@ -1391,6 +3444,35 @@ int main(int argc, char **argv)
     test_platform_exec_sync();
     test_platform_children();
     test_platform_list_processes_and_paths();
+
+    test_crypto_sha256_vectors();
+    test_crypto_base64url();
+    test_crypto_url_coding();
+    test_crypto_ct_equal();
+    test_extract_entity_id();
+    test_platform_unix_time();
+    test_platform_write_file_atomic();
+    test_platform_loopback_server();
+
+    test_http_validate_url();
+    test_http_retry_after();
+    test_http_client_rejects_bad_requests();
+
+    test_spotify_sanitize_and_json();
+    test_spotify_config_and_client_id();
+    test_spotify_credentials_json_and_tokens();
+    test_spotify_callback_parser();
+    test_spotify_credentials_storage();
+    test_spotify_login_flow();
+
+    test_spotify_parse_albums_and_artist_albums();
+    test_spotify_parse_playlists();
+    test_spotify_parse_artists_and_shows();
+    test_spotify_parse_tracks_items_episodes();
+    test_spotify_api_error_and_arguments();
+    test_spotify_search_helpers();
+    test_spotify_parse_search();
+    test_spotify_search_arguments();
 
     if (g_failures == 0U) {
         printf("OK: %u checks passed\n", g_checks);

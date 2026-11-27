@@ -44,8 +44,23 @@ typedef enum {
     SOLOIST_CMD_PLAY = 0,
     SOLOIST_CMD_PAUSE = 1,
     SOLOIST_CMD_GET_STATE = 2, /**< Query: answered by `playback_state`, no `command_result`. */
-    SOLOIST_CMD_GET_AUTH_STATE = 3 /**< Query: answered by `auth_state`, allowed before login. */
+    SOLOIST_CMD_GET_AUTH_STATE = 3, /**< Query: answered by `auth_state`, allowed before login. */
+    SOLOIST_CMD_SKIP_NEXT = 4,
+    SOLOIST_CMD_SKIP_PREV = 5,
+    /** @name Commands that carry an `enabled` flag: build them with soloist_build_toggle_json(). */
+    /**@{*/
+    SOLOIST_CMD_SET_SHUFFLE = 6,
+    SOLOIST_CMD_SET_REPEAT_CONTEXT = 7,
+    SOLOIST_CMD_SET_REPEAT_TRACK = 8
+    /**@}*/
 } soloist_cmd_type_t;
+
+/** Repeat modes as exposed by `playback_state.options.repeat`. */
+typedef enum {
+    SOLOIST_REPEAT_OFF = 0,
+    SOLOIST_REPEAT_CONTEXT = 1,
+    SOLOIST_REPEAT_TRACK = 2
+} soloist_repeat_t;
 
 /** Result codes shared by the protocol helpers (negative values are errors). */
 typedef enum {
@@ -99,20 +114,54 @@ soloist_event_kind_t soloist_parse_event(const char *json, size_t len, soloist_e
 /**
  * @brief Serializes a Soloist command into a heap-allocated JSON string.
  *
- * Builds `{"type":"command","command":"play"|"pause"[,"uri":...]}`. The URI is
+ * Builds `{"type":"command","command":"<name>"[,"uri":...]}`. The URI is
  * expected to be a canonical Spotify URI already accepted by
  * spotic_validate_uri(); it is JSON-escaped by cJSON.
  *
- * @param cmd Command type (SOLOIST_CMD_PLAY or SOLOIST_CMD_PAUSE).
+ * @param cmd Command without parameters (play, pause, skip_next, skip_prev, get_state,
+ *            get_auth_state). The SOLOIST_CMD_SET_* commands need an `enabled` flag and are
+ *            refused here: use soloist_build_toggle_json().
  * @param canonical_uri Optional validated canonical URI for SOLOIST_CMD_PLAY
  *                      (may be NULL to resume the current context).
  * @return Heap-allocated JSON string owned by the caller (free with free()),
- *         or NULL on allocation failure or an unknown command.
+ *         or NULL on allocation failure, an unknown command or a SET_* command.
  */
 char *soloist_build_command_json(soloist_cmd_type_t cmd, const char *canonical_uri);
 
 /**
- * @brief Returns the wire name of a command ("play" / "pause").
+ * @brief Serializes a command that carries an `enabled` flag.
+ *
+ * Builds `{"type":"command","command":"set_shuffle"|"set_repeat_context"|"set_repeat_track",
+ * "enabled":true|false}`.
+ *
+ * @param cmd One of the SOLOIST_CMD_SET_* commands.
+ * @param enabled The flag to send.
+ * @return Heap-allocated JSON string owned by the caller (free with free()), or NULL on
+ *         allocation failure or when `cmd` is not a SET_* command.
+ */
+char *soloist_build_toggle_json(soloist_cmd_type_t cmd, bool enabled);
+
+/**
+ * @brief Parses the argument of `shuffle`: `on`/`true`/`1` or `off`/`false`/`0` (lower case).
+ * @param text Untrusted argument (may be NULL).
+ * @param out Receives the flag on success.
+ * @return true when `text` is one of the accepted spellings.
+ */
+bool soloist_parse_switch(const char *text, bool *out);
+
+/**
+ * @brief Parses the argument of `repeat`: `off`, `context` or `track` (lower case).
+ * @param text Untrusted argument (may be NULL).
+ * @param out Receives the mode on success.
+ * @return true when `text` names a repeat mode.
+ */
+bool soloist_parse_repeat(const char *text, soloist_repeat_t *out);
+
+/** @brief Returns "off", "context" or "track" for a repeat mode (static string; NULL if invalid). */
+const char *soloist_repeat_name(soloist_repeat_t mode);
+
+/**
+ * @brief Returns the wire name of a command ("play", "pause", "skip_next", "set_shuffle", ...).
  * @param cmd Command type.
  * @return Static string owned by the library, or NULL for an unknown command.
  */
@@ -186,5 +235,34 @@ int soloist_query_playback_status(spotic_ws_t *ws, char *out_status, size_t stat
  */
 int soloist_execute_command(spotic_ws_t *ws, soloist_cmd_type_t cmd,
                             const char *canonical_uri, char *err_buf, size_t err_cap);
+
+/**
+ * @brief Sends one SOLOIST_CMD_SET_* command and waits for its `command_result` or `error`.
+ *
+ * Same waiting rules and return values as soloist_execute_command().
+ *
+ * @param ws Connected and authenticated WebSocket session.
+ * @param cmd SOLOIST_CMD_SET_SHUFFLE, SOLOIST_CMD_SET_REPEAT_CONTEXT or SOLOIST_CMD_SET_REPEAT_TRACK.
+ * @param enabled The flag to send.
+ * @param err_buf Optional caller buffer receiving a human-readable error message.
+ * @param err_cap Size of `err_buf` in bytes; ignored when `err_buf` is NULL.
+ */
+int soloist_execute_toggle(spotic_ws_t *ws, soloist_cmd_type_t cmd, bool enabled, char *err_buf,
+                           size_t err_cap);
+
+/**
+ * @brief Selects a repeat mode by sending the two repeat commands in the documented order.
+ *
+ * off: `set_repeat_track false`, then `set_repeat_context false`; context: track false, then
+ * context true; track: context false, then track true. The second command is not sent when the
+ * first one fails, and the first failure is returned as is.
+ *
+ * @param ws Connected and authenticated WebSocket session.
+ * @param mode The requested repeat mode.
+ * @param err_buf Optional caller buffer receiving a human-readable error message.
+ * @param err_cap Size of `err_buf` in bytes; ignored when `err_buf` is NULL.
+ * @return As soloist_execute_command(); SOLOIST_ERR_PROTOCOL for an invalid `mode`.
+ */
+int soloist_set_repeat(spotic_ws_t *ws, soloist_repeat_t mode, char *err_buf, size_t err_cap);
 
 #endif /* SPOTIC_SOLOIST_PROTO_H */

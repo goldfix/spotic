@@ -104,6 +104,51 @@ int spotic_validate_uri(const char *uri)
     return 0;
 }
 
+/* Entity types the Web API commands accept: the playable ones plus artists and shows. */
+static const char *const k_entity_types[] = {"track", "album", "playlist", "episode", "artist", "show"};
+
+int spotic_extract_entity_id(const char *input, const char *expected_type, char *out_id,
+                             size_t out_cap)
+{
+    const char *id = input;
+    size_t id_len;
+    size_t i;
+    bool known_type = false;
+
+    if (input == NULL || expected_type == NULL || out_id == NULL || out_cap == 0U) {
+        return -1;
+    }
+    for (i = 0U; i < sizeof(k_entity_types) / sizeof(k_entity_types[0]); ++i) {
+        if (strcmp(expected_type, k_entity_types[i]) == 0) {
+            known_type = true;
+        }
+    }
+    if (!known_type) {
+        return -1;
+    }
+
+    if (strncmp(input, SPOTIC_URI_PREFIX, SPOTIC_URI_PREFIX_LEN) == 0) {
+        const size_t type_len = strlen(expected_type);
+        const char *rest = input + SPOTIC_URI_PREFIX_LEN;
+
+        if (strncmp(rest, expected_type, type_len) != 0 || rest[type_len] != ':') {
+            return -1;
+        }
+        id = rest + type_len + 1U;
+    }
+    id_len = strlen(id);
+    if (id_len == 0U || id_len > SPOTIC_MAX_URI_ID_LEN || id_len >= out_cap) {
+        return -1;
+    }
+    for (i = 0U; i < id_len; ++i) {
+        if (!spotic_is_base62(id[i])) {
+            return -1;
+        }
+    }
+    memcpy(out_id, id, id_len + 1U);
+    return 0;
+}
+
 const char *spotic_uri_type(const char *uri)
 {
     parsed_uri_t parsed;
