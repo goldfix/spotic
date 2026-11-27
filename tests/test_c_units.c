@@ -3199,6 +3199,12 @@ static void test_spotify_search_helpers(void)
     CHECK(mask == 0x77U);  /* untouched by a rejected list */
     CHECK(!spotify_parse_search_types(NULL, &mask));
     CHECK(!spotify_parse_search_types("track", NULL));
+    CHECK_STR(spotify_search_type_name(SPOTIFY_SEARCH_TRACK), "track");
+    CHECK_STR(spotify_search_type_name(SPOTIFY_SEARCH_PLAYLIST), "playlist");
+    CHECK_STR(spotify_search_type_name(SPOTIFY_SEARCH_EPISODE), "episode");
+    CHECK(spotify_search_type_name(0U) == NULL);
+    CHECK(spotify_search_type_name(SPOTIFY_SEARCH_TRACK | SPOTIFY_SEARCH_ALBUM) == NULL);  /* one bit only */
+    CHECK(spotify_search_type_name(0x40U) == NULL);
 
     CHECK(spotify_search_query_valid("daft punk"));
     CHECK(spotify_search_query_valid("a"));
@@ -3339,6 +3345,33 @@ static void test_spotify_parse_search(void)
         CHECK(spotify_parse_search_json(at_edge, sizeof(at_edge) - 1U, SPOTIFY_SEARCH_TRACK, 1000U, 1U, &result, err,
                                         sizeof(err)) == SPOTIFY_OK);
         CHECK(!result.tracks.info.has_next && result.tracks.info.next_offset == 1001U);
+        spotify_search_result_free(&result);
+    }
+
+    /* The shared next page is offset + limit, offered only while it is a valid --offset (<= 1000). */
+    {
+        static const char short_page[] = "{\"tracks\":{\"total\":5000,\"next\":\"x\",\"items\":[{\"id\":\"" SAMPLE_TRACK_ID
+                                         "\"},null]},\"albums\":{\"total\":0,\"items\":[]}}";
+
+        CHECK(spotify_parse_search_json(short_page, sizeof(short_page) - 1U, SPOTIFY_SEARCH_TRACK | SPOTIFY_SEARCH_ALBUM,
+                                        0U, 5U, &result, err, sizeof(err)) == SPOTIFY_OK);
+        CHECK(result.fetched == 2U && result.has_next && result.next_offset == 5U);  /* limit, not the 2 fetched */
+        spotify_search_result_free(&result);
+        CHECK(result.fetched == 0U && !result.has_next && result.next_offset == 0U);
+        /* 995 + 2 fetched would still be a valid section offset, but 995 + 5 is the one the CLI prints. */
+        CHECK(spotify_parse_search_json(short_page, sizeof(short_page) - 1U, SPOTIFY_SEARCH_TRACK, 995U, 5U, &result, err,
+                                        sizeof(err)) == SPOTIFY_OK);
+        CHECK(result.has_next && result.next_offset == 1000U);
+        spotify_search_result_free(&result);
+        CHECK(spotify_parse_search_json(short_page, sizeof(short_page) - 1U, SPOTIFY_SEARCH_TRACK, 996U, 5U, &result, err,
+                                        sizeof(err)) == SPOTIFY_OK);
+        CHECK(result.tracks.info.has_next);  /* the section itself could go on (996 + 2 fetched) ... */
+        CHECK(!result.has_next && result.next_offset == 0U);  /* ... but --offset 1001 would be rejected */
+        spotify_search_result_free(&result);
+        /* Nothing fetched anywhere: no next page, fetched stays 0 (the "No results" case). */
+        CHECK(spotify_parse_search_json(LIT("{\"albums\":{\"total\":0,\"items\":[]}}"), SPOTIFY_SEARCH_ALBUM, 0U, 5U,
+                                        &result, err, sizeof(err)) == SPOTIFY_OK);
+        CHECK(result.fetched == 0U && !result.has_next);
         spotify_search_result_free(&result);
     }
 }

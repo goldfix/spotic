@@ -533,16 +533,31 @@ spotify_status_t spotify_parse_show_episodes_json(const char *json, size_t len, 
 
 /* ------------------------------------------------------------------ search */
 
+/** The six search types in display order, spelled as in Spotify's `type=` parameter. */
+static const struct {
+    const char *name;
+    uint32_t bit;
+} spotify_search_types[] = {
+    {"track", SPOTIFY_SEARCH_TRACK},   {"album", SPOTIFY_SEARCH_ALBUM}, {"artist", SPOTIFY_SEARCH_ARTIST},
+    {"playlist", SPOTIFY_SEARCH_PLAYLIST}, {"show", SPOTIFY_SEARCH_SHOW},   {"episode", SPOTIFY_SEARCH_EPISODE},
+};
+
+#define SPOTIFY_SEARCH_TYPE_COUNT (sizeof(spotify_search_types) / sizeof(spotify_search_types[0]))
+
+const char *spotify_search_type_name(uint32_t bit)
+{
+    size_t i;
+
+    for (i = 0U; i < SPOTIFY_SEARCH_TYPE_COUNT; ++i) {
+        if (spotify_search_types[i].bit == bit) {
+            return spotify_search_types[i].name;
+        }
+    }
+    return NULL;
+}
+
 bool spotify_parse_search_types(const char *text, uint32_t *mask)
 {
-    static const struct {
-        const char *name;
-        uint32_t bit;
-    } types[] = {
-        {"track", SPOTIFY_SEARCH_TRACK},       {"album", SPOTIFY_SEARCH_ALBUM},
-        {"artist", SPOTIFY_SEARCH_ARTIST},     {"playlist", SPOTIFY_SEARCH_PLAYLIST},
-        {"show", SPOTIFY_SEARCH_SHOW},         {"episode", SPOTIFY_SEARCH_EPISODE},
-    };
     uint32_t found = 0U;
     const char *cursor = text;
 
@@ -555,9 +570,9 @@ bool spotify_parse_search_types(const char *text, uint32_t *mask)
         uint32_t bit = 0U;
         size_t i;
 
-        for (i = 0U; i < sizeof(types) / sizeof(types[0]); ++i) {
-            if (strlen(types[i].name) == len && strncmp(cursor, types[i].name, len) == 0) {
-                bit = types[i].bit;
+        for (i = 0U; i < SPOTIFY_SEARCH_TYPE_COUNT; ++i) {
+            if (strlen(spotify_search_types[i].name) == len && strncmp(cursor, spotify_search_types[i].name, len) == 0) {
+                bit = spotify_search_types[i].bit;
                 break;
             }
         }
@@ -636,6 +651,8 @@ static spotify_status_t spotify_search_section(const cJSON *root, const char *ke
             goto cleanup;                                                                                    \
         }                                                                                                    \
         (page).items = (item_type *)section_items;                                                           \
+        out->fetched += (page).info.fetched;                                                                 \
+        out->has_next = out->has_next || (page).info.has_next;                                               \
     }
 
 spotify_status_t spotify_parse_search_json(const char *json, size_t len, uint32_t types, uint32_t req_offset,
@@ -670,6 +687,15 @@ spotify_status_t spotify_parse_search_json(const char *json, size_t len, uint32_
         spotify_set_error(err, err_cap, "Spotify returned an unexpected response (no search results section)");
         status = SPOTIFY_ERR_PROTOCOL;
         goto cleanup;
+    }
+    /* One --offset pages every type, so the next page starts at offset + limit even for a type that returned
+     * fewer entries; past SPOTIFY_SEARCH_MAX_OFFSET it could not be requested, hence no hint. */
+    out->next_offset = req_offset + req_limit;
+    if ((uint64_t)req_offset + (uint64_t)req_limit > (uint64_t)SPOTIFY_SEARCH_MAX_OFFSET) {
+        out->has_next = false;
+    }
+    if (!out->has_next) {
+        out->next_offset = 0U;
     }
     status = SPOTIFY_OK;
 
@@ -808,8 +834,8 @@ static spotify_status_t spotify_api_get(const spotify_config_t *cfg, spotify_cre
     }
 }
 
-static spotify_status_t spotify_api_check_paging(uint32_t limit, uint32_t max_limit, uint32_t offset, char *err,
-                                                 size_t err_cap)
+static spotify_status_t spotify_api_check_paging_to(uint32_t limit, uint32_t max_limit, uint32_t offset,
+                                                    uint32_t max_offset, char *err, size_t err_cap)
 {
     char message[96];
 
@@ -818,12 +844,18 @@ static spotify_status_t spotify_api_check_paging(uint32_t limit, uint32_t max_li
         spotify_set_error(err, err_cap, message);
         return SPOTIFY_ERR_USAGE;
     }
-    if (offset > SPOTIFY_MAX_OFFSET) {
-        (void)snprintf(message, sizeof(message), "--offset must be between 0 and %u", (unsigned)SPOTIFY_MAX_OFFSET);
+    if (offset > max_offset) {
+        (void)snprintf(message, sizeof(message), "--offset must be between 0 and %u", (unsigned)max_offset);
         spotify_set_error(err, err_cap, message);
         return SPOTIFY_ERR_USAGE;
     }
     return SPOTIFY_OK;
+}
+
+static spotify_status_t spotify_api_check_paging(uint32_t limit, uint32_t max_limit, uint32_t offset, char *err,
+                                                 size_t err_cap)
+{
+    return spotify_api_check_paging_to(limit, max_limit, offset, SPOTIFY_MAX_OFFSET, err, err_cap);
 }
 
 /** Validates `input` as an entity id/URI of `type` before it can reach a request path. */
@@ -1074,19 +1106,10 @@ spotify_status_t spotify_api_search(const spotify_config_t *cfg, spotify_credent
                                     uint32_t types, uint32_t limit, uint32_t offset, spotify_search_result_t *out,
                                     char *err, size_t err_cap)
 {
-    static const struct {
-        const char *name;
-        uint32_t bit;
-    } kinds[] = {
-        {"track", SPOTIFY_SEARCH_TRACK},       {"album", SPOTIFY_SEARCH_ALBUM},
-        {"artist", SPOTIFY_SEARCH_ARTIST},     {"playlist", SPOTIFY_SEARCH_PLAYLIST},
-        {"show", SPOTIFY_SEARCH_SHOW},         {"episode", SPOTIFY_SEARCH_EPISODE},
-    };
     http_response_t resp;
     char encoded[SPOTIFY_SEARCH_QUERY_MAX * 3U + 1U]; /* worst case: every byte becomes %XX */
     char type_list[64];
     char path[sizeof(encoded) + 128U];
-    char message[96];
     size_t i;
     spotify_status_t status;
 
@@ -1099,24 +1122,18 @@ spotify_status_t spotify_api_search(const spotify_config_t *cfg, spotify_credent
         spotify_set_error(err, err_cap, "invalid search types");
         return SPOTIFY_ERR_USAGE;
     }
-    if (limit < 1U || limit > SPOTIFY_SEARCH_MAX_LIMIT) {
-        (void)snprintf(message, sizeof(message), "--limit must be between 1 and %u",
-                       (unsigned)SPOTIFY_SEARCH_MAX_LIMIT);
-        spotify_set_error(err, err_cap, message);
-        return SPOTIFY_ERR_USAGE;
-    }
-    if (offset > SPOTIFY_SEARCH_MAX_OFFSET) {
-        (void)snprintf(message, sizeof(message), "--offset must be between 0 and %u",
-                       (unsigned)SPOTIFY_SEARCH_MAX_OFFSET);
-        spotify_set_error(err, err_cap, message);
-        return SPOTIFY_ERR_USAGE;
+    status = spotify_api_check_paging_to(limit, SPOTIFY_SEARCH_MAX_LIMIT, offset, SPOTIFY_SEARCH_MAX_OFFSET, err,
+                                         err_cap);
+    if (status != SPOTIFY_OK) {
+        return status;
     }
     type_list[0] = '\0';
-    for (i = 0U; i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
-        if ((types & kinds[i].bit) != 0U) {
+    for (i = 0U; i < SPOTIFY_SEARCH_TYPE_COUNT; ++i) {
+        if ((types & spotify_search_types[i].bit) != 0U) {
             const size_t used = strlen(type_list);
 
-            (void)snprintf(type_list + used, sizeof(type_list) - used, "%s%s", used > 0U ? "," : "", kinds[i].name);
+            (void)snprintf(type_list + used, sizeof(type_list) - used, "%s%s", used > 0U ? "," : "",
+                           spotify_search_types[i].name);
         }
     }
     (void)snprintf(path, sizeof(path), "/v1/search?q=%s&type=%s&limit=%u&offset=%u", encoded, type_list,

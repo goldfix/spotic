@@ -434,6 +434,8 @@ uint64_t platform_now_ms(void)
 
 int platform_arg_utf8(int argc, char **argv, int index, char *out, size_t out_cap)
 {
+    size_t len;
+
     if (argv == NULL || out == NULL || out_cap == 0U || index < 0 || index >= argc || argv[index] == NULL) {
         return -1;
     }
@@ -443,25 +445,34 @@ int platform_arg_utf8(int argc, char **argv, int index, char *out, size_t out_ca
          * The wide command line still has them, and CommandLineToArgvW splits it like the CRT does. */
         int wide_argc = 0;
         LPWSTR *wide_argv = CommandLineToArgvW(GetCommandLineW(), &wide_argc);
-        int written = 0;
 
-        if (wide_argv != NULL && wide_argc == argc && out_cap <= (size_t)INT_MAX) {
-            written = WideCharToMultiByte(CP_UTF8, 0, wide_argv[index], -1, out, (int)out_cap, NULL, NULL);
+        if (wide_argv != NULL && wide_argc == argc) {
+            /* The wide line matches argv, so it is authoritative: a text too long for `out` is an error,
+             * never a silent fall back to the lossy ANSI copy. */
+            const int written = (out_cap <= (size_t)INT_MAX)
+                                    ? WideCharToMultiByte(CP_UTF8, 0, wide_argv[index], -1, out, (int)out_cap,
+                                                          NULL, NULL)
+                                    : 0;
+
+            (void)LocalFree(wide_argv);
+            if (written <= 0) {
+                out[0] = '\0';
+                return -1;
+            }
+            return 0;
         }
         if (wide_argv != NULL) {
             (void)LocalFree(wide_argv);
-        }
-        if (written > 0) {
-            return 0;
         }
     }
 #endif
     /* POSIX passes the raw bytes (UTF-8 on every sane system); also the fallback when the wide line
      * cannot be matched with argv. */
-    if (strlen(argv[index]) >= out_cap) {
+    len = strlen(argv[index]);
+    if (len >= out_cap) {
         return -1;
     }
-    memcpy(out, argv[index], strlen(argv[index]) + 1U);
+    memcpy(out, argv[index], len + 1U);
     return 0;
 }
 

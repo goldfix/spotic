@@ -621,7 +621,10 @@ async def test_stop_also_stops_helper_processes_of_the_daemon(installed: Path) -
         assert code == 0, err
         assert "Soloist daemon stopped." in out
         assert "orphan" not in out  # not reported as a leftover ...
-        assert "left untouched" not in out  # ... nor as somebody else's process
+        # ... nor as somebody else's process. Only lines about *this* test's processes count: a Soloist the
+        # user is running elsewhere is (rightly) reported as left untouched.
+        untouched = [line for line in out.splitlines() if "left untouched" in line]
+        assert not any(f"PID {helper}," in line or str(installed).lower() in line.lower() for line in untouched), out
         assert wait_until(lambda: not pid_alive(helper), 5), "the helper must not outlive the daemon"
     finally:
         kill_pid(helper)

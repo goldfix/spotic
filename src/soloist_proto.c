@@ -293,19 +293,33 @@ int soloist_wait_auth_state(spotic_ws_t *ws, soloist_auth_state_t *out_auth)
     return SOLOIST_ERR_PROTOCOL;
 }
 
+/** Sends `payload` (a heap string from a builder, freed here; NULL means the builder failed). */
+static int soloist_send_owned(spotic_ws_t *ws, char *payload)
+{
+    int rc = SOLOIST_OK;
+
+    if (payload == NULL) {
+        return SOLOIST_ERR_PROTOCOL;
+    }
+    if (ws_send_text(ws, payload, strlen(payload)) != 0) {
+        rc = SOLOIST_ERR_IO;
+    }
+    free(payload);
+    return rc;
+}
+
 /**
- * Sends `payload` (a heap string, freed here) and waits for the `command_result` named `name` or an
- * `error`. Asynchronous state events are skipped until the frame budget runs out.
+ * Sends `payload` (freed here) and waits for the `command_result` named `name` or an `error`.
+ * Asynchronous state events are skipped until the frame budget runs out.
  */
 static int soloist_exchange(spotic_ws_t *ws, const char *name, char *payload, char *err_buf, size_t err_cap)
 {
     unsigned int attempt;
+    const int rc = soloist_send_owned(ws, payload);
 
-    if (ws_send_text(ws, payload, strlen(payload)) != 0) {
-        free(payload);
-        return SOLOIST_ERR_IO;
+    if (rc != SOLOIST_OK) {
+        return rc;
     }
-    free(payload);
 
     for (attempt = 0U; attempt < SOLOIST_MAX_PENDING_EVENTS; ++attempt) {
         soloist_event_t event;
@@ -330,7 +344,6 @@ int soloist_execute_command(spotic_ws_t *ws, soloist_cmd_type_t cmd,
                             const char *canonical_uri, char *err_buf, size_t err_cap)
 {
     const char *name = soloist_command_name(cmd);
-    char *payload = NULL;
 
     if (err_buf != NULL && err_cap > 0U) {
         err_buf[0] = '\0';
@@ -338,19 +351,13 @@ int soloist_execute_command(spotic_ws_t *ws, soloist_cmd_type_t cmd,
     if (ws == NULL || name == NULL) {
         return SOLOIST_ERR_PROTOCOL;
     }
-
-    payload = soloist_build_command_json(cmd, canonical_uri);
-    if (payload == NULL) {
-        return SOLOIST_ERR_PROTOCOL;
-    }
-    return soloist_exchange(ws, name, payload, err_buf, err_cap);
+    return soloist_exchange(ws, name, soloist_build_command_json(cmd, canonical_uri), err_buf, err_cap);
 }
 
 int soloist_execute_toggle(spotic_ws_t *ws, soloist_cmd_type_t cmd, bool enabled, char *err_buf,
                            size_t err_cap)
 {
     const char *name = soloist_command_name(cmd);
-    char *payload = NULL;
 
     if (err_buf != NULL && err_cap > 0U) {
         err_buf[0] = '\0';
@@ -358,11 +365,7 @@ int soloist_execute_toggle(spotic_ws_t *ws, soloist_cmd_type_t cmd, bool enabled
     if (ws == NULL || name == NULL) {
         return SOLOIST_ERR_PROTOCOL;
     }
-    payload = soloist_build_toggle_json(cmd, enabled);
-    if (payload == NULL) {
-        return SOLOIST_ERR_PROTOCOL;
-    }
-    return soloist_exchange(ws, name, payload, err_buf, err_cap);
+    return soloist_exchange(ws, name, soloist_build_toggle_json(cmd, enabled), err_buf, err_cap);
 }
 
 int soloist_set_repeat(spotic_ws_t *ws, soloist_repeat_t mode, char *err_buf, size_t err_cap)
@@ -410,20 +413,15 @@ int soloist_wait_logged_in(spotic_ws_t *ws, soloist_auth_state_t *auth, uint32_t
     }
     deadline = platform_now_ms() + (uint64_t)grace_ms;
     while (!auth->logged_in && platform_now_ms() < deadline) {
-        char *payload;
         unsigned int attempt;
         bool answered = false;
+        int rc;
 
         platform_sleep_ms(SOLOIST_LOGIN_POLL_MS);
-        payload = soloist_build_command_json(SOLOIST_CMD_GET_AUTH_STATE, NULL);
-        if (payload == NULL) {
-            return SOLOIST_ERR_PROTOCOL;
+        rc = soloist_send_owned(ws, soloist_build_command_json(SOLOIST_CMD_GET_AUTH_STATE, NULL));
+        if (rc != SOLOIST_OK) {
+            return rc;
         }
-        if (ws_send_text(ws, payload, strlen(payload)) != 0) {
-            free(payload);
-            return SOLOIST_ERR_IO;
-        }
-        free(payload);
 
         /* An auth_state pushed by Soloist on login may arrive before the reply: both are valid. */
         for (attempt = 0U; attempt < SOLOIST_MAX_PENDING_EVENTS && !answered; ++attempt) {
@@ -449,8 +447,8 @@ int soloist_wait_logged_in(spotic_ws_t *ws, soloist_auth_state_t *auth, uint32_t
 
 int soloist_query_playback_status(spotic_ws_t *ws, char *out_status, size_t status_cap)
 {
-    char *payload = NULL;
     unsigned int attempt;
+    int rc;
 
     if (out_status != NULL && status_cap > 0U) {
         out_status[0] = '\0';
@@ -458,15 +456,10 @@ int soloist_query_playback_status(spotic_ws_t *ws, char *out_status, size_t stat
     if (ws == NULL || out_status == NULL || status_cap == 0U) {
         return SOLOIST_ERR_PROTOCOL;
     }
-    payload = soloist_build_command_json(SOLOIST_CMD_GET_STATE, NULL);
-    if (payload == NULL) {
-        return SOLOIST_ERR_PROTOCOL;
+    rc = soloist_send_owned(ws, soloist_build_command_json(SOLOIST_CMD_GET_STATE, NULL));
+    if (rc != SOLOIST_OK) {
+        return rc;
     }
-    if (ws_send_text(ws, payload, strlen(payload)) != 0) {
-        free(payload);
-        return SOLOIST_ERR_IO;
-    }
-    free(payload);
 
     for (attempt = 0U; attempt < SOLOIST_MAX_PENDING_EVENTS; ++attempt) {
         soloist_event_t event;

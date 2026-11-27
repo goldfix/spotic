@@ -1199,6 +1199,13 @@ async def test_search_paging_and_end_of_results(sdir: Path, api: MockWebApi) -> 
     assert code == 0, err
     assert out.strip() == 'No more results for "x" at offset 5.'
 
+    # One --offset pages every type: the hint is offset + limit even when a type returned fewer rows.
+    code, out, err = await web(sdir, api, "search", "x", "--type", "artist,show,episode", "--limit", "5", "--offset", "2")
+    assert code == 0, err
+    assert len(section_rows(out, "Artists")) == 2 and len(section_rows(out, "Shows")) == 1
+    assert len(section_rows(out, "Episodes")) == 5
+    assert out.rstrip().endswith("Next page: --offset 7")
+
 
 async def test_search_json_envelope(sdir: Path, api: MockWebApi) -> None:
     write_credentials(sdir)
@@ -1271,6 +1278,30 @@ async def test_search_longest_query_fits_the_request(sdir: Path, api: MockWebApi
     assert code == 0, err
     assert api.api_requests()[0].query["q"] == [query]
     assert "Artists" in out
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "\u65e5\u672c\u8a9e \u041c\u043e\u0441\u043a\u0432\u0430",  # no Western code page holds these
+        "\U0001f3b5 M\u00f6tley Cr\u00fce",  # a surrogate pair on the Windows wide command line
+    ],
+)
+async def test_search_non_latin_query_reaches_spotify_intact(sdir: Path, api: MockWebApi, query: str) -> None:
+    write_credentials(sdir)
+    code, _out, err = await web(sdir, api, "search", query, "--type", "track")
+    assert code == 0, err
+    assert api.api_requests()[0].query["q"] == [query]
+
+
+async def test_search_query_limit_counts_utf8_bytes(sdir: Path, api: MockWebApi) -> None:
+    write_credentials(sdir)
+    code, _out, err = await web(sdir, api, "search", "\u65e5" * 66, "--type", "track")  # 198 bytes
+    assert code == 0, err
+    code, out, err = await web(sdir, api, "search", "\u65e5" * 67, "--type", "track")  # 201 bytes
+    assert code == 1 and out == ""
+    assert "invalid search query" in err
+    assert len(api.api_requests()) == 1
 
 
 async def test_search_skips_null_entries(sdir: Path) -> None:

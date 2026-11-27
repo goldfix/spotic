@@ -130,7 +130,7 @@ int platform_tcp_recv_exact(spotic_socket_t sock, uint8_t *buf, size_t len);
  * @param index Which argument to copy (0 <= index < argc).
  * @param out Destination buffer; null-terminated on success.
  * @param out_cap Capacity of `out`.
- * @return 0 on success, -1 on invalid arguments or when the text does not fit.
+ * @return 0 on success, -1 on invalid arguments or when the text does not fit (never truncated).
  */
 int platform_arg_utf8(int argc, char **argv, int index, char *out, size_t out_cap);
 

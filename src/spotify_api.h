@@ -153,9 +153,12 @@ typedef struct { spotify_page_info_t info; spotify_playlist_item_t *items; } spo
  * left out of the answer, has an empty page). All pages share `offset` and `limit`.
  */
 typedef struct {
-    uint32_t types;  /**< SPOTIFY_SEARCH_* bits that were requested. */
-    uint32_t limit;  /**< Results per type that were asked for. */
-    uint32_t offset; /**< Offset shared by every type. */
+    uint32_t types;       /**< SPOTIFY_SEARCH_* bits that were requested. */
+    uint32_t limit;       /**< Results per type that were asked for. */
+    uint32_t offset;      /**< Offset shared by every type. */
+    uint32_t fetched;     /**< Entries Spotify returned over all types (skipped `null` ones included). */
+    bool has_next;        /**< Some type has more results and the next page is still within reach. */
+    uint32_t next_offset; /**< `offset + limit`, the one offset that pages every type (when has_next). */
     spotify_track_page_t tracks;
     spotify_album_page_t albums;
     spotify_artist_page_t artists;
@@ -184,6 +187,12 @@ void spotify_search_result_free(spotify_search_result_t *result);
  * @return true when every element is a known type and the list is not empty.
  */
 bool spotify_parse_search_types(const char *text, uint32_t *mask);
+
+/**
+ * @brief Name of one SPOTIFY_SEARCH_* bit as Spotify spells it in `type=` (`"track"`, ...).
+ * @return A static string, or NULL when `bit` is not exactly one known type.
+ */
+const char *spotify_search_type_name(uint32_t bit);
 
 /**
  * @brief Checks a search query: 1 to SPOTIFY_SEARCH_QUERY_MAX bytes, no control characters
@@ -227,7 +236,8 @@ spotify_status_t spotify_parse_show_episodes_json(const char *json, size_t len, 
  * Search response: one paging object per requested type under `tracks`, `albums`, `artists`,
  * `playlists`, `shows` and `episodes`. A requested type that is missing is an empty page; when none
  * of the requested types is present the document is rejected. Null entries are skipped.
- * `types` are SPOTIFY_SEARCH_* bits.
+ * `types` are SPOTIFY_SEARCH_* bits. `has_next` is set when any type has more results and
+ * `offset + limit` does not exceed SPOTIFY_SEARCH_MAX_OFFSET (a later page could not be requested).
  */
 spotify_status_t spotify_parse_search_json(const char *json, size_t len, uint32_t types, uint32_t req_offset,
                                            uint32_t req_limit, spotify_search_result_t *out, char *err,

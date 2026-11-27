@@ -101,7 +101,7 @@ int ws_compute_accept_key(const char *key, char *out, size_t out_cap);
 /**
  * @brief Encodes a masked client text frame into a heap buffer.
  *
- * Used by ws_send_text() and exposed for unit testing of framing/masking.
+ * The same encoder ws_send_text() uses; exposed only so the unit tests can check framing and masking.
  *
  * @param text Payload bytes.
  * @param len Payload length; must be <= SPOTIC_MAX_WS_FRAME_BYTES.

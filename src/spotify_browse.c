@@ -155,54 +155,109 @@ static bool spotify_print_if_empty(const spotify_page_info_t *info, const char *
 
 /* ------------------------------------------------------------------ JSON */
 
+/*
+ * cJSON_Add* return NULL when an allocation fails. A field (or an item) silently missing from
+ * machine-readable output would be data loss with exit code 0, so every builder records failures in a
+ * sticky `ok` flag and a document with any failure is discarded as "out of memory".
+ */
+static void spotify_put_string(cJSON *object, const char *key, const char *value, bool *ok)
+{
+    if (cJSON_AddStringToObject(object, key, value) == NULL) {
+        *ok = false;
+    }
+}
+
+static void spotify_put_number(cJSON *object, const char *key, double value, bool *ok)
+{
+    if (cJSON_AddNumberToObject(object, key, value) == NULL) {
+        *ok = false;
+    }
+}
+
+static void spotify_put_bool(cJSON *object, const char *key, bool value, bool *ok)
+{
+    if (cJSON_AddBoolToObject(object, key, value) == NULL) {
+        *ok = false;
+    }
+}
+
+static void spotify_put_null(cJSON *object, const char *key, bool *ok)
+{
+    if (cJSON_AddNullToObject(object, key) == NULL) {
+        *ok = false;
+    }
+}
+
+/** Attaches `child` under `key`; on failure `child` is freed and `*ok` cleared. */
+static void spotify_put_item(cJSON *object, const char *key, cJSON *child, bool *ok)
+{
+    if (child == NULL) {
+        *ok = false;
+    } else if (!cJSON_AddItemToObject(object, key, child)) {
+        cJSON_Delete(child);
+        *ok = false;
+    }
+}
+
+/** Appends a new object to `array` (which then owns it); NULL when out of memory. */
+static cJSON *spotify_json_new_item(cJSON *array)
+{
+    cJSON *item = cJSON_CreateObject();
+
+    if (item != NULL && !cJSON_AddItemToArray(array, item)) {
+        cJSON_Delete(item);
+        item = NULL;
+    }
+    return item;
+}
+
+/** Returns `array` when every step succeeded, otherwise frees it and returns NULL. */
+static cJSON *spotify_json_finish(cJSON *array, bool ok)
+{
+    if (!ok) {
+        cJSON_Delete(array);
+        return NULL;
+    }
+    return array;
+}
+
 static cJSON *spotify_json_pagination(const spotify_page_info_t *info)
 {
     cJSON *pagination = cJSON_CreateObject();
+    bool ok = pagination != NULL;
 
-    if (pagination == NULL) {
+    if (!ok) {
         return NULL;
     }
-    (void)cJSON_AddStringToObject(pagination, "mode", info->is_cursor ? "cursor" : "offset");
-    (void)cJSON_AddNumberToObject(pagination, "limit", (double)info->limit);
+    spotify_put_string(pagination, "mode", info->is_cursor ? "cursor" : "offset", &ok);
+    spotify_put_number(pagination, "limit", (double)info->limit, &ok);
     if (!info->is_cursor) {
-        (void)cJSON_AddNumberToObject(pagination, "offset", (double)info->offset);
+        spotify_put_number(pagination, "offset", (double)info->offset, &ok);
     }
-    (void)cJSON_AddNumberToObject(pagination, "count", (double)info->count);
-    (void)cJSON_AddNumberToObject(pagination, "total", (double)info->total);
-    (void)cJSON_AddBoolToObject(pagination, "has_next", info->has_next);
+    spotify_put_number(pagination, "count", (double)info->count, &ok);
+    spotify_put_number(pagination, "total", (double)info->total, &ok);
+    spotify_put_bool(pagination, "has_next", info->has_next, &ok);
     /* The "next" position is always present and null at the end of the list (documented in README). */
     if (info->is_cursor) {
         if (info->has_next) {
-            (void)cJSON_AddStringToObject(pagination, "next_after", info->next_after);
+            spotify_put_string(pagination, "next_after", info->next_after, &ok);
         } else {
-            (void)cJSON_AddNullToObject(pagination, "next_after");
+            spotify_put_null(pagination, "next_after", &ok);
         }
     } else if (info->has_next) {
-        (void)cJSON_AddNumberToObject(pagination, "next_offset", (double)info->next_offset);
+        spotify_put_number(pagination, "next_offset", (double)info->next_offset, &ok);
     } else {
-        (void)cJSON_AddNullToObject(pagination, "next_offset");
+        spotify_put_null(pagination, "next_offset", &ok);
     }
-    return pagination;
+    return spotify_json_finish(pagination, ok);
 }
 
-/** Prints {"kind", "pagination", "items"}; takes ownership of `items`. */
-static int spotify_emit_json(const char *kind, const spotify_page_info_t *info, cJSON *items)
+/** Prints `root` compactly and frees it; reports "out of memory" when anything failed. */
+static int spotify_print_json(cJSON *root, bool ok)
 {
-    cJSON *root = cJSON_CreateObject();
-    cJSON *pagination = spotify_json_pagination(info);
-    char *text = NULL;
+    char *text = (ok && root != NULL) ? cJSON_PrintUnformatted(root) : NULL;
     int rc = SPOTIC_EXIT_PROTOCOL;
 
-    if (root == NULL || pagination == NULL || items == NULL || cJSON_AddStringToObject(root, "kind", kind) == NULL) {
-        cJSON_Delete(pagination);
-        cJSON_Delete(items);
-        cJSON_Delete(root);
-        fputs("spotic: out of memory\n", stderr);
-        return SPOTIC_EXIT_PROTOCOL;
-    }
-    cJSON_AddItemToObject(root, "pagination", pagination);
-    cJSON_AddItemToObject(root, "items", items);
-    text = cJSON_PrintUnformatted(root);
     if (text != NULL) {
         printf("%s\n", text);
         rc = SPOTIC_EXIT_OK;
@@ -214,135 +269,179 @@ static int spotify_emit_json(const char *kind, const spotify_page_info_t *info, 
     return rc;
 }
 
-static void spotify_json_add_identity(cJSON *object, const char *id, const char *uri, const char *name)
+/** Prints {"kind", "pagination", "items"}; takes ownership of `items` (NULL means it could not be built). */
+static int spotify_emit_json(const char *kind, const spotify_page_info_t *info, cJSON *items)
 {
-    (void)cJSON_AddStringToObject(object, "id", id);
-    (void)cJSON_AddStringToObject(object, "uri", uri);
-    (void)cJSON_AddStringToObject(object, "name", name);
+    cJSON *root = cJSON_CreateObject();
+    bool ok = root != NULL;
+
+    if (!ok) {
+        cJSON_Delete(items);
+        return spotify_print_json(NULL, false);
+    }
+    spotify_put_string(root, "kind", kind, &ok);
+    spotify_put_item(root, "pagination", spotify_json_pagination(info), &ok);
+    spotify_put_item(root, "items", items, &ok);
+    return spotify_print_json(root, ok);
+}
+
+static void spotify_json_add_identity(cJSON *object, const char *id, const char *uri, const char *name, bool *ok)
+{
+    spotify_put_string(object, "id", id, ok);
+    spotify_put_string(object, "uri", uri, ok);
+    spotify_put_string(object, "name", name, ok);
 }
 
 static cJSON *spotify_json_albums(const spotify_album_t *albums, size_t count)
 {
     cJSON *array = cJSON_CreateArray();
+    bool ok = array != NULL;
     size_t i;
 
-    for (i = 0U; array != NULL && i < count; ++i) {
-        cJSON *item = cJSON_CreateObject();
+    for (i = 0U; ok && i < count; ++i) {
+        cJSON *item = spotify_json_new_item(array);
 
         if (item == NULL) {
+            ok = false;
             break;
         }
-        spotify_json_add_identity(item, albums[i].id, albums[i].uri, albums[i].name);
-        (void)cJSON_AddStringToObject(item, "artists", albums[i].artists);
-        (void)cJSON_AddStringToObject(item, "release_date", albums[i].release_date);
-        (void)cJSON_AddStringToObject(item, "album_type", albums[i].album_type);
-        (void)cJSON_AddNumberToObject(item, "total_tracks", (double)albums[i].total_tracks);
-        cJSON_AddItemToArray(array, item);
+        spotify_json_add_identity(item, albums[i].id, albums[i].uri, albums[i].name, &ok);
+        spotify_put_string(item, "artists", albums[i].artists, &ok);
+        spotify_put_string(item, "release_date", albums[i].release_date, &ok);
+        spotify_put_string(item, "album_type", albums[i].album_type, &ok);
+        spotify_put_number(item, "total_tracks", (double)albums[i].total_tracks, &ok);
     }
-    return array;
+    return spotify_json_finish(array, ok);
 }
 
 static cJSON *spotify_json_tracks(const spotify_track_t *tracks, size_t count)
 {
     cJSON *array = cJSON_CreateArray();
+    bool ok = array != NULL;
     size_t i;
 
-    for (i = 0U; array != NULL && i < count; ++i) {
-        cJSON *item = cJSON_CreateObject();
+    for (i = 0U; ok && i < count; ++i) {
+        cJSON *item = spotify_json_new_item(array);
 
         if (item == NULL) {
+            ok = false;
             break;
         }
-        spotify_json_add_identity(item, tracks[i].id, tracks[i].uri, tracks[i].name);
-        (void)cJSON_AddStringToObject(item, "artists", tracks[i].artists);
-        (void)cJSON_AddStringToObject(item, "album", tracks[i].album);
-        (void)cJSON_AddNumberToObject(item, "duration_ms", (double)tracks[i].duration_ms);
-        (void)cJSON_AddNumberToObject(item, "track_number", (double)tracks[i].track_number);
-        (void)cJSON_AddNumberToObject(item, "disc_number", (double)tracks[i].disc_number);
-        (void)cJSON_AddBoolToObject(item, "explicit", tracks[i].is_explicit);
-        cJSON_AddItemToArray(array, item);
+        spotify_json_add_identity(item, tracks[i].id, tracks[i].uri, tracks[i].name, &ok);
+        spotify_put_string(item, "artists", tracks[i].artists, &ok);
+        spotify_put_string(item, "album", tracks[i].album, &ok);
+        spotify_put_number(item, "duration_ms", (double)tracks[i].duration_ms, &ok);
+        spotify_put_number(item, "track_number", (double)tracks[i].track_number, &ok);
+        spotify_put_number(item, "disc_number", (double)tracks[i].disc_number, &ok);
+        spotify_put_bool(item, "explicit", tracks[i].is_explicit, &ok);
     }
-    return array;
+    return spotify_json_finish(array, ok);
 }
 
 static cJSON *spotify_json_artists(const spotify_artist_t *artists, size_t count)
 {
     cJSON *array = cJSON_CreateArray();
+    bool ok = array != NULL;
     size_t i;
 
-    for (i = 0U; array != NULL && i < count; ++i) {
-        cJSON *item = cJSON_CreateObject();
+    for (i = 0U; ok && i < count; ++i) {
+        cJSON *item = spotify_json_new_item(array);
 
         if (item == NULL) {
+            ok = false;
             break;
         }
-        spotify_json_add_identity(item, artists[i].id, artists[i].uri, artists[i].name);
-        (void)cJSON_AddStringToObject(item, "genres", artists[i].genres);
-        cJSON_AddItemToArray(array, item);
+        spotify_json_add_identity(item, artists[i].id, artists[i].uri, artists[i].name, &ok);
+        spotify_put_string(item, "genres", artists[i].genres, &ok);
     }
-    return array;
+    return spotify_json_finish(array, ok);
 }
 
 static cJSON *spotify_json_playlists(const spotify_playlist_t *playlists, size_t count)
 {
     cJSON *array = cJSON_CreateArray();
+    bool ok = array != NULL;
     size_t i;
 
-    for (i = 0U; array != NULL && i < count; ++i) {
-        cJSON *item = cJSON_CreateObject();
+    for (i = 0U; ok && i < count; ++i) {
+        cJSON *item = spotify_json_new_item(array);
 
         if (item == NULL) {
+            ok = false;
             break;
         }
-        spotify_json_add_identity(item, playlists[i].id, playlists[i].uri, playlists[i].name);
-        (void)cJSON_AddStringToObject(item, "owner", playlists[i].owner);
-        (void)cJSON_AddNumberToObject(item, "total_items", (double)playlists[i].total_items);
-        (void)cJSON_AddBoolToObject(item, "items_restricted", playlists[i].items_restricted);
-        (void)cJSON_AddBoolToObject(item, "public", playlists[i].is_public);
-        (void)cJSON_AddBoolToObject(item, "collaborative", playlists[i].collaborative);
-        cJSON_AddItemToArray(array, item);
+        spotify_json_add_identity(item, playlists[i].id, playlists[i].uri, playlists[i].name, &ok);
+        spotify_put_string(item, "owner", playlists[i].owner, &ok);
+        spotify_put_number(item, "total_items", (double)playlists[i].total_items, &ok);
+        spotify_put_bool(item, "items_restricted", playlists[i].items_restricted, &ok);
+        spotify_put_bool(item, "public", playlists[i].is_public, &ok);
+        spotify_put_bool(item, "collaborative", playlists[i].collaborative, &ok);
     }
-    return array;
+    return spotify_json_finish(array, ok);
 }
 
 static cJSON *spotify_json_shows(const spotify_show_t *shows, size_t count)
 {
     cJSON *array = cJSON_CreateArray();
+    bool ok = array != NULL;
     size_t i;
 
-    for (i = 0U; array != NULL && i < count; ++i) {
-        cJSON *item = cJSON_CreateObject();
+    for (i = 0U; ok && i < count; ++i) {
+        cJSON *item = spotify_json_new_item(array);
 
         if (item == NULL) {
+            ok = false;
             break;
         }
-        spotify_json_add_identity(item, shows[i].id, shows[i].uri, shows[i].name);
-        (void)cJSON_AddStringToObject(item, "description", shows[i].description);
-        (void)cJSON_AddNumberToObject(item, "total_episodes", (double)shows[i].total_episodes);
-        cJSON_AddItemToArray(array, item);
+        spotify_json_add_identity(item, shows[i].id, shows[i].uri, shows[i].name, &ok);
+        spotify_put_string(item, "description", shows[i].description, &ok);
+        spotify_put_number(item, "total_episodes", (double)shows[i].total_episodes, &ok);
     }
-    return array;
+    return spotify_json_finish(array, ok);
 }
 
 static cJSON *spotify_json_episodes(const spotify_episode_t *episodes, size_t count)
 {
     cJSON *array = cJSON_CreateArray();
+    bool ok = array != NULL;
     size_t i;
 
-    for (i = 0U; array != NULL && i < count; ++i) {
-        cJSON *item = cJSON_CreateObject();
+    for (i = 0U; ok && i < count; ++i) {
+        cJSON *item = spotify_json_new_item(array);
 
         if (item == NULL) {
+            ok = false;
             break;
         }
-        spotify_json_add_identity(item, episodes[i].id, episodes[i].uri, episodes[i].name);
-        (void)cJSON_AddStringToObject(item, "release_date", episodes[i].release_date);
-        (void)cJSON_AddNumberToObject(item, "duration_ms", (double)episodes[i].duration_ms);
-        (void)cJSON_AddBoolToObject(item, "fully_played", episodes[i].fully_played);
-        (void)cJSON_AddNumberToObject(item, "resume_position_ms", (double)episodes[i].resume_position_ms);
-        cJSON_AddItemToArray(array, item);
+        spotify_json_add_identity(item, episodes[i].id, episodes[i].uri, episodes[i].name, &ok);
+        spotify_put_string(item, "release_date", episodes[i].release_date, &ok);
+        spotify_put_number(item, "duration_ms", (double)episodes[i].duration_ms, &ok);
+        spotify_put_bool(item, "fully_played", episodes[i].fully_played, &ok);
+        spotify_put_number(item, "resume_position_ms", (double)episodes[i].resume_position_ms, &ok);
     }
-    return array;
+    return spotify_json_finish(array, ok);
+}
+
+static cJSON *spotify_json_playlist_items(const spotify_playlist_item_t *entries, size_t count)
+{
+    cJSON *array = cJSON_CreateArray();
+    bool ok = array != NULL;
+    size_t i;
+
+    for (i = 0U; ok && i < count; ++i) {
+        cJSON *item = spotify_json_new_item(array);
+
+        if (item == NULL) {
+            ok = false;
+            break;
+        }
+        spotify_put_string(item, "item_type", entries[i].item_type, &ok);
+        spotify_json_add_identity(item, entries[i].id, entries[i].uri, entries[i].name, &ok);
+        spotify_put_string(item, "subtitle", entries[i].subtitle, &ok);
+        spotify_put_number(item, "duration_ms", (double)entries[i].duration_ms, &ok);
+        spotify_put_bool(item, "is_local", entries[i].is_local, &ok);
+    }
+    return spotify_json_finish(array, ok);
 }
 
 /* -------------------------------------------------------------- row builders */
@@ -772,23 +871,7 @@ int spotify_cmd_playlist_items(const spotify_browse_args_t *args)
     }
 
     if (args->json) {
-        cJSON *array = cJSON_CreateArray();
-
-        for (i = 0U; array != NULL && i < page.info.count; ++i) {
-            const spotify_playlist_item_t *entry = &page.items[i];
-            cJSON *item = cJSON_CreateObject();
-
-            if (item == NULL) {
-                break;
-            }
-            (void)cJSON_AddStringToObject(item, "item_type", entry->item_type);
-            spotify_json_add_identity(item, entry->id, entry->uri, entry->name);
-            (void)cJSON_AddStringToObject(item, "subtitle", entry->subtitle);
-            (void)cJSON_AddNumberToObject(item, "duration_ms", (double)entry->duration_ms);
-            (void)cJSON_AddBoolToObject(item, "is_local", entry->is_local);
-            cJSON_AddItemToArray(array, item);
-        }
-        rc = spotify_emit_json("playlist-items", &page.info, array);
+        rc = spotify_emit_json("playlist-items", &page.info, spotify_json_playlist_items(page.items, page.info.count));
     } else if (spotify_print_if_empty(&page.info, "No items found in this playlist.")) {
         rc = SPOTIC_EXIT_OK;
     } else {
@@ -904,37 +987,12 @@ static bool spotify_search_print_section(const char *title, const spotify_page_i
     return true;
 }
 
-/** Number of results Spotify returned for the requested types (skipped entries included). */
-static size_t spotify_search_fetched(const spotify_search_result_t *r)
-{
-    size_t total = 0U;
-
-    total += ((r->types & SPOTIFY_SEARCH_TRACK) != 0U) ? r->tracks.info.fetched : 0U;
-    total += ((r->types & SPOTIFY_SEARCH_ALBUM) != 0U) ? r->albums.info.fetched : 0U;
-    total += ((r->types & SPOTIFY_SEARCH_ARTIST) != 0U) ? r->artists.info.fetched : 0U;
-    total += ((r->types & SPOTIFY_SEARCH_PLAYLIST) != 0U) ? r->playlists.info.fetched : 0U;
-    total += ((r->types & SPOTIFY_SEARCH_SHOW) != 0U) ? r->shows.info.fetched : 0U;
-    total += ((r->types & SPOTIFY_SEARCH_EPISODE) != 0U) ? r->episodes.info.fetched : 0U;
-    return total;
-}
-
-/** True when any requested type has more results (the next page starts at offset + limit for all). */
-static bool spotify_search_has_next(const spotify_search_result_t *r)
-{
-    return (((r->types & SPOTIFY_SEARCH_TRACK) != 0U) && r->tracks.info.has_next) ||
-           (((r->types & SPOTIFY_SEARCH_ALBUM) != 0U) && r->albums.info.has_next) ||
-           (((r->types & SPOTIFY_SEARCH_ARTIST) != 0U) && r->artists.info.has_next) ||
-           (((r->types & SPOTIFY_SEARCH_PLAYLIST) != 0U) && r->playlists.info.has_next) ||
-           (((r->types & SPOTIFY_SEARCH_SHOW) != 0U) && r->shows.info.has_next) ||
-           (((r->types & SPOTIFY_SEARCH_EPISODE) != 0U) && r->episodes.info.has_next);
-}
-
 static int spotify_search_text(const spotify_search_args_t *args, const spotify_search_result_t *r)
 {
     bool first = true;
     bool ok = true;
 
-    if (spotify_search_fetched(r) == 0U) {
+    if (r->fetched == 0U) {
         if (r->offset > 0U) {
             printf("No more results for \"%s\" at offset %u.\n", args->query, (unsigned)r->offset);
         } else {
@@ -970,115 +1028,86 @@ static int spotify_search_text(const spotify_search_args_t *args, const spotify_
         fputs("spotic: out of memory\n", stderr);
         return SPOTIC_EXIT_PROTOCOL;
     }
-    if (spotify_search_has_next(r)) {
-        printf("\nNext page: --offset %u\n", (unsigned)(r->offset + r->limit));
+    if (r->has_next) {
+        printf("\nNext page: --offset %u\n", (unsigned)r->next_offset);
     } else {
         puts("\nEnd of results.");
     }
     return SPOTIC_EXIT_OK;
 }
 
-/** Adds `{"pagination":..., "items":[...]}` under `key`; takes ownership of `items`. */
-static bool spotify_search_add_json(cJSON *results, const char *key, const spotify_page_info_t *info, cJSON *items)
+/** Adds `{"pagination":..., "items":[...]}` under `key` when `bit` was requested; takes ownership of `items`. */
+static void spotify_search_add_json(cJSON *results, uint32_t types, uint32_t bit, const char *key,
+                                    const spotify_page_info_t *info, cJSON *items, bool *ok)
 {
-    cJSON *section = cJSON_CreateObject();
-    cJSON *pagination = spotify_json_pagination(info);
+    cJSON *section;
 
-    if (section == NULL || pagination == NULL || items == NULL) {
-        cJSON_Delete(section);
-        cJSON_Delete(pagination);
+    if ((types & bit) == 0U || !*ok) {
         cJSON_Delete(items);
-        return false;
+        return;
     }
-    cJSON_AddItemToObject(section, "pagination", pagination);
-    cJSON_AddItemToObject(section, "items", items);
-    cJSON_AddItemToObject(results, key, section);
-    return true;
+    section = cJSON_CreateObject();
+    if (section == NULL) {
+        cJSON_Delete(items);
+        *ok = false;
+        return;
+    }
+    spotify_put_item(section, "pagination", spotify_json_pagination(info), ok);
+    spotify_put_item(section, "items", items, ok);
+    spotify_put_item(results, key, section, ok);
 }
 
 static int spotify_search_json(const spotify_search_args_t *args, const spotify_search_result_t *r)
 {
-    static const struct {
-        const char *name;
-        uint32_t bit;
-    } kinds[] = {
-        {"track", SPOTIFY_SEARCH_TRACK},       {"album", SPOTIFY_SEARCH_ALBUM},
-        {"artist", SPOTIFY_SEARCH_ARTIST},     {"playlist", SPOTIFY_SEARCH_PLAYLIST},
-        {"show", SPOTIFY_SEARCH_SHOW},         {"episode", SPOTIFY_SEARCH_EPISODE},
-    };
     cJSON *root = cJSON_CreateObject();
     cJSON *types = cJSON_CreateArray();
     cJSON *results = cJSON_CreateObject();
-    char *text = NULL;
     bool ok = (root != NULL && types != NULL && results != NULL);
-    int rc = SPOTIC_EXIT_PROTOCOL;
-    size_t i;
+    uint32_t bit;
 
-    for (i = 0U; ok && i < sizeof(kinds) / sizeof(kinds[0]); ++i) {
-        if ((r->types & kinds[i].bit) != 0U) {
-            cJSON *name = cJSON_CreateString(kinds[i].name);
+    if (!ok) {
+        cJSON_Delete(types);
+        cJSON_Delete(results);
+        cJSON_Delete(root);
+        return spotify_print_json(NULL, false);
+    }
+    for (bit = SPOTIFY_SEARCH_TRACK; ok && bit <= SPOTIFY_SEARCH_EPISODE; bit <<= 1U) {
+        if ((r->types & bit) != 0U) {
+            cJSON *name = cJSON_CreateString(spotify_search_type_name(bit));
 
-            if (name == NULL) {
+            if (name == NULL || !cJSON_AddItemToArray(types, name)) {
+                cJSON_Delete(name);
                 ok = false;
-            } else {
-                cJSON_AddItemToArray(types, name);
             }
         }
     }
-    if ((r->types & SPOTIFY_SEARCH_TRACK) != 0U) {
-        ok = ok && spotify_search_add_json(results, "tracks", &r->tracks.info,
-                                           spotify_json_tracks(r->tracks.items, r->tracks.info.count));
-    }
-    if ((r->types & SPOTIFY_SEARCH_ALBUM) != 0U) {
-        ok = ok && spotify_search_add_json(results, "albums", &r->albums.info,
-                                           spotify_json_albums(r->albums.items, r->albums.info.count));
-    }
-    if ((r->types & SPOTIFY_SEARCH_ARTIST) != 0U) {
-        ok = ok && spotify_search_add_json(results, "artists", &r->artists.info,
-                                           spotify_json_artists(r->artists.items, r->artists.info.count));
-    }
-    if ((r->types & SPOTIFY_SEARCH_PLAYLIST) != 0U) {
-        ok = ok && spotify_search_add_json(results, "playlists", &r->playlists.info,
-                                           spotify_json_playlists(r->playlists.items, r->playlists.info.count));
-    }
-    if ((r->types & SPOTIFY_SEARCH_SHOW) != 0U) {
-        ok = ok && spotify_search_add_json(results, "shows", &r->shows.info,
-                                           spotify_json_shows(r->shows.items, r->shows.info.count));
-    }
-    if ((r->types & SPOTIFY_SEARCH_EPISODE) != 0U) {
-        ok = ok && spotify_search_add_json(results, "episodes", &r->episodes.info,
-                                           spotify_json_episodes(r->episodes.items, r->episodes.info.count));
-    }
-    if (ok) {
-        const bool has_next = spotify_search_has_next(r);
+    /* Each builder runs only for a requested type (an unrequested page is empty anyway). */
+    spotify_search_add_json(results, r->types, SPOTIFY_SEARCH_TRACK, "tracks", &r->tracks.info,
+                            spotify_json_tracks(r->tracks.items, r->tracks.info.count), &ok);
+    spotify_search_add_json(results, r->types, SPOTIFY_SEARCH_ALBUM, "albums", &r->albums.info,
+                            spotify_json_albums(r->albums.items, r->albums.info.count), &ok);
+    spotify_search_add_json(results, r->types, SPOTIFY_SEARCH_ARTIST, "artists", &r->artists.info,
+                            spotify_json_artists(r->artists.items, r->artists.info.count), &ok);
+    spotify_search_add_json(results, r->types, SPOTIFY_SEARCH_PLAYLIST, "playlists", &r->playlists.info,
+                            spotify_json_playlists(r->playlists.items, r->playlists.info.count), &ok);
+    spotify_search_add_json(results, r->types, SPOTIFY_SEARCH_SHOW, "shows", &r->shows.info,
+                            spotify_json_shows(r->shows.items, r->shows.info.count), &ok);
+    spotify_search_add_json(results, r->types, SPOTIFY_SEARCH_EPISODE, "episodes", &r->episodes.info,
+                            spotify_json_episodes(r->episodes.items, r->episodes.info.count), &ok);
 
-        ok = cJSON_AddStringToObject(root, "kind", "search") != NULL &&
-             cJSON_AddStringToObject(root, "query", args->query) != NULL &&
-             cJSON_AddNumberToObject(root, "limit", (double)r->limit) != NULL &&
-             cJSON_AddNumberToObject(root, "offset", (double)r->offset) != NULL &&
-             cJSON_AddBoolToObject(root, "has_next", has_next) != NULL &&
-             (has_next ? cJSON_AddNumberToObject(root, "next_offset", (double)(r->offset + r->limit))
-                       : cJSON_AddNullToObject(root, "next_offset")) != NULL;
+    spotify_put_string(root, "kind", "search", &ok);
+    spotify_put_string(root, "query", args->query, &ok);
+    spotify_put_number(root, "limit", (double)r->limit, &ok);
+    spotify_put_number(root, "offset", (double)r->offset, &ok);
+    spotify_put_bool(root, "has_next", r->has_next, &ok);
+    if (r->has_next) {
+        spotify_put_number(root, "next_offset", (double)r->next_offset, &ok);
+    } else {
+        spotify_put_null(root, "next_offset", &ok);
     }
-    if (ok) {
-        cJSON_AddItemToObject(root, "types", types);
-        cJSON_AddItemToObject(root, "results", results);
-        types = NULL;
-        results = NULL;
-        text = cJSON_PrintUnformatted(root);
-        if (text != NULL) {
-            printf("%s\n", text);
-            rc = SPOTIC_EXIT_OK;
-        }
-    }
-    if (rc != SPOTIC_EXIT_OK) {
-        fputs("spotic: out of memory\n", stderr);
-    }
-    free(text);
-    cJSON_Delete(types);
-    cJSON_Delete(results);
-    cJSON_Delete(root);
-    return rc;
+    spotify_put_item(root, "types", types, &ok);
+    spotify_put_item(root, "results", results, &ok);
+    return spotify_print_json(root, ok);
 }
 
 int spotify_cmd_search(const spotify_search_args_t *args)
@@ -1213,25 +1242,16 @@ int spotify_cmd_auth_status(const spotify_auth_args_t *args)
 
     if (args->json) {
         cJSON *root = cJSON_CreateObject();
-        char *text;
+        bool ok = root != NULL;
 
-        if (root == NULL) {
-            rc = spotify_fail(SPOTIFY_ERR_PROTOCOL, "out of memory");
-        } else {
-            (void)cJSON_AddBoolToObject(root, "logged_in", true);
-            (void)cJSON_AddStringToObject(root, "client_id", masked);
-            (void)cJSON_AddBoolToObject(root, "token_valid", spotify_credentials_token_valid(&creds, now));
-            (void)cJSON_AddNumberToObject(root, "expires_at", (double)creds.expires_at);
-            (void)cJSON_AddStringToObject(root, "scope", creds.scope);
-            text = cJSON_PrintUnformatted(root);
-            if (text != NULL) {
-                printf("%s\n", text);
-            } else {
-                rc = spotify_fail(SPOTIFY_ERR_PROTOCOL, "out of memory");
-            }
-            free(text);
-            cJSON_Delete(root);
+        if (ok) {
+            spotify_put_bool(root, "logged_in", true, &ok);
+            spotify_put_string(root, "client_id", masked, &ok);
+            spotify_put_bool(root, "token_valid", spotify_credentials_token_valid(&creds, now), &ok);
+            spotify_put_number(root, "expires_at", (double)creds.expires_at, &ok);
+            spotify_put_string(root, "scope", creds.scope, &ok);
         }
+        rc = spotify_print_json(root, ok);
     } else {
         puts("Spotify Web API: logged in");
         printf("Client ID: %s\n", masked);
