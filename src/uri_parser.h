@@ -21,10 +21,12 @@
 /**
  * @brief Validates that `uri` is a canonical playable Spotify URI.
  *
- * Strictly enforces the format `spotify:<type>:<id>` where `<type>` is one of
- * {"track", "album", "playlist", "episode"} and `<id>` consists solely of 1 to
- * 64 ASCII alphanumeric (Base62) characters. Web URLs, upper-case prefixes,
- * extra colons and any other format are rejected.
+ * Strictly enforces either the 3-segment form `spotify:<type>:<id>` where `<type>` is one of
+ * {"track", "album", "playlist", "episode", "artist"}, or the 4-segment radio form
+ * `spotify:station:<seed>:<id>` where `<seed>` is one of {"artist", "track"}. In every case
+ * `<id>` consists solely of 1 to 64 ASCII alphanumeric (Base62) characters and the total
+ * length stays below SPOTIC_MAX_URI_LEN. Web URLs, upper-case prefixes, extra colons and any
+ * other format (including `show` and the other station seeds) are rejected.
  *
  * The function is pure: it never allocates, never modifies `uri` and never
  * performs I/O.
@@ -35,11 +37,15 @@
 int spotic_validate_uri(const char *uri);
 
 /**
- * @brief Returns the playable entity type of an already validated URI.
+ * @brief Returns the playable type of a canonical Spotify URI.
  *
- * @param uri URI previously accepted by spotic_validate_uri().
- * @return Pointer to the static type token (e.g. "track"), or NULL if `uri`
- *         is NULL or invalid. Ownership stays with the library.
+ * Performs the full validation (including Base62 on the identifier), so it can be called on
+ * untrusted input.
+ *
+ * @param uri Canonical Spotify URI (may be NULL).
+ * @return Pointer to the static type token ("track", "album", "playlist", "episode",
+ *         "artist", "station:artist" or "station:track"), or NULL if `uri` is NULL or
+ *         invalid. Ownership stays with the library.
  */
 const char *spotic_uri_type(const char *uri);
 
@@ -60,5 +66,22 @@ const char *spotic_uri_type(const char *uri);
  */
 int spotic_extract_entity_id(const char *input, const char *expected_type, char *out_id,
                              size_t out_cap);
+
+/**
+ * @brief Builds a canonical station (radio) URI from a seed type and an id or URI.
+ *
+ * Pure (no heap, no I/O); meant for the TUI and future commands, so a station can be derived
+ * from `spotify_artist_t` / `spotify_track_t` ids. `seed_type` is "artist" or "track"; `input` is
+ * a bare Base62 id or the matching `spotify:<seed_type>:<id>` (a URI of another type, a station
+ * URI, web links and non-Base62 characters are rejected through spotic_extract_entity_id()).
+ * Produces `spotify:station:<seed_type>:<id>`, which spotic_validate_uri() accepts.
+ *
+ * @param seed_type "artist" or "track" (may be NULL).
+ * @param input Untrusted bare id or matching canonical URI (may be NULL).
+ * @param out_uri Destination buffer; untouched on failure.
+ * @param out_cap Capacity of `out_uri` (SPOTIC_MAX_URI_LEN always suffices).
+ * @return 0 on success, -1 on invalid arguments or input, or when the result does not fit.
+ */
+int spotic_build_station_uri(const char *seed_type, const char *input, char *out_uri, size_t out_cap);
 
 #endif /* SPOTIC_URI_PARSER_H */

@@ -46,6 +46,14 @@ Spotify URI.
 - `search "<query>"` searches tracks, albums, artists, playlists, shows and episodes through the Web
   API, as text sections or `--json`, with the URI of every hit ready for `spotic play`.
 
+**Iteration 3.2 - artist and radio URIs**
+
+- `spotic play` also accepts `spotify:artist:<id>` and the radio forms `spotify:station:artist:<id>` and
+  `spotify:station:track:<id>` (tried against a real Soloist). The Web API no longer offers recommendations
+  or related artists, so these URIs are the way to start a radio from the CLI.
+- `spotic_build_station_uri()` (`uri_parser.h`) derives a station URI from an artist or track id, ready
+  for a future TUI or command; there is no `radio` command yet.
+
 Not yet implemented (roadmap): web URL parsing, TUI, response cache, artist biography,
 `seek`/`volume`, queue handling and library changes (save, follow).
 
@@ -57,6 +65,7 @@ spotic soloist-key              # one-time: paste your key from https://develope
 spotic soloist-start            # background daemon; logs go to ~/.spotic/soloist.log
 # First run only: open the Spotify app and select the "spotic" device to pair it.
 spotic play spotify:track:4cOdK2wGLETKBW3PvgPWqT
+spotic play spotify:station:artist:4tZwfgrHOc3mvqYlEYSvVi   # radio based on an artist
 spotic stop
 spotic soloist-status
 spotic soloist-stop
@@ -237,8 +246,12 @@ ignored: `--force` only with `soloist-download`, `--stdin` only with `soloist-ke
 `--json` only with the Web API lists and `search` (`--offset` not with `artists`, `--after` only with
 `artists`, `--json` also with `auth-status`), `--type` only with `search`.
 
-Only canonical URIs of type `track`, `album`, `playlist` or `episode` are accepted, with a Base62
-identifier of 1 to 64 characters. Web links (`https://open.spotify.com/...`) are rejected.
+Only canonical URIs are accepted by `play`, with a Base62 identifier of 1 to 64 characters: `track`,
+`album`, `playlist`, `episode` and `artist` (`spotify:<type>:<id>`), plus the radio forms
+`spotify:station:artist:<id>` and `spotify:station:track:<id>`. `show` URIs, any other station seed
+(`station:album`, `station:playlist`, ...) and web links (`https://open.spotify.com/...`) are rejected.
+The playing line names the type, for example `playing spotify:station:artist:<id> (station:artist)`.
+Station URIs are not Web API entities: `artist-albums` and the other drill-downs still refuse them.
 
 ### Playback controls (`next`, `prev`, `shuffle`, `repeat`)
 

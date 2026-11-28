@@ -37,7 +37,15 @@ prima di lanciare la skill `release-packager`.
 - Le playlist algoritmiche ed editoriali di Spotify (This Is..., Radio, Daily Mix) non vengono servite alle app
   nuove e non compaiono nei risultati.
 
+### Aggiunto (Iterazione 3.2: URI artista e radio)
+- `play` accetta `spotify:artist:<id>`, `spotify:station:artist:<id>` e `spotify:station:track:<id>` (radio di un
+  artista o di un brano, verificate con un Soloist reale). Altri sottotipi `station:*`, `show` e i link web restano
+  rifiutati prima di qualunque connessione.
+- `spotic_build_station_uri()` in `uri_parser.h`: costruisce l'URI radio da un id Base62 o da un URI coerente
+  (per la futura TUI; nessun nuovo comando CLI).
+
 ### Modificato
+- Il messaggio di `play` per un URI non valido elenca anche `artist` e le forme radio.
 - Gli elementi `--json` delle tracce contengono anche `album` (stringa vuota fuori dai risultati di ricerca).
 - Il messaggio per `--addr`/`--port` fuori contesto elenca i sei comandi Soloist che li accettano.
 

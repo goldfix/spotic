@@ -95,7 +95,8 @@ static void spotic_print_usage(FILE *stream)
             "Usage: spotic [OPTIONS] <COMMAND> [ARG]\n"
             "\n"
             "Playback commands (need a running Soloist):\n"
-            "  play [URI]          Play a canonical Spotify URI (spotify:<type>:<id>),\n"
+            "  play [URI]          Play a canonical Spotify URI (track, album, playlist,\n"
+            "                      episode, artist, station:artist or station:track),\n"
             "                      or resume playback if no argument is provided.\n"
             "  stop                Pause playback (the Soloist daemon keeps running).\n"
             "  next                Skip to the next track.\n"
@@ -950,7 +951,8 @@ int main(int argc, char **argv)
     if (options.command == SPOTIC_CLI_PLAY && options.arg != NULL && spotic_validate_uri(options.arg) != 0) {
         fprintf(stderr,
                 "spotic: invalid Spotify URI '%s'\n"
-                "        expected canonical form: spotify:track|album|playlist|episode:<Base62 id>\n",
+                "        expected canonical form: spotify:track|album|playlist|episode|artist:<Base62 id>\n"
+                "        or radio station form:   spotify:station:artist|track:<Base62 id>\n",
                 options.arg);
         return SPOTIC_EXIT_USAGE;
     }

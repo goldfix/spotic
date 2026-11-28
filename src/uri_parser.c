@@ -10,8 +10,18 @@
 #define SPOTIC_URI_PREFIX "spotify:"
 #define SPOTIC_URI_PREFIX_LEN 8U
 
-static const char *const k_playable_types[] = {"track", "album", "playlist", "episode"};
+#define SPOTIC_STATION_PREFIX "spotify:station:"
+#define SPOTIC_STATION_PREFIX_LEN 16U
+
+/* What `play` accepts. "station:<seed>" is the two-segment type of a radio URI
+ * (spotify:station:<seed>:<id>): it is matched as a whole, never split further. */
+static const char *const k_playable_types[] = {"track",  "album",          "playlist",     "episode",
+                                               "artist", "station:artist", "station:track"};
 static const size_t k_playable_type_count = sizeof(k_playable_types) / sizeof(k_playable_types[0]);
+
+/* Seeds a station can be built from (the ones verified against a real Soloist). */
+static const char *const k_station_seed_types[] = {"artist", "track"};
+static const size_t k_station_seed_type_count = sizeof(k_station_seed_types) / sizeof(k_station_seed_types[0]);
 
 typedef struct {
     const char *type; /* Start of the type token inside the input string. */
@@ -30,9 +40,24 @@ static bool spotic_is_base62(char c)
            (uc >= (unsigned char)'a' && uc <= (unsigned char)'z');
 }
 
+static bool spotic_id_is_valid(const char *id, size_t id_len)
+{
+    size_t i;
+
+    if (id_len == 0U || id_len > SPOTIC_MAX_URI_ID_LEN) {
+        return false;
+    }
+    for (i = 0U; i < id_len; ++i) {
+        if (!spotic_is_base62(id[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /**
  * Splits `uri` into type and id without allocating, rejecting anything that
- * does not match the exact `spotify:<type>:<id>` shape.
+ * does not match the exact `spotify:<type>:<id>` shape (the type may hold one colon).
  */
 static int spotic_parse_uri(const char *uri, parsed_uri_t *out)
 {
@@ -52,11 +77,11 @@ static int spotic_parse_uri(const char *uri, parsed_uri_t *out)
     }
 
     cursor = uri + SPOTIC_URI_PREFIX_LEN;
-    separator = strchr(cursor, ':');
-    if (separator == NULL) {
-        return -1;
-    }
-    if (separator == cursor) {
+    /* The LAST colon starts the id, so `station:artist` stays together in the type. Any further
+     * colon (`track:a:b`, `station:artist:a:b`, `station::x`) lands in the type, where
+     * spotic_match_type() finds no match, or in the id, where Base62 validation fails. */
+    separator = strrchr(cursor, ':');
+    if (separator == NULL || separator == cursor) {
         return -1;
     }
 
@@ -64,7 +89,7 @@ static int spotic_parse_uri(const char *uri, parsed_uri_t *out)
     out->type_len = (size_t)(separator - cursor);
     out->id = separator + 1;
     out->id_len = total_len - (size_t)(out->id - uri);
-    if (out->id_len == 0U || out->id_len > SPOTIC_MAX_URI_ID_LEN) {
+    if (!spotic_id_is_valid(out->id, out->id_len)) {
         return -1;
     }
     return 0;
@@ -85,23 +110,20 @@ static const char *spotic_match_type(const parsed_uri_t *parsed)
     return NULL;
 }
 
-int spotic_validate_uri(const char *uri)
+const char *spotic_uri_type(const char *uri)
 {
     parsed_uri_t parsed;
-    size_t i;
 
     if (spotic_parse_uri(uri, &parsed) != 0) {
-        return -1;
+        return NULL;
     }
-    if (spotic_match_type(&parsed) == NULL) {
-        return -1;
-    }
-    for (i = 0U; i < parsed.id_len; ++i) {
-        if (!spotic_is_base62(parsed.id[i])) {
-            return -1;
-        }
-    }
-    return 0;
+    return spotic_match_type(&parsed);
+}
+
+/* One source of truth: validation is "has a type", so the two functions cannot diverge. */
+int spotic_validate_uri(const char *uri)
+{
+    return (spotic_uri_type(uri) != NULL) ? 0 : -1;
 }
 
 /* Entity types the Web API commands accept: the playable ones plus artists and shows. */
@@ -137,24 +159,47 @@ int spotic_extract_entity_id(const char *input, const char *expected_type, char 
         id = rest + type_len + 1U;
     }
     id_len = strlen(id);
-    if (id_len == 0U || id_len > SPOTIC_MAX_URI_ID_LEN || id_len >= out_cap) {
+    if (!spotic_id_is_valid(id, id_len) || id_len >= out_cap) {
         return -1;
-    }
-    for (i = 0U; i < id_len; ++i) {
-        if (!spotic_is_base62(id[i])) {
-            return -1;
-        }
     }
     memcpy(out_id, id, id_len + 1U);
     return 0;
 }
 
-const char *spotic_uri_type(const char *uri)
+int spotic_build_station_uri(const char *seed_type, const char *input, char *out_uri, size_t out_cap)
 {
-    parsed_uri_t parsed;
+    char id[SPOTIC_MAX_URI_ID_LEN + 1U];
+    size_t i;
+    size_t type_len;
+    size_t id_len;
+    size_t total_len;
+    bool seed_ok = false;
 
-    if (spotic_parse_uri(uri, &parsed) != 0) {
-        return NULL;
+    if (seed_type == NULL || input == NULL || out_uri == NULL || out_cap == 0U) {
+        return -1;
     }
-    return spotic_match_type(&parsed);
+    for (i = 0U; i < k_station_seed_type_count; ++i) {
+        if (strcmp(seed_type, k_station_seed_types[i]) == 0) {
+            seed_ok = true;
+            break;
+        }
+    }
+    if (!seed_ok || spotic_extract_entity_id(input, seed_type, id, sizeof(id)) != 0) {
+        return -1;
+    }
+
+    type_len = strlen(seed_type);
+    id_len = strlen(id);
+    total_len = SPOTIC_STATION_PREFIX_LEN + type_len + 1U + id_len;
+    /* Every check precedes the first write: a failure leaves `out_uri` untouched. */
+    if (total_len >= out_cap || total_len >= SPOTIC_MAX_URI_LEN) {
+        return -1;
+    }
+
+    memcpy(out_uri, SPOTIC_STATION_PREFIX, SPOTIC_STATION_PREFIX_LEN);
+    memcpy(out_uri + SPOTIC_STATION_PREFIX_LEN, seed_type, type_len);
+    out_uri[SPOTIC_STATION_PREFIX_LEN + type_len] = ':';
+    memcpy(out_uri + SPOTIC_STATION_PREFIX_LEN + type_len + 1U, id, id_len);
+    out_uri[total_len] = '\0';
+    return 0;
 }

@@ -97,13 +97,26 @@ async def test_play_canonical_uri() -> None:
     assert TRACK_URI in out
 
 
-@pytest.mark.parametrize("kind", ["track", "album", "playlist", "episode"])
+@pytest.mark.parametrize("kind", ["track", "album", "playlist", "episode", "artist"])
 async def test_play_every_playable_type(kind: str) -> None:
     uri = f"spotify:{kind}:37i9dQZF1DXcBWIGoYBM5M"
-    code, _out, err, server = await _with_mock("play", uri)
+    code, out, err, server = await _with_mock("play", uri)
 
     assert code == 0, err
     assert server.received == [{"type": "command", "command": "play", "uri": uri}]
+    assert f"playing {uri} ({kind})" in out
+
+
+@pytest.mark.parametrize("seed", ["artist", "track"])
+async def test_play_station_uri(seed: str) -> None:
+    """Radio URIs (spotify:station:<seed>:<id>) reach Soloist unchanged, labelled with their two-part type."""
+    uri = f"spotify:station:{seed}:4tZwfgrHOc3mvqYlEYSvVi"
+    code, out, err, server = await _with_mock("play", uri)
+
+    assert code == 0, err
+    assert server.received == [{"type": "command", "command": "play", "uri": uri}]
+    assert f"playing {uri} (station:{seed})" in out
+    assert server.protocol_errors == []
 
 
 async def test_play_resume_without_uri() -> None:
@@ -180,8 +193,16 @@ async def test_unauthenticated_soloist_exits_3_after_the_login_grace_period() ->
         "http://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
         'spotify:track:bad"uri',
         "spotify:track:bad\\uri",
-        "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF",
         "spotify:user:foo",
+        "spotify:show:4rOoJ6Egrf8K2IrywzwOMk",
+        "spotify:station:4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:station:album:4m2880jivSbbyEGAKfITCa",
+        "spotify:station:artist:",
+        'spotify:station:artist:bad"id',
+        "spotify:station:artist:a:b",
+        "spotify:station:track:" + "a" * 65,
+        "spotify:STATION:artist:4tZwfgrHOc3mvqYlEYSvVi",
+        "https://open.spotify.com/artist/4tZwfgrHOc3mvqYlEYSvVi",
         "spotify:track:",
         "spotify:track:abc:def",
         "spotify:track:" + "a" * 65,

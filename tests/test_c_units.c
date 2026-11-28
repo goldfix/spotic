@@ -63,6 +63,10 @@ static void test_uri_valid(void)
         "spotify:album:4aawyAB9vmqN3uQ7FjRGTy",
         "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M",
         "spotify:episode:512ojhOuo1ktJprKbVcKyQ",
+        "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:station:artist:4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:station:track:0DiWol3AO6WpXZgp0goxAV",
+        "spotify:station:artist:a",
         "spotify:track:a",
         "spotify:track:0",
         "spotify:track:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
@@ -76,6 +80,10 @@ static void test_uri_valid(void)
     CHECK_STR(spotic_uri_type(valid_uris[1]), "album");
     CHECK_STR(spotic_uri_type(valid_uris[2]), "playlist");
     CHECK_STR(spotic_uri_type(valid_uris[3]), "episode");
+    CHECK_STR(spotic_uri_type(valid_uris[4]), "artist");
+    CHECK_STR(spotic_uri_type(valid_uris[5]), "station:artist");
+    CHECK_STR(spotic_uri_type(valid_uris[6]), "station:track");
+    CHECK_STR(spotic_uri_type(valid_uris[7]), "station:artist");
 }
 
 static void test_uri_invalid(void)
@@ -87,9 +95,33 @@ static void test_uri_invalid(void)
         "spotify:track",
         "spotify:track:",
         "spotify::4cOdK2wGLETKBW3PvgPWqT",
-        "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF",
         "spotify:user:foo",
         "spotify:show:512ojhOuo1ktJprKbVcKyQ",
+        "spotify:station:4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:station:album:4m2880jivSbbyEGAKfITCa",
+        "spotify:station:playlist:37i9dQZF1DXcBWIGoYBM5M",
+        "spotify:station:episode:512ojhOuo1ktJprKbVcKyQ",
+        "spotify:station:show:4rOoJ6Egrf8K2IrywzwOMk",
+        "spotify:station:station:4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:station:artist",
+        "spotify:station:artist:",
+        "spotify:station:track:",
+        "spotify:station:",
+        "spotify:station::4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:station:artist:abc:def",
+        "spotify:station:artist:track:4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:artist:abc:def",
+        "spotify:artist:",
+        "spotify:STATION:artist:4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:station:ARTIST:4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:station:artist:abc\"def",
+        "spotify:station:artist:abc def",
+        "spotify:station:artist:abc\ndef",
+        "spotify:station:track:abc_def",
+        "spotify:station:track:abc-def",
+        "spotify:stationartist:4tZwfgrHOc3mvqYlEYSvVi",
+        "spotify:artist4tZwfgrHOc3mvqYlEYSvVi",
+        "https://open.spotify.com/artist/4tZwfgrHOc3mvqYlEYSvVi",
         "spotify:tracks:4cOdK2wGLETKBW3PvgPWqT",
         "spotify:Track:4cOdK2wGLETKBW3PvgPWqT",
         "spotify:trac:4cOdK2wGLETKBW3PvgPWqT",
@@ -124,6 +156,10 @@ static void test_uri_invalid(void)
     }
     CHECK(spotic_uri_type("spotify:track:") == NULL);
     CHECK(spotic_uri_type(NULL) == NULL);
+    /* validate and type share one parser: they agree on every rejected input. */
+    for (i = 0U; i < sizeof(invalid_uris) / sizeof(invalid_uris[0]); ++i) {
+        CHECK(spotic_uri_type(invalid_uris[i]) == NULL);
+    }
 }
 
 static void test_uri_length_limits(void)
@@ -149,6 +185,88 @@ static void test_uri_length_limits(void)
     CHECK(spotic_validate_uri(uri) != 0);
     uri[SPOTIC_MAX_URI_LEN + 8U] = '\0';
     CHECK(spotic_validate_uri(uri) != 0);
+
+    /* Radio URIs: the longest valid one is 23 + 64 = 87 bytes; 65 id characters are refused. */
+    {
+        const char station[] = "spotify:station:artist:";
+        const size_t station_len = sizeof(station) - 1U;
+
+        memcpy(uri, station, station_len);
+        memset(uri + station_len, 'a', SPOTIC_MAX_URI_ID_LEN);
+        uri[station_len + SPOTIC_MAX_URI_ID_LEN] = '\0';
+        CHECK(strlen(uri) == 87U && spotic_validate_uri(uri) == 0);
+        CHECK_STR(spotic_uri_type(uri), "station:artist");
+        uri[station_len + SPOTIC_MAX_URI_ID_LEN] = 'a';
+        uri[station_len + SPOTIC_MAX_URI_ID_LEN + 1U] = '\0';
+        CHECK(spotic_validate_uri(uri) != 0 && spotic_uri_type(uri) == NULL);
+    }
+}
+
+static void test_build_station_uri(void)
+{
+    static const char artist_station[] = "spotify:station:artist:4tZwfgrHOc3mvqYlEYSvVi";
+    static const char track_station[] = "spotify:station:track:0DiWol3AO6WpXZgp0goxAV";
+    char buf[SPOTIC_MAX_URI_LEN];
+    char exact[sizeof(artist_station)];
+    char tiny[sizeof(artist_station) - 1U];
+    char long_input[SPOTIC_MAX_URI_LEN + 8U];
+    static const char *const bad_seeds[] = {"album", "playlist", "episode", "show", "station", "", "ARTIST", "artist:", NULL};
+    static const char *const bad_inputs[] = {NULL,
+                                              "",
+                                              "abc:def",
+                                              "abc\"def",
+                                              "a b",
+                                              "../me",
+                                              "https://open.spotify.com/artist/4tZwfgrHOc3mvqYlEYSvVi",
+                                              "spotify:track:0DiWol3AO6WpXZgp0goxAV",
+                                              "spotify:artist:",
+                                              "spotify:artist:abc:def",
+                                              "spotify:station:artist:4tZwfgrHOc3mvqYlEYSvVi",
+                                              "SPOTIFY:artist:4tZwfgrHOc3mvqYlEYSvVi"};
+    size_t i;
+
+    /* Bare ids and matching URIs give the same canonical, playable station URI. */
+    CHECK(spotic_build_station_uri("artist", "4tZwfgrHOc3mvqYlEYSvVi", buf, sizeof(buf)) == 0);
+    CHECK_STR(buf, artist_station);
+    CHECK(spotic_validate_uri(buf) == 0);
+    CHECK(spotic_build_station_uri("artist", "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi", buf, sizeof(buf)) == 0);
+    CHECK_STR(buf, artist_station);
+    CHECK(spotic_build_station_uri("track", "0DiWol3AO6WpXZgp0goxAV", buf, sizeof(buf)) == 0);
+    CHECK_STR(buf, track_station);
+    CHECK_STR(spotic_uri_type(buf), "station:track");
+    CHECK(spotic_build_station_uri("track", "spotify:track:0DiWol3AO6WpXZgp0goxAV", buf, sizeof(buf)) == 0);
+    CHECK_STR(buf, track_station);
+
+    /* Exact capacity (string + NUL) works, one byte less does not. */
+    CHECK(spotic_build_station_uri("artist", "4tZwfgrHOc3mvqYlEYSvVi", exact, sizeof(exact)) == 0);
+    CHECK_STR(exact, artist_station);
+    memset(tiny, 'S', sizeof(tiny));
+    CHECK(spotic_build_station_uri("artist", "4tZwfgrHOc3mvqYlEYSvVi", tiny, sizeof(tiny)) == -1);
+    CHECK(tiny[0] == 'S' && tiny[sizeof(tiny) - 1U] == 'S');  /* not even partially written */
+
+    /* Failures leave the destination untouched. */
+    for (i = 0U; i < sizeof(bad_seeds) / sizeof(bad_seeds[0]); ++i) {
+        (void)snprintf(buf, sizeof(buf), "%s", "keep");
+        CHECK(spotic_build_station_uri(bad_seeds[i], "4tZwfgrHOc3mvqYlEYSvVi", buf, sizeof(buf)) == -1);
+        CHECK_STR(buf, "keep");
+    }
+    for (i = 0U; i < sizeof(bad_inputs) / sizeof(bad_inputs[0]); ++i) {
+        (void)snprintf(buf, sizeof(buf), "%s", "keep");
+        CHECK(spotic_build_station_uri("artist", bad_inputs[i], buf, sizeof(buf)) == -1);
+        CHECK_STR(buf, "keep");
+    }
+    (void)snprintf(buf, sizeof(buf), "%s", "keep");
+    CHECK(spotic_build_station_uri("track", "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi", buf, sizeof(buf)) == -1);
+    CHECK_STR(buf, "keep");
+    memset(long_input, 'a', sizeof(long_input));
+    long_input[SPOTIC_MAX_URI_ID_LEN + 1U] = '\0';  /* 65 characters */
+    CHECK(spotic_build_station_uri("artist", long_input, buf, sizeof(buf)) == -1);
+    CHECK_STR(buf, "keep");
+    long_input[SPOTIC_MAX_URI_ID_LEN] = '\0';  /* 64 characters: the longest id, 87-byte result */
+    CHECK(spotic_build_station_uri("artist", long_input, buf, sizeof(buf)) == 0);
+    CHECK(strlen(buf) == 87U && spotic_validate_uri(buf) == 0);
+    CHECK(spotic_build_station_uri("artist", "4tZwfgrHOc3mvqYlEYSvVi", buf, 0U) == -1);
+    CHECK(spotic_build_station_uri("artist", "4tZwfgrHOc3mvqYlEYSvVi", NULL, sizeof(buf)) == -1);
 }
 
 /* ---------------------------------------------------------- Soloist JSON */
@@ -1604,9 +1722,12 @@ static void test_extract_entity_id(void)
     CHECK(spotic_extract_entity_id("abc", "album", NULL, sizeof(out)) == -1);
     CHECK(spotic_extract_entity_id("abc", "album", out, 0U) == -1);
 
-    /* Playback validation is unchanged: artists and shows are still not playable here. */
-    CHECK(spotic_validate_uri("spotify:artist:0OdUWJ0sBjDrqHygGUXeCF") == -1);
+    /* Playback validation and entity ids are separate: artists are playable now, shows are not, and a
+     * station URI is never a Web API entity (drill-downs must keep refusing it). */
+    CHECK(spotic_validate_uri("spotify:artist:0OdUWJ0sBjDrqHygGUXeCF") == 0);
     CHECK(spotic_validate_uri("spotify:show:38bS44xjbVVZ3No3ByF1dJ") == -1);
+    CHECK(spotic_extract_entity_id("spotify:station:artist:4tZwfgrHOc3mvqYlEYSvVi", "artist", out, sizeof(out)) == -1);
+    CHECK(spotic_extract_entity_id("spotify:station:track:0DiWol3AO6WpXZgp0goxAV", "track", out, sizeof(out)) == -1);
 }
 
 /* ------------------------------------- Iteration 3: loopback server, atomic file */
@@ -2933,6 +3054,15 @@ static void test_spotify_parse_tracks_items_episodes(void)
     CHECK(entries.items != NULL && strcmp(entries.items[0].id, SAMPLE_TRACK_ID) == 0);
     spotify_playlist_item_page_free(&entries);
 
+    /* The fallback keeps any playable URI, radio ones included; the id is always the last segment. */
+    CHECK(spotify_parse_playlist_items_json(LIT("{\"total\":1,\"items\":[{\"item\":{\"type\":\"chapter\","
+                                                  "\"uri\":\"spotify:station:artist:" SAMPLE_TRACK_ID "\",\"name\":\"Radio\"}}]}"),
+                                             0U, 20U, &entries, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(entries.info.count == 1U && entries.items != NULL);
+    CHECK(entries.items != NULL && strcmp(entries.items[0].id, SAMPLE_TRACK_ID) == 0);
+    CHECK(entries.items != NULL && strcmp(entries.items[0].uri, "spotify:station:artist:" SAMPLE_TRACK_ID) == 0);
+    spotify_playlist_item_page_free(&entries);
+
     /* Items with a bad id are dropped, not fatal. */
     CHECK(spotify_parse_playlist_items_json(LIT("{\"total\":2,\"items\":[{\"item\":{\"type\":\"track\",\"id\":\"../x\",\"name\":\"bad\"}},"
                                                   "{\"item\":{\"type\":\"episode\",\"uri\":\"spotify:track:" SAMPLE_TRACK_ID "\"}}]}"),
@@ -3437,6 +3567,7 @@ int main(int argc, char **argv)
     test_uri_valid();
     test_uri_invalid();
     test_uri_length_limits();
+    test_build_station_uri();
 
     test_command_json_play_with_uri();
     test_command_json_play_resume();

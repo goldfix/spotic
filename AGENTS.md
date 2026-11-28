@@ -12,7 +12,8 @@ This document defines the architecture, coding standards, compiler flags, securi
 2. **Phase 2 — Soloist Lifecycle & Provisioning (Completed for Iteration 2):** `spotic` downloads and installs the official Soloist binary (`soloist-download`), configures the API key through `soloist setup-api-key` over stdin (`soloist-key`), and manages the daemon (`soloist-start`, `soloist-stop`, `soloist-status`) or a supervised foreground session (`run`). The iteration specs are closed and no longer kept in `tmp/`: `MEMORY.md` and `README.md` record the implemented behaviour and its deviations.
 3. **Phase 3 — Spotify Web API & Library Navigation (Iteration 3):** OAuth 2.0 PKCE login (`auth-login`, `auth-status`, `auth-logout`, bring-your-own client id) and read-only browsing of the user's library (`albums`, `playlists`, `artists`, `shows` and the drill-downs `album-tracks`, `playlist-items`, `artist-albums`, `show-episodes`) over HTTPS (libcurl), as text tables or `--json`. The plane is independent from Soloist and meets playback only at the canonical Spotify URI. The spec lives in `tmp/` while the iteration is open; `MEMORY.md` and `README.md` record the implemented behaviour and its deviations.
 4. **Iteration 3.1 — Playback controls & Search (no spec file; tracked here and in `MEMORY.md`):** `next`, `prev`, `shuffle on|off`, `repeat off|context|track` through Soloist's `skip_next`, `skip_prev`, `set_shuffle` and the two `set_repeat_*` commands (no toggle: the value is required and never read from the state), and `search "<query>"` (`GET /v1/search`: six types, `--type`, `--limit` 1-10 per type, `--offset` 0-1000, text or `--json`). The query is a single quoted argument (the CLI parser was deliberately left unchanged).
-5. **Phase 5 — Full TUI (Target):** Interactive terminal user interface featuring track search, play/pause, next/previous, track metadata (title, artist, duration, progress bar), short artist biography, shuffle, and repeat.
+5. **Iteration 3.2 — Artist & radio URIs (Completed, verified live by the user; spec removed from `tmp/` when closed):** `play` also accepts `spotify:artist:<id>`, `spotify:station:artist:<id>` and `spotify:station:track:<id>` (verified against a real Soloist); the pure helper `spotic_build_station_uri()` prepares radio URIs for the future TUI. No new CLI command, no web links, no other `station:*` seeds until verified live.
+6. **Phase 5 — Full TUI (Target):** Interactive terminal user interface featuring track search, play/pause, next/previous, track metadata (title, artist, duration, progress bar), short artist biography, shuffle, and repeat.
 
 ### Target Platforms
 
@@ -58,7 +59,7 @@ spotic/
 │   ├── endpoint.h / endpoint.c   # ws.addr / ws.port parsing and validation
 │   ├── soloist_install.h / soloist_install.c  # binary check, download, API key
 │   ├── soloist_proc.h / soloist_proc.c        # daemon start/stop/status, supervised run
-│   ├── uri_parser.h / uri_parser.c   # playable URIs and spotic_extract_entity_id() for the Web API ids
+│   ├── uri_parser.h / uri_parser.c   # playable URIs (incl. artist and station), spotic_build_station_uri(), spotic_extract_entity_id() for the Web API ids
 │   ├── ws_client.h / ws_client.c
 │   ├── soloist_proto.h / soloist_proto.c   # Soloist commands (play, pause, skip, shuffle, repeat) and events
 │   ├── crypto_util.h / crypto_util.c   # SHA-256, Base64URL, percent-encoding, constant-time compare
@@ -258,7 +259,7 @@ In `CMakeLists.txt` sanitizer and hardening flags are attached **per target** (`
 ### Network Security and Input Validation
 
 1. **Untrusted Input:** Treat all CLI arguments, environment variables, and incoming WebSocket/JSON messages as untrusted.
-2. **Strict Spotify URI Validation:** Before building JSON payloads for Soloist, strictly validate track identifiers (e.g., allow only Base62 alphanumeric characters for the track ID in `spotify:track:<id>` or `https://open.spotify.com/track/<id>`) to prevent JSON injection.
+2. **Strict Spotify URI Validation:** Before building JSON payloads for Soloist, strictly validate track identifiers (e.g., allow only Base62 alphanumeric characters for the track ID in `spotify:track:<id>` or `https://open.spotify.com/track/<id>`) to prevent JSON injection. `spotic_uri_type()` is the single source of truth (`spotic_validate_uri()` only checks that it returns a type); the parser splits at the LAST colon so `station:artist` stays one type token and any extra colon is rejected. `spotify:station:*` is a playable URI but never a Web API entity: `spotic_extract_entity_id()` keeps refusing it.
 3. **Socket Limits and Timeouts:** Always configure send and receive timeouts (`SO_RCVTIMEO`, `SO_SNDTIMEO`) and enforce a strict maximum frame size for incoming WebSocket payloads to prevent DoS or memory exhaustion.
 
 ## 7. Operational Workflow for AI Agents
