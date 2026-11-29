@@ -13,6 +13,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 /** Capacity of soloist_auth_state_t::device_name, including the terminator. */
 #define SOLOIST_DEVICE_NAME_CAP 128U
@@ -25,6 +26,16 @@
 
 /** Capacity of soloist_event_t::playback_status, including the terminator. */
 #define SOLOIST_STATUS_CAP 16U
+
+/** Capacities of the text fields of soloist_playback_t (UTF-8, including the terminator). */
+#define SOLOIST_URI_CAP 128U
+#define SOLOIST_TITLE_CAP 256U
+#define SOLOIST_ARTIST_CAP 256U
+#define SOLOIST_ALBUM_CAP 256U
+#define SOLOIST_CONTEXT_NAME_CAP 256U
+
+/** Position anchors older than this (server clock vs. local clock) are not corrected for latency. */
+#define SOLOIST_POSITION_MAX_LAG_MS 10000U
 
 /** Maximum number of unrelated events tolerated while awaiting a reply. */
 #define SOLOIST_MAX_PENDING_EVENTS 64U
@@ -67,7 +78,8 @@ typedef enum {
     SOLOIST_OK = 0,
     SOLOIST_ERR_IO = -1,       /**< Socket error, timeout or premature close. */
     SOLOIST_ERR_PROTOCOL = -2, /**< Malformed JSON or unexpected message flow. */
-    SOLOIST_ERR_SERVER = -3    /**< Soloist answered with an `error` event. */
+    SOLOIST_ERR_SERVER = -3,   /**< Soloist answered with an `error` event. */
+    SOLOIST_IDLE = 1           /**< soloist_poll_event(): nothing arrived within the timeout. */
 } soloist_status_t;
 
 /** State reported by Soloist's initial `auth_state` event. */
@@ -80,12 +92,49 @@ typedef struct {
 /** Classification of a single server event (see soloist_parse_event()). */
 typedef enum {
     SOLOIST_EVENT_INVALID = 0,   /**< Not a JSON object with a string `type`, or a malformed known event. */
-    SOLOIST_EVENT_OTHER,         /**< Well-formed event that spotic does not act on (track_changed, ...). */
+    SOLOIST_EVENT_OTHER,         /**< Well-formed event that spotic does not act on (queue_changed, ...). */
     SOLOIST_EVENT_AUTH_STATE,    /**< `auth_state`; see soloist_event_t::auth. */
     SOLOIST_EVENT_COMMAND_RESULT,/**< `command_result`; see soloist_event_t::command. */
     SOLOIST_EVENT_ERROR,         /**< `error`; see soloist_event_t::message. */
-    SOLOIST_EVENT_PLAYBACK_STATE /**< `playback_state`; see soloist_event_t::playback_status. */
+    SOLOIST_EVENT_PLAYBACK_STATE,   /**< `playback_state` (full snapshot); see soloist_event_t::playback. */
+    SOLOIST_EVENT_PLAYBACK_CHANGED, /**< `playback_changed`: `status` only. */
+    SOLOIST_EVENT_TRACK_CHANGED,    /**< `track_changed`: the new `item` (metadata, duration). */
+    SOLOIST_EVENT_POSITION_SYNC,    /**< `position_sync`: a new position anchor and speed. */
+    SOLOIST_EVENT_OPTIONS_CHANGED,  /**< `options_changed`: shuffle and repeat. */
+    SOLOIST_EVENT_CONTEXT_CHANGED,  /**< `context_changed`: album/playlist/artist/station playing. */
+    SOLOIST_EVENT_VOLUME_CHANGED    /**< `volume_changed`: volume 0..100. */
 } soloist_event_kind_t;
+
+/** Complete playback state accumulated from Soloist events (see soloist_playback_apply_event()). */
+typedef struct {
+    char status[SOLOIST_STATUS_CAP];     /**< "idle", "playing", "paused", "buffering", empty if unknown. */
+    bool has_track;                      /**< true when a track/episode is loaded. */
+    char track_uri[SOLOIST_URI_CAP];
+    char title[SOLOIST_TITLE_CAP];
+    char artist[SOLOIST_ARTIST_CAP];     /**< Creators joined with ", " (the show for an episode without any). */
+    char album[SOLOIST_ALBUM_CAP];       /**< Parent entity: the album, or the show of an episode. */
+    char context_uri[SOLOIST_URI_CAP];   /**< Album/playlist/artist/station being played, empty if unknown. */
+    char context_name[SOLOIST_CONTEXT_NAME_CAP];
+    uint32_t duration_ms;                /**< Length of the item, 0 when unknown. */
+    bool has_position;                   /**< A position anchor was received. */
+    uint32_t position_ms;                /**< Position at `position_updated_ms`. */
+    uint32_t speed_milli;                /**< Position speed x1000 (1000 = real time, 0 = not advancing). */
+    uint64_t position_updated_ms;        /**< Local monotonic clock (platform_now_ms()) of the anchor. */
+    bool has_options;                    /**< shuffle and/or repeat were received. */
+    bool shuffle;
+    soloist_repeat_t repeat;
+    bool has_volume;
+    uint8_t volume;                      /**< 0..100. */
+} soloist_playback_t;
+
+/** Bits of soloist_event_t::fields: which parts of `playback` the event actually carried. */
+#define SOLOIST_FIELD_STATUS 0x01U   /**< `playback.status`. */
+#define SOLOIST_FIELD_ITEM 0x02U     /**< The `item` entity (empty entity: no track loaded). */
+#define SOLOIST_FIELD_CONTEXT 0x04U  /**< `playback.context_uri` / `context_name`. */
+#define SOLOIST_FIELD_POSITION 0x08U /**< position_ms, speed_milli and position_timestamp_ms. */
+#define SOLOIST_FIELD_SHUFFLE 0x10U
+#define SOLOIST_FIELD_REPEAT 0x20U
+#define SOLOIST_FIELD_VOLUME 0x40U
 
 /** Parsed view of one server event. Only the field matching `kind` is meaningful. */
 typedef struct {
@@ -94,6 +143,9 @@ typedef struct {
     char command[SOLOIST_COMMAND_NAME_CAP];
     char message[SOLOIST_MESSAGE_CAP];
     char playback_status[SOLOIST_STATUS_CAP]; /**< idle/playing/paused/buffering, empty when absent. */
+    uint32_t fields;                          /**< SOLOIST_FIELD_* present in `playback` (playback events). */
+    soloist_playback_t playback;              /**< Only the parts flagged in `fields` are meaningful. */
+    uint64_t position_timestamp_ms;           /**< Server Unix time (ms) of the position anchor, 0 if absent. */
 } soloist_event_t;
 
 /**
@@ -110,6 +162,41 @@ typedef struct {
  * @return The event kind (also stored in `out->kind`).
  */
 soloist_event_kind_t soloist_parse_event(const char *json, size_t len, soloist_event_t *out);
+
+/**
+ * @brief Merges a parsed event into the accumulated playback state.
+ *
+ * Pure: no I/O, no clock reads. Only the parts the event carried (soloist_event_t::fields) change:
+ * `position_sync` never touches title, artist or options; `playback_changed` only sets the status
+ * (the position is first frozen at its current interpolated value so it does not jump);
+ * `track_changed` replaces the item and restarts the position at 0 (an empty item clears it);
+ * `options_changed`, `context_changed` and `volume_changed` set their own fields. A full
+ * `playback_state` also clears the item and the context when it does not carry them.
+ * A position anchor is corrected for transport latency when the server timestamp is sane
+ * (not in the future, at most SOLOIST_POSITION_MAX_LAG_MS old).
+ * Events that do not describe playback (auth_state, command_result, ...) change nothing.
+ *
+ * @param state Accumulated state, updated in place.
+ * @param event Event produced by soloist_parse_event().
+ * @param now_ms Local monotonic time (platform_now_ms()), stored as the position anchor time.
+ * @param unix_now_ms Local wall-clock time in ms since the Unix epoch (platform_unix_time_ms()),
+ *                    used only to correct the latency of a position anchor; 0 disables the correction.
+ * @return true when at least one observable field changed (the anchor time alone does not count).
+ */
+bool soloist_playback_apply_event(soloist_playback_t *state, const soloist_event_t *event, uint64_t now_ms,
+                                  uint64_t unix_now_ms);
+
+/**
+ * @brief Estimates the current position in ms.
+ *
+ * Advances from the last anchor only while the status is "playing" and the speed is above 0
+ * (buffering and pause freeze it), and never exceeds `duration_ms` when that is known.
+ * Returns 0 when no position anchor was ever received.
+ *
+ * @param state Accumulated state.
+ * @param now_ms Local monotonic time (platform_now_ms()).
+ */
+uint32_t soloist_playback_position_at(const soloist_playback_t *state, uint64_t now_ms);
 
 /**
  * @brief Serializes a Soloist command into a heap-allocated JSON string.
@@ -264,5 +351,38 @@ int soloist_execute_toggle(spotic_ws_t *ws, soloist_cmd_type_t cmd, bool enabled
  * @return As soloist_execute_command(); SOLOIST_ERR_PROTOCOL for an invalid `mode`.
  */
 int soloist_set_repeat(spotic_ws_t *ws, soloist_repeat_t mode, char *err_buf, size_t err_cap);
+
+/**
+ * @brief Sends a command without waiting for its `command_result` (persistent sessions).
+ *
+ * The acknowledgement, or an `error`, will arrive later through soloist_poll_event().
+ * Same builder rules as soloist_build_command_json().
+ *
+ * @param ws Connected and authenticated WebSocket session.
+ * @param cmd Command without parameters (not a SOLOIST_CMD_SET_*).
+ * @param canonical_uri Optional validated canonical URI for SOLOIST_CMD_PLAY.
+ * @return SOLOIST_OK, SOLOIST_ERR_IO on a send failure, SOLOIST_ERR_PROTOCOL for an invalid command.
+ */
+int soloist_send_command(spotic_ws_t *ws, soloist_cmd_type_t cmd, const char *canonical_uri);
+
+/**
+ * @brief Sends a SOLOIST_CMD_SET_* command without waiting for its `command_result`.
+ * @return As soloist_send_command().
+ */
+int soloist_send_toggle(spotic_ws_t *ws, soloist_cmd_type_t cmd, bool enabled);
+
+/**
+ * @brief Waits up to `timeout_ms` for the next event of a persistent session.
+ *
+ * Wraps ws_recv_text_timeout(): keep-alives and timeouts return SOLOIST_IDLE. A malformed frame is
+ * reported as an event of kind SOLOIST_EVENT_INVALID (not an error).
+ *
+ * @param ws Connected WebSocket session.
+ * @param timeout_ms Maximum wait for a frame to start.
+ * @param event Output, zeroed on every outcome other than SOLOIST_OK.
+ * @return SOLOIST_OK (`event` filled), SOLOIST_IDLE (nothing yet), SOLOIST_ERR_IO on a socket
+ *         failure or a server Close (the session must be closed and reopened).
+ */
+int soloist_poll_event(spotic_ws_t *ws, uint32_t timeout_ms, soloist_event_t *event);
 
 #endif /* SPOTIC_SOLOIST_PROTO_H */

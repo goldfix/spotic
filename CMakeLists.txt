@@ -30,6 +30,9 @@ option(SPOTIC_ENABLE_SANITIZERS "Enable ASan/UBSan (GCC/Clang only)" ${SPOTIC_EN
 set(SPOTIC_CORE_SOURCES
     src/platform.c
     src/platform_proc.c
+    src/platform_thread.c
+    src/platform_tui.c
+    src/tui_screen.c
     src/crypto_util.c
     src/http_client.c
     src/spotify_common.c
@@ -129,6 +132,11 @@ target_compile_definitions(spotic_core PRIVATE SPOTIC_BUILD_VERSION="${PROJECT_V
 if(WIN32)
     # Winsock2 for sockets, BCrypt for the CSPRNG used by the WS handshake.
     target_link_libraries(spotic_core PUBLIC ws2_32 bcrypt shell32)
+else()
+    # platform_thread.c uses pthreads (an empty target on macOS, -pthread on Linux/Termux).
+    set(THREADS_PREFER_PTHREAD_FLAG ON)
+    find_package(Threads REQUIRED)
+    target_link_libraries(spotic_core PUBLIC Threads::Threads)
 endif()
 
 add_executable(spotic src/main.c)

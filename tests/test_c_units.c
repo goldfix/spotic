@@ -841,6 +841,8 @@ static const char *g_self_path = NULL; /* argv[0]: the tests re-run this binary 
 
 /* Child modes: this very executable doubles as a portable helper program, so the
  * process tests need neither a shell nor any external tool. */
+static int tui_child_main(const char *mode);
+
 static int child_main(int argc, char **argv)
 {
     char line[128];
@@ -876,6 +878,13 @@ static int child_main(int argc, char **argv)
             printf("[%s]", argv[i]);
         }
         return 0;
+    }
+    {
+        const int rc = tui_child_main(argv[1]);
+
+        if (rc >= 0) {
+            return rc;
+        }
     }
     return 99;
 }
@@ -3555,6 +3564,1640 @@ static void test_spotify_search_arguments(void)
     spotify_credentials_wipe(&creds);
 }
 
+/* ===================================================================== */
+/* Iteration 4.1: Soloist live events, threads, terminal layer, renderer  */
+/* ===================================================================== */
+
+#include "platform_thread.h"
+#include "platform_tui.h"
+#include "tui_screen.h"
+
+static bool is_valid_utf8(const char *text)
+{
+    const uint8_t *p = (const uint8_t *)text;
+    size_t left = strlen(text);
+
+    while (left > 0U) {
+        uint32_t cp = 0U;
+        const int used = platform_utf8_decode(p, left, &cp);
+
+        if (used <= 0) {
+            return false;
+        }
+        p += used;
+        left -= (size_t)used;
+    }
+    return true;
+}
+
+/* ------------------------------------------------ platform primitives */
+
+static void test_utf8_codec(void)
+{
+    static const uint32_t samples[] = {0x24U, 0x7FU, 0x80U, 0xA2U, 0x7FFU, 0x800U, 0x20ACU, 0xFFFFU, 0x10000U, 0x10348U, 0x10FFFFU};
+    char enc[4];
+    uint32_t cp = 0U;
+    size_t i;
+
+    for (i = 0U; i < sizeof(samples) / sizeof(samples[0]); ++i) {
+        const size_t n = platform_utf8_encode(samples[i], enc);
+
+        CHECK(n >= 1U && n <= 4U);
+        CHECK(platform_utf8_decode((const uint8_t *)enc, n, &cp) == (int)n && cp == samples[i]);
+        /* every strict prefix is "incomplete", never an error */
+        if (n > 1U) {
+            CHECK(platform_utf8_decode((const uint8_t *)enc, n - 1U, &cp) == 0);
+        }
+    }
+    CHECK(platform_utf8_encode(0xD800U, enc) == 0U);
+    CHECK(platform_utf8_encode(0xDFFFU, enc) == 0U);
+    CHECK(platform_utf8_encode(0x110000U, enc) == 0U);
+
+    /* Strictness: stray continuation, overlong forms, surrogates, beyond U+10FFFF, bad lead bytes. */
+    CHECK(platform_utf8_decode((const uint8_t *)"\x80", 1U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xC0\x80", 2U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xC1\xBF", 2U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xE0\x80\x80", 3U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xE0\x9F\xBF", 3U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xED\xA0\x80", 3U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xF0\x8F\xBF\xBF", 4U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xF4\x90\x80\x80", 4U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xF5\x80\x80\x80", 4U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xFF", 1U, &cp) == -1);
+    CHECK(platform_utf8_decode((const uint8_t *)"\xE3\x41\x80", 3U, &cp) == -1); /* broken continuation */
+    CHECK(platform_utf8_decode((const uint8_t *)"\xE0\x80", 2U, &cp) == -1);     /* invalid already at byte 2 */
+    CHECK(platform_utf8_decode(NULL, 1U, &cp) == 0);
+    CHECK(platform_utf8_decode((const uint8_t *)"a", 0U, &cp) == 0);
+    CHECK(platform_utf8_decode((const uint8_t *)"a", 1U, NULL) == 0);
+}
+
+static void test_unix_time_ms(void)
+{
+    const uint64_t ms = platform_unix_time_ms();
+    const int64_t s = platform_unix_time_s();
+
+    CHECK(ms > 1700000000000ULL); /* after Nov 2023 */
+    CHECK(s > 0 && (uint64_t)s * 1000U <= ms + 2000U && ms <= (uint64_t)s * 1000U + 3000U);
+}
+
+typedef struct {
+    platform_mutex_t mutex;
+    platform_cond_t cond;
+    unsigned counter;
+    bool flag;
+    bool woken;
+    uint64_t woke_at;
+} thread_shared_t;
+
+static void thread_count_worker(void *arg)
+{
+    thread_shared_t *shared = (thread_shared_t *)arg;
+    unsigned i;
+
+    for (i = 0U; i < 5000U; ++i) {
+        platform_mutex_lock(&shared->mutex);
+        ++shared->counter;
+        platform_mutex_unlock(&shared->mutex);
+    }
+}
+
+static void thread_wait_worker(void *arg)
+{
+    thread_shared_t *shared = (thread_shared_t *)arg;
+    const uint64_t deadline = platform_now_ms() + 5000U;
+
+    platform_mutex_lock(&shared->mutex);
+    while (!shared->flag && platform_now_ms() < deadline) {
+        (void)platform_cond_wait_ms(&shared->cond, &shared->mutex, 100U);
+    }
+    shared->woken = shared->flag;
+    shared->woke_at = platform_now_ms();
+    platform_mutex_unlock(&shared->mutex);
+}
+
+static void test_platform_thread(void)
+{
+    thread_shared_t shared;
+    platform_thread_t a;
+    platform_thread_t b;
+    uint64_t started;
+    uint64_t signalled;
+    int rc = 0;
+    int attempt;
+
+    memset(&shared, 0, sizeof(shared));
+    CHECK(platform_mutex_init(&shared.mutex) == 0);
+    CHECK(platform_cond_init(&shared.cond) == 0);
+
+    /* Two workers, one counter protected by the mutex: no update is lost. */
+    CHECK(platform_thread_create(&a, thread_count_worker, &shared) == 0);
+    CHECK(platform_thread_create(&b, thread_count_worker, &shared) == 0);
+    CHECK(platform_thread_join(&a) == 0);
+    CHECK(platform_thread_join(&b) == 0);
+    CHECK(shared.counter == 10000U);
+    CHECK(platform_thread_join(&a) == -1); /* already joined */
+
+    /* A timed wait nobody signals ends with 1 after about the requested time. */
+    started = platform_now_ms();
+    platform_mutex_lock(&shared.mutex);
+    for (attempt = 0; attempt < 5 && rc == 0; ++attempt) { /* a spurious wake-up returns 0: wait again */
+        rc = platform_cond_wait_ms(&shared.cond, &shared.mutex, 120U);
+    }
+    platform_mutex_unlock(&shared.mutex);
+    CHECK(rc == 1);
+    CHECK(platform_now_ms() - started >= 100U);
+
+    /* A waiter is woken by the signal long before its own timeout. */
+    shared.flag = false;
+    shared.woken = false;
+    CHECK(platform_thread_create(&a, thread_wait_worker, &shared) == 0);
+    platform_sleep_ms(80U);
+    signalled = platform_now_ms();
+    platform_mutex_lock(&shared.mutex);
+    shared.flag = true;
+    platform_cond_broadcast(&shared.cond);
+    platform_mutex_unlock(&shared.mutex);
+    CHECK(platform_thread_join(&a) == 0);
+    CHECK(shared.woken);
+    CHECK(shared.woke_at >= signalled && shared.woke_at - signalled < 2000U);
+
+    /* Bad arguments. */
+    CHECK(platform_thread_create(NULL, thread_count_worker, &shared) == -1);
+    CHECK(platform_thread_create(&a, NULL, &shared) == -1);
+    CHECK(platform_thread_join(&a) == -1);
+    CHECK(platform_thread_join(NULL) == -1);
+    CHECK(platform_mutex_init(NULL) == -1);
+    CHECK(platform_cond_init(NULL) == -1);
+    CHECK(platform_cond_wait_ms(NULL, &shared.mutex, 1U) == -1);
+    CHECK(platform_cond_wait_ms(&shared.cond, NULL, 1U) == -1);
+    platform_mutex_destroy(NULL);
+    platform_cond_destroy(NULL);
+
+    platform_cond_destroy(&shared.cond);
+    platform_mutex_destroy(&shared.mutex);
+}
+
+/* Two connected loopback sockets (`client` and the accepted `server` side). */
+static bool open_loopback_pair(spotic_socket_t *listener, spotic_socket_t *client, spotic_socket_t *server,
+                               uint32_t client_timeout_ms, uint16_t *out_port)
+{
+    uint16_t port = 0U;
+    uint16_t candidate;
+
+    *listener = SPOTIC_INVALID_SOCKET;
+    *client = SPOTIC_INVALID_SOCKET;
+    *server = SPOTIC_INVALID_SOCKET;
+    for (candidate = 47300U; candidate < 47360U && port == 0U; ++candidate) {
+        if (platform_tcp_listen_loopback(candidate, listener) == 0) {
+            port = candidate;
+        }
+    }
+    if (port == 0U) {
+        return false;
+    }
+    if (out_port != NULL) {
+        *out_port = port;
+    }
+    if (platform_tcp_connect("127.0.0.1", port, client_timeout_ms, client) != 0) {
+        platform_tcp_close(listener);
+        return false;
+    }
+    if (platform_tcp_accept(*listener, 2000U, 3000U, server) != 0) {
+        platform_tcp_close(client);
+        platform_tcp_close(listener);
+        return false;
+    }
+    return true;
+}
+
+static void test_tcp_wait_readable(void)
+{
+    spotic_socket_t listener;
+    spotic_socket_t client;
+    spotic_socket_t server;
+    uint8_t buf[8];
+    uint64_t started;
+
+    CHECK(platform_net_init() == 0);
+    CHECK(platform_tcp_wait_readable(SPOTIC_INVALID_SOCKET, 10U) == -1);
+    if (!open_loopback_pair(&listener, &client, &server, 2000U, NULL)) {
+        CHECK(false);
+        platform_net_cleanup();
+        return;
+    }
+
+    started = platform_now_ms();
+    CHECK(platform_tcp_wait_readable(client, 120U) == 0); /* nothing yet: times out */
+    CHECK(platform_now_ms() - started >= 80U);
+    CHECK(platform_tcp_wait_readable(client, 0U) == 0);
+
+    CHECK(platform_tcp_send_all(server, (const uint8_t *)"x", 1U) == 0);
+    CHECK(platform_tcp_wait_readable(client, 2000U) == 1);
+    CHECK(platform_tcp_recv_exact(client, buf, 1U) == 0);
+    CHECK(platform_tcp_wait_readable(client, 0U) == 0); /* consumed */
+
+    platform_tcp_close(&server);                          /* EOF counts as readable: recv() reports it */
+    CHECK(platform_tcp_wait_readable(client, 2000U) == 1);
+    CHECK(platform_tcp_recv_some(client, buf, sizeof(buf)) == 0);
+
+    platform_tcp_close(&client);
+    platform_tcp_close(&listener);
+    platform_net_cleanup();
+}
+
+/* ------------------------------------------- ws_recv_text_timeout / soloist_poll_event */
+
+typedef struct {
+    spotic_socket_t listener;
+    platform_mutex_t mutex;
+    platform_cond_t cond;
+    int step;
+    char received[2][200];
+    int received_count;
+} ws_srv_t;
+
+static bool ws_srv_wait(ws_srv_t *s, int step)
+{
+    const uint64_t deadline = platform_now_ms() + 15000U;
+    bool ok;
+
+    platform_mutex_lock(&s->mutex);
+    while (s->step < step && platform_now_ms() < deadline) {
+        (void)platform_cond_wait_ms(&s->cond, &s->mutex, 50U);
+    }
+    ok = (s->step >= step);
+    platform_mutex_unlock(&s->mutex);
+    return ok;
+}
+
+static void ws_srv_go(ws_srv_t *s, int step)
+{
+    platform_mutex_lock(&s->mutex);
+    s->step = step;
+    platform_cond_broadcast(&s->cond);
+    platform_mutex_unlock(&s->mutex);
+}
+
+static void ws_srv_send(spotic_socket_t conn, uint8_t opcode, const char *payload)
+{
+    uint8_t frame[160];
+    const size_t len = strlen(payload);
+
+    frame[0] = opcode;
+    frame[1] = (uint8_t)len;
+    memcpy(frame + 2, payload, len);
+    (void)platform_tcp_send_all(conn, frame, len + 2U);
+}
+
+/* Reads one client text frame (masked, short), skipping the control frames before it. */
+static bool ws_srv_read_text(spotic_socket_t conn, char *out, size_t cap)
+{
+    int guard;
+
+    for (guard = 0; guard < 8; ++guard) {
+        uint8_t head[2];
+        uint8_t mask[4];
+        uint8_t payload[160];
+        size_t len;
+        size_t i;
+
+        if (platform_tcp_recv_exact(conn, head, 2U) != 0) {
+            return false;
+        }
+        len = (size_t)(head[1] & 0x7FU);
+        if ((head[1] & 0x80U) == 0U || len >= 126U || platform_tcp_recv_exact(conn, mask, 4U) != 0 ||
+            (len > 0U && platform_tcp_recv_exact(conn, payload, len) != 0)) {
+            return false;
+        }
+        if ((head[0] & 0x0FU) != 0x1U) {
+            continue; /* the Pong that answered our Ping */
+        }
+        for (i = 0U; i < len && i + 1U < cap; ++i) {
+            out[i] = (char)(payload[i] ^ mask[i % 4U]);
+        }
+        out[(len < cap) ? len : cap - 1U] = '\0';
+        return true;
+    }
+    return false;
+}
+
+static void ws_srv_thread(void *arg)
+{
+    ws_srv_t *s = (ws_srv_t *)arg;
+    spotic_socket_t conn = SPOTIC_INVALID_SOCKET;
+    char request[2048];
+    size_t used = 0U;
+    const char *key;
+    char key_copy[64];
+    char accept[64];
+    char response[256];
+    size_t key_len;
+    int n;
+
+    if (platform_tcp_accept(s->listener, 5000U, 3000U, &conn) != 0) {
+        return;
+    }
+    while (used + 1U < sizeof(request)) {
+        const int got = platform_tcp_recv_some(conn, (uint8_t *)request + used, sizeof(request) - 1U - used);
+
+        if (got <= 0) {
+            break;
+        }
+        used += (size_t)got;
+        request[used] = '\0';
+        if (strstr(request, "\r\n\r\n") != NULL) {
+            break;
+        }
+    }
+    key = strstr(request, "Sec-WebSocket-Key: ");
+    if (key == NULL) {
+        platform_tcp_close(&conn);
+        return;
+    }
+    key += strlen("Sec-WebSocket-Key: ");
+    key_len = strcspn(key, "\r\n");
+    if (key_len >= sizeof(key_copy)) {
+        platform_tcp_close(&conn);
+        return;
+    }
+    memcpy(key_copy, key, key_len);
+    key_copy[key_len] = '\0';
+    if (ws_compute_accept_key(key_copy, accept, sizeof(accept)) != 0) {
+        platform_tcp_close(&conn);
+        return;
+    }
+    n = snprintf(response, sizeof(response),
+                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                 "Sec-WebSocket-Accept: %s\r\n\r\n",
+                 accept);
+    if (n > 0) {
+        (void)platform_tcp_send_all(conn, (const uint8_t *)response, (size_t)n);
+    }
+
+    if (ws_srv_wait(s, 1)) {
+        ws_srv_send(conn, 0x89U, ""); /* Ping */
+    }
+    if (ws_srv_wait(s, 2)) {
+        ws_srv_send(conn, 0x81U, "{\"type\":\"playback_changed\",\"status\":\"paused\"}");
+    }
+    if (ws_srv_wait(s, 3)) {
+        ws_srv_send(conn, 0x81U, "{\"type\":\"volume_changed\",\"volume\":42}");
+    }
+    if (ws_srv_wait(s, 4)) {
+        int i;
+
+        for (i = 0; i < 2; ++i) {
+            if (ws_srv_read_text(conn, s->received[i], sizeof(s->received[i]))) {
+                platform_mutex_lock(&s->mutex);
+                ++s->received_count;
+                platform_mutex_unlock(&s->mutex);
+            }
+        }
+    }
+    if (ws_srv_wait(s, 5)) {
+        ws_srv_send(conn, 0x88U, ""); /* Close */
+    }
+    (void)ws_srv_wait(s, 6);
+    platform_tcp_close(&conn);
+}
+
+static void test_ws_recv_timeout_and_poll(void)
+{
+    ws_srv_t srv;
+    platform_thread_t thread;
+    spotic_ws_t ws;
+    soloist_event_t ev;
+    char *text = NULL;
+    size_t len = 0U;
+    uint16_t port = 0U;
+    uint16_t candidate;
+    uint64_t started;
+    int waited;
+
+    memset(&srv, 0, sizeof(srv));
+    srv.listener = SPOTIC_INVALID_SOCKET;
+    CHECK(platform_net_init() == 0);
+    CHECK(platform_mutex_init(&srv.mutex) == 0 && platform_cond_init(&srv.cond) == 0);
+    for (candidate = 47400U; candidate < 47460U && port == 0U; ++candidate) {
+        if (platform_tcp_listen_loopback(candidate, &srv.listener) == 0) {
+            port = candidate;
+        }
+    }
+    CHECK(port != 0U);
+    if (port == 0U) {
+        platform_net_cleanup();
+        return;
+    }
+    CHECK(platform_thread_create(&thread, ws_srv_thread, &srv) == 0);
+    memset(&ws, 0, sizeof(ws));
+    CHECK(ws_connect(&ws, "127.0.0.1", port, 3000U) == 0);
+
+    /* Nothing sent yet: the wait times out (2) and the output is cleared. */
+    text = (char *)0x1;
+    started = platform_now_ms();
+    CHECK(ws_recv_text_timeout(&ws, 120U, &text, &len) == 2);
+    CHECK(text == NULL && len == 0U);
+    CHECK(platform_now_ms() - started >= 80U);
+    CHECK(soloist_poll_event(&ws, 30U, &ev) == SOLOIST_IDLE && ev.kind == SOLOIST_EVENT_INVALID);
+
+    /* A keep-alive Ping is answered and reported as "nothing yet" without a long wait. */
+    ws_srv_go(&srv, 1);
+    started = platform_now_ms();
+    CHECK(ws_recv_text_timeout(&ws, 3000U, &text, &len) == 2);
+    CHECK(text == NULL && platform_now_ms() - started < 2500U);
+
+    /* A text message arrives (0). */
+    ws_srv_go(&srv, 2);
+    CHECK(ws_recv_text_timeout(&ws, 3000U, &text, &len) == 0);
+    CHECK(text != NULL && strcmp(text, "{\"type\":\"playback_changed\",\"status\":\"paused\"}") == 0);
+    CHECK(len == strlen(text));
+    free(text);
+    text = NULL;
+
+    /* soloist_poll_event parses it. */
+    ws_srv_go(&srv, 3);
+    CHECK(soloist_poll_event(&ws, 3000U, &ev) == SOLOIST_OK);
+    CHECK(ev.kind == SOLOIST_EVENT_VOLUME_CHANGED && (ev.fields & SOLOIST_FIELD_VOLUME) != 0U);
+    CHECK(ev.playback.volume == 42U);
+    CHECK(soloist_poll_event(&ws, 30U, &ev) == SOLOIST_IDLE);
+
+    /* Commands go out without waiting for any reply. */
+    CHECK(soloist_send_command(&ws, SOLOIST_CMD_SKIP_NEXT, NULL) == SOLOIST_OK);
+    CHECK(soloist_send_toggle(&ws, SOLOIST_CMD_SET_SHUFFLE, true) == SOLOIST_OK);
+    CHECK(soloist_send_command(&ws, SOLOIST_CMD_SET_SHUFFLE, NULL) == SOLOIST_ERR_PROTOCOL);
+    CHECK(soloist_send_toggle(&ws, SOLOIST_CMD_PLAY, true) == SOLOIST_ERR_PROTOCOL);
+    CHECK(soloist_send_command(NULL, SOLOIST_CMD_PAUSE, NULL) == SOLOIST_ERR_PROTOCOL);
+    ws_srv_go(&srv, 4);
+    for (waited = 0; waited < 300; ++waited) {
+        int count;
+
+        platform_mutex_lock(&srv.mutex);
+        count = srv.received_count;
+        platform_mutex_unlock(&srv.mutex);
+        if (count >= 2) {
+            break;
+        }
+        platform_sleep_ms(10U);
+    }
+    platform_mutex_lock(&srv.mutex);
+    CHECK(srv.received_count == 2);
+    CHECK_STR(srv.received[0], "{\"type\":\"command\",\"command\":\"skip_next\"}");
+    CHECK_STR(srv.received[1], "{\"type\":\"command\",\"command\":\"set_shuffle\",\"enabled\":true}");
+    platform_mutex_unlock(&srv.mutex);
+
+    /* The server's Close: 1 from the raw call, an I/O error from the protocol layer, then -1. */
+    ws_srv_go(&srv, 5);
+    CHECK(soloist_poll_event(&ws, 3000U, &ev) == SOLOIST_ERR_IO);
+    CHECK(ev.kind == SOLOIST_EVENT_INVALID);
+    CHECK(ws_recv_text_timeout(&ws, 10U, &text, &len) == -1 && text == NULL);
+    CHECK(!ws.is_open && soloist_send_command(&ws, SOLOIST_CMD_PAUSE, NULL) == SOLOIST_ERR_IO);
+
+    ws_srv_go(&srv, 6);
+    ws_close(&ws);
+    CHECK(platform_thread_join(&thread) == 0);
+    platform_tcp_close(&srv.listener);
+    platform_cond_destroy(&srv.cond);
+    platform_mutex_destroy(&srv.mutex);
+
+    /* Argument checks. */
+    CHECK(ws_recv_text_timeout(NULL, 10U, &text, &len) == -1);
+    CHECK(ws_recv_text_timeout(&ws, 10U, NULL, &len) == -1);
+    CHECK(soloist_poll_event(NULL, 10U, &ev) == SOLOIST_ERR_PROTOCOL);
+    CHECK(soloist_poll_event(&ws, 10U, NULL) == SOLOIST_ERR_PROTOCOL);
+    platform_net_cleanup();
+}
+
+static void test_ws_recv_timeout_raw_failures(void)
+{
+    spotic_socket_t listener;
+    spotic_socket_t client;
+    spotic_socket_t server;
+    spotic_ws_t ws;
+    char *text = NULL;
+    size_t len = 0U;
+    uint64_t started;
+    static const uint8_t partial[] = {0x81U, 0x05U, 'a', 'b'}; /* promises 5 bytes, delivers 2 */
+
+    CHECK(platform_net_init() == 0);
+    if (!open_loopback_pair(&listener, &client, &server, 400U, NULL)) {
+        CHECK(false);
+        platform_net_cleanup();
+        return;
+    }
+    memset(&ws, 0, sizeof(ws));
+    ws.sock = client;
+    ws.is_open = true;
+
+    /* A frame that starts and never completes ends with the socket's receive timeout: a fatal -1. */
+    CHECK(platform_tcp_send_all(server, partial, sizeof(partial)) == 0);
+    started = platform_now_ms();
+    CHECK(ws_recv_text_timeout(&ws, 2000U, &text, &len) == -1 && text == NULL);
+    CHECK(platform_now_ms() - started < 5000U);
+
+    /* A peer that closes: readable, then the read fails. */
+    platform_tcp_close(&server);
+    CHECK(ws_recv_text_timeout(&ws, 2000U, &text, &len) == -1 && text == NULL && len == 0U);
+
+    ws.is_open = false;
+    platform_tcp_close(&client);
+    platform_tcp_close(&listener);
+    platform_net_cleanup();
+}
+
+/* ---------------------------------------------------- Soloist live events */
+
+#define STATE_JSON                                                                                            \
+    "{\"type\":\"playback_state\",\"status\":\"playing\","                                                  \
+    "\"item\":{\"uri\":\"spotify:track:2JRo0gjbX4GrCqBYdRohoo\",\"entity_type\":\"track\","                  \
+    "\"decorations\":{\"identity\":{\"name\":\"My Song\"},"                                                  \
+    "\"parent\":{\"entity\":{\"uri\":\"spotify:album:4aawyAB9vmqN3uQ7FjRGTy\",\"entity_type\":\"album\","    \
+    "\"decorations\":{\"identity\":{\"name\":\"Album Name\"}}}},"                                            \
+    "\"creators\":[{\"entity\":{\"uri\":\"spotify:artist:a\",\"entity_type\":\"artist\","                    \
+    "\"decorations\":{\"identity\":{\"name\":\"Artist One\"}}}},"                                            \
+    "{\"entity\":{\"entity_type\":\"artist\",\"decorations\":{\"identity\":{\"name\":\"Artist Two\"}}}}],"   \
+    "\"playback\":{\"duration_ms\":210000,\"content_ratings\":[]}}},"                                        \
+    "\"context\":{\"uri\":\"spotify:playlist:37i9dQZF1DXcBWIGoYBM5M\",\"entity_type\":\"playlist\","         \
+    "\"decorations\":{\"identity\":{\"name\":\"Today's Top Hits\"}}},"                                       \
+    "\"position\":{\"position_ms\":45000,\"timestamp_ms\":1747654321000,\"speed\":1.0},"                    \
+    "\"volume\":65,\"is_active\":true,"                                                                      \
+    "\"options\":{\"shuffle\":true,\"repeat\":\"context\",\"playback_speed\":1.0,\"modes\":{}}}"
+
+static soloist_event_kind_t parse_text(const char *json, soloist_event_t *ev)
+{
+    return soloist_parse_event(json, strlen(json), ev);
+}
+
+static void test_event_live_playback_state(void)
+{
+    soloist_event_t ev;
+    static const char state[] = STATE_JSON;
+
+    CHECK(parse_text(state, &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(ev.fields == (SOLOIST_FIELD_STATUS | SOLOIST_FIELD_ITEM | SOLOIST_FIELD_CONTEXT | SOLOIST_FIELD_POSITION |
+                        SOLOIST_FIELD_SHUFFLE | SOLOIST_FIELD_REPEAT | SOLOIST_FIELD_VOLUME));
+    CHECK_STR(ev.playback_status, "playing"); /* the field the CLI already used */
+    CHECK_STR(ev.playback.status, "playing");
+    CHECK(ev.playback.has_track);
+    CHECK_STR(ev.playback.track_uri, "spotify:track:2JRo0gjbX4GrCqBYdRohoo");
+    CHECK_STR(ev.playback.title, "My Song");
+    CHECK_STR(ev.playback.artist, "Artist One, Artist Two");
+    CHECK_STR(ev.playback.album, "Album Name");
+    CHECK(ev.playback.duration_ms == 210000U);
+    CHECK_STR(ev.playback.context_uri, "spotify:playlist:37i9dQZF1DXcBWIGoYBM5M");
+    CHECK_STR(ev.playback.context_name, "Today's Top Hits");
+    CHECK(ev.playback.has_position && ev.playback.position_ms == 45000U && ev.playback.speed_milli == 1000U);
+    CHECK(ev.position_timestamp_ms == 1747654321000ULL);
+    CHECK(ev.playback.shuffle && ev.playback.repeat == SOLOIST_REPEAT_CONTEXT);
+    CHECK(ev.playback.volume == 65U);
+
+    /* Repeat: the three documented values; anything else is not reported. */
+    CHECK(parse_text("{\"type\":\"playback_state\",\"options\":{\"shuffle\":false,\"repeat\":\"off\"}}", &ev) ==
+          SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK((ev.fields & (SOLOIST_FIELD_SHUFFLE | SOLOIST_FIELD_REPEAT)) == (SOLOIST_FIELD_SHUFFLE | SOLOIST_FIELD_REPEAT));
+    CHECK(!ev.playback.shuffle && ev.playback.repeat == SOLOIST_REPEAT_OFF);
+    CHECK(parse_text("{\"type\":\"playback_state\",\"options\":{\"repeat\":\"track\"}}", &ev) ==
+          SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(ev.fields == SOLOIST_FIELD_REPEAT && ev.playback.repeat == SOLOIST_REPEAT_TRACK);
+    CHECK(parse_text("{\"type\":\"playback_state\",\"options\":{\"repeat\":\"all\",\"shuffle\":\"yes\"}}", &ev) ==
+          SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(ev.fields == 0U);
+
+    /* Nothing playing: the snapshot carries only a status; an item with no URI is "no track". */
+    CHECK(parse_text("{\"type\":\"playback_state\",\"status\":\"idle\"}", &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(ev.fields == SOLOIST_FIELD_STATUS && !ev.playback.has_track);
+    CHECK(parse_text("{\"type\":\"playback_state\",\"item\":{\"uri\":\"\",\"entity_type\":\"\",\"decorations\":{}}}", &ev) ==
+          SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(ev.fields == SOLOIST_FIELD_ITEM && !ev.playback.has_track && ev.playback.title[0] == '\0');
+    CHECK(parse_text("{\"type\":\"playback_state\",\"item\":null,\"position\":{},\"volume\":\"x\"}", &ev) ==
+          SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(ev.fields == 0U);
+
+    /* Episode: the show (parent) stands in for the artist when there are no creators. */
+    CHECK(parse_text("{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:episode:512ojhOuo1ktJprKbVcKyQ\","
+                     "\"entity_type\":\"episode\",\"decorations\":{\"identity\":{\"name\":\"Ep 1\"},"
+                     "\"parent\":{\"entity\":{\"entity_type\":\"show\",\"decorations\":{\"identity\":{\"name\":\"The Show\"}}}},"
+                     "\"playback\":{\"duration_ms\":3600000}}}}",
+                     &ev) == SOLOIST_EVENT_TRACK_CHANGED);
+    CHECK_STR(ev.playback.artist, "The Show");
+    CHECK_STR(ev.playback.album, "The Show");
+    CHECK(ev.playback.duration_ms == 3600000U);
+
+    /* A track without creators (or with unnamed ones) has an empty artist. */
+    CHECK(parse_text("{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:x\",\"entity_type\":\"track\","
+                     "\"decorations\":{\"creators\":[{\"entity\":{}},{},5]}}}",
+                     &ev) == SOLOIST_EVENT_TRACK_CHANGED);
+    CHECK(ev.playback.has_track && ev.playback.artist[0] == '\0' && ev.playback.title[0] == '\0');
+}
+
+static void test_event_live_granular(void)
+{
+    soloist_event_t ev;
+
+    CHECK(parse_text("{\"type\":\"playback_changed\",\"status\":\"paused\"}", &ev) == SOLOIST_EVENT_PLAYBACK_CHANGED);
+    CHECK(ev.fields == SOLOIST_FIELD_STATUS);
+    CHECK_STR(ev.playback.status, "paused");
+
+    CHECK(parse_text("{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:abc\",\"entity_type\":\"track\","
+                     "\"decorations\":{\"identity\":{\"name\":\"T\"}}}}",
+                     &ev) == SOLOIST_EVENT_TRACK_CHANGED);
+    CHECK(ev.fields == SOLOIST_FIELD_ITEM && ev.playback.has_track);
+
+    CHECK(parse_text("{\"type\":\"position_sync\",\"position\":{\"position_ms\":1500,\"timestamp_ms\":1747654321000,"
+                     "\"speed\":0.5}}",
+                     &ev) == SOLOIST_EVENT_POSITION_SYNC);
+    CHECK(ev.fields == SOLOIST_FIELD_POSITION && ev.playback.position_ms == 1500U && ev.playback.speed_milli == 500U);
+    CHECK(ev.position_timestamp_ms == 1747654321000ULL);
+    /* Speed 0 = not advancing; a missing speed means real time; a negative one means stopped. */
+    CHECK(parse_text("{\"type\":\"position_sync\",\"position\":{\"position_ms\":1,\"speed\":0.0}}", &ev) ==
+          SOLOIST_EVENT_POSITION_SYNC);
+    CHECK(ev.playback.speed_milli == 0U && ev.position_timestamp_ms == 0U);
+    CHECK(parse_text("{\"type\":\"position_sync\",\"position\":{\"position_ms\":1}}", &ev) == SOLOIST_EVENT_POSITION_SYNC);
+    CHECK(ev.playback.speed_milli == 1000U);
+    CHECK(parse_text("{\"type\":\"position_sync\",\"position\":{\"position_ms\":1,\"speed\":-2}}", &ev) ==
+          SOLOIST_EVENT_POSITION_SYNC);
+    CHECK(ev.playback.speed_milli == 0U);
+    CHECK(parse_text("{\"type\":\"position_sync\",\"position\":{\"position_ms\":1,\"speed\":1e30}}", &ev) ==
+          SOLOIST_EVENT_POSITION_SYNC);
+    CHECK(ev.playback.speed_milli == 100000U);
+    CHECK(parse_text("{\"type\":\"position_sync\",\"position\":{\"position_ms\":1e30}}", &ev) == SOLOIST_EVENT_POSITION_SYNC);
+    CHECK(ev.playback.position_ms == UINT32_MAX);
+
+    CHECK(parse_text("{\"type\":\"options_changed\",\"options\":{\"shuffle\":true,\"repeat\":\"track\"}}", &ev) ==
+          SOLOIST_EVENT_OPTIONS_CHANGED);
+    CHECK(ev.playback.shuffle && ev.playback.repeat == SOLOIST_REPEAT_TRACK);
+
+    CHECK(parse_text("{\"type\":\"context_changed\",\"context\":{\"uri\":\"spotify:album:x\",\"entity_type\":\"album\","
+                     "\"decorations\":{\"identity\":{\"name\":\"Alb\"}}}}",
+                     &ev) == SOLOIST_EVENT_CONTEXT_CHANGED);
+    CHECK_STR(ev.playback.context_uri, "spotify:album:x");
+    CHECK_STR(ev.playback.context_name, "Alb");
+
+    CHECK(parse_text("{\"type\":\"volume_changed\",\"volume\":42}", &ev) == SOLOIST_EVENT_VOLUME_CHANGED);
+    CHECK(ev.playback.volume == 42U);
+    CHECK(parse_text("{\"type\":\"volume_changed\",\"volume\":250}", &ev) == SOLOIST_EVENT_VOLUME_CHANGED);
+    CHECK(ev.playback.volume == 100U);
+
+    /* A granular event without the part it exists to carry is malformed, not a silent no-op. */
+    CHECK(parse_text("{\"type\":\"playback_changed\"}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"playback_changed\",\"status\":5}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"track_changed\"}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"track_changed\",\"item\":\"x\"}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"position_sync\"}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"position_sync\",\"position\":{}}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"position_sync\",\"position\":{\"position_ms\":-5}}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"position_sync\",\"position\":{\"position_ms\":\"7\"}}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"options_changed\"}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"options_changed\",\"options\":{}}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"context_changed\"}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"volume_changed\"}", &ev) == SOLOIST_EVENT_INVALID);
+    CHECK(parse_text("{\"type\":\"volume_changed\",\"volume\":-1}", &ev) == SOLOIST_EVENT_INVALID);
+    /* Events spotic does not model stay "other". */
+    CHECK(parse_text("{\"type\":\"queue_changed\",\"previous\":[],\"upcoming\":[]}", &ev) == SOLOIST_EVENT_OTHER);
+    CHECK(parse_text("{\"type\":\"device_changed\",\"is_active\":true}", &ev) == SOLOIST_EVENT_OTHER);
+}
+
+static void test_event_live_sanitizing(void)
+{
+    soloist_event_t ev;
+    char json[8192];
+    size_t i;
+    size_t pos;
+
+    /* ESC, DEL and C1 (U+009B is CSI for some terminals) never survive in any text field. */
+    CHECK(parse_text("{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:a\\u001bb\",\"entity_type\":\"track\","
+                     "\"decorations\":{\"identity\":{\"name\":\"\\u001b[31mRed\\u009b1;2H\\u007f\"},"
+                     "\"parent\":{\"entity\":{\"decorations\":{\"identity\":{\"name\":\"Al\\u0085bum\"}}}},"
+                     "\"creators\":[{\"entity\":{\"decorations\":{\"identity\":{\"name\":\"A\\nB\"}}}}]}}}",
+                     &ev) == SOLOIST_EVENT_TRACK_CHANGED);
+    CHECK_STR(ev.playback.title, "?[31mRed?1;2H?");
+    CHECK_STR(ev.playback.album, "Al?bum");
+    CHECK_STR(ev.playback.artist, "A?B");
+    CHECK_STR(ev.playback.track_uri, "spotify:track:a?b");
+    for (i = 0U; i < strlen(ev.playback.title); ++i) {
+        CHECK((unsigned char)ev.playback.title[i] >= 0x20U && (unsigned char)ev.playback.title[i] != 0x7FU);
+    }
+    /* Valid non-ASCII text is kept. */
+    CHECK(parse_text("{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:a\",\"decorations\":{\"identity\":"
+                     "{\"name\":\"\\u30b5\\u30b6\\u30f3 caf\\u00e9\"}}}}",
+                     &ev) == SOLOIST_EVENT_TRACK_CHANGED);
+    CHECK_STR(ev.playback.title, "\xE3\x82\xB5\xE3\x82\xB6\xE3\x83\xB3 caf\xC3\xA9");
+    /* Raw bytes that are not UTF-8 in the frame become '?'. */
+    CHECK(parse_text("{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:a\",\"decorations\":{\"identity\":"
+                     "{\"name\":\"a\xFF" "b\xC3\"}}}}",
+                     &ev) == SOLOIST_EVENT_TRACK_CHANGED);
+    CHECK_STR(ev.playback.title, "a?b?");
+
+    /* A long title is cut on a character boundary: 2-byte characters, odd capacity. */
+    pos = (size_t)snprintf(json, sizeof(json),
+                           "{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:a\",\"decorations\":"
+                           "{\"identity\":{\"name\":\"");
+    for (i = 0U; i < 200U; ++i) {
+        memcpy(json + pos, "\xC3\xA9", 2U);
+        pos += 2U;
+    }
+    pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "\"}}}}");
+    CHECK(soloist_parse_event(json, pos, &ev) == SOLOIST_EVENT_TRACK_CHANGED);
+    CHECK(strlen(ev.playback.title) == 254U && is_valid_utf8(ev.playback.title));
+    /* ... and 3-byte characters (the capacity is a multiple of 3 minus 1). */
+    pos = (size_t)snprintf(json, sizeof(json),
+                           "{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:a\",\"decorations\":"
+                           "{\"identity\":{\"name\":\"");
+    for (i = 0U; i < 100U; ++i) {
+        memcpy(json + pos, "\xE3\x82\xB5", 3U);
+        pos += 3U;
+    }
+    pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "\"}}}}");
+    CHECK(soloist_parse_event(json, pos, &ev) == SOLOIST_EVENT_TRACK_CHANGED);
+    CHECK(strlen(ev.playback.title) == 255U && is_valid_utf8(ev.playback.title));
+
+    /* Many creators: whole names only, the joined text stays within its capacity. */
+    pos = (size_t)snprintf(json, sizeof(json),
+                           "{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:a\",\"decorations\":{\"creators\":[");
+    for (i = 0U; i < 40U; ++i) {
+        pos += (size_t)snprintf(json + pos, sizeof(json) - pos,
+                                "%s{\"entity\":{\"decorations\":{\"identity\":{\"name\":\"Performer Number %02u\"}}}}",
+                                (i == 0U) ? "" : ",", (unsigned)i);
+    }
+    pos += (size_t)snprintf(json + pos, sizeof(json) - pos, "]}}}");
+    CHECK(soloist_parse_event(json, pos, &ev) == SOLOIST_EVENT_TRACK_CHANGED);
+    CHECK(strlen(ev.playback.artist) < SOLOIST_ARTIST_CAP);
+    CHECK(strncmp(ev.playback.artist, "Performer Number 00, Performer Number 01", 40U) == 0);
+    CHECK(strstr(ev.playback.artist, "Number 11") != NULL && strstr(ev.playback.artist, "Number 12") == NULL);
+    CHECK(ev.playback.artist[strlen(ev.playback.artist) - 1U] >= '0'); /* no dangling ", " */
+}
+
+static void apply(soloist_playback_t *state, const char *json, uint64_t now_ms, uint64_t unix_ms, bool expect_changed,
+                  int line)
+{
+    soloist_event_t ev;
+    const bool changed = (parse_text(json, &ev) != SOLOIST_EVENT_INVALID) &&
+                         soloist_playback_apply_event(state, &ev, now_ms, unix_ms);
+
+    ++g_checks;
+    if (changed != expect_changed) {
+        ++g_failures;
+        printf("FAIL %s:%d: apply(%s) changed=%d expected=%d\n", __FILE__, line, json, (int)changed,
+               (int)expect_changed);
+    }
+}
+
+static void test_playback_apply_and_position(void)
+{
+    soloist_playback_t st;
+    soloist_event_t ev;
+    static const char state_json[] = STATE_JSON;
+
+    memset(&st, 0, sizeof(st));
+    CHECK(soloist_playback_position_at(&st, 1000U) == 0U);
+    CHECK(soloist_playback_position_at(NULL, 1000U) == 0U);
+
+    /* Full snapshot: everything lands in the state, the anchor is the local time of arrival. */
+    apply(&st, state_json, 1000U, 0U, true, __LINE__);
+    CHECK_STR(st.status, "playing");
+    CHECK_STR(st.title, "My Song");
+    CHECK_STR(st.artist, "Artist One, Artist Two");
+    CHECK_STR(st.album, "Album Name");
+    CHECK_STR(st.context_name, "Today's Top Hits");
+    CHECK(st.duration_ms == 210000U && st.has_options && st.shuffle && st.repeat == SOLOIST_REPEAT_CONTEXT);
+    CHECK(st.has_volume && st.volume == 65U);
+    CHECK(st.position_updated_ms == 1000U);
+    CHECK(soloist_playback_position_at(&st, 1000U) == 45000U);
+    CHECK(soloist_playback_position_at(&st, 3500U) == 47500U);   /* playing: advances */
+    CHECK(soloist_playback_position_at(&st, 500U) == 45000U);    /* a clock that went back never rewinds */
+    CHECK(soloist_playback_position_at(&st, 4000000000U) == 210000U); /* clamped to the duration */
+
+    /* position_sync touches only the position. */
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":100000,\"speed\":1.0}}", 5000U, 0U, true,
+          __LINE__);
+    CHECK_STR(st.title, "My Song");
+    CHECK_STR(st.artist, "Artist One, Artist Two");
+    CHECK(st.shuffle && st.repeat == SOLOIST_REPEAT_CONTEXT && st.volume == 65U && st.duration_ms == 210000U);
+    CHECK(soloist_playback_position_at(&st, 6000U) == 101000U);
+    /* The same anchor again changes nothing observable (only the anchor time moves). */
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":100000,\"speed\":1.0}}", 6000U, 0U, false,
+          __LINE__);
+    CHECK(st.position_updated_ms == 6000U);
+
+    /* Pause: the position freezes where it was, and stays there. */
+    apply(&st, "{\"type\":\"playback_changed\",\"status\":\"paused\"}", 8000U, 0U, true, __LINE__);
+    CHECK_STR(st.status, "paused");
+    CHECK(st.position_ms == 102000U);
+    CHECK(soloist_playback_position_at(&st, 8000U) == 102000U);
+    CHECK(soloist_playback_position_at(&st, 99999U) == 102000U);
+    /* Same status again: nothing changed. */
+    apply(&st, "{\"type\":\"playback_changed\",\"status\":\"paused\"}", 9000U, 0U, false, __LINE__);
+    /* Resume, then buffering freezes it again; idle too. */
+    apply(&st, "{\"type\":\"playback_changed\",\"status\":\"playing\"}", 20000U, 0U, true, __LINE__);
+    CHECK(soloist_playback_position_at(&st, 21000U) == 103000U);
+    apply(&st, "{\"type\":\"playback_changed\",\"status\":\"buffering\"}", 22000U, 0U, true, __LINE__);
+    CHECK(st.position_ms == 104000U && soloist_playback_position_at(&st, 30000U) == 104000U);
+    apply(&st, "{\"type\":\"playback_changed\",\"status\":\"idle\"}", 23000U, 0U, true, __LINE__);
+    CHECK(soloist_playback_position_at(&st, 30000U) == 104000U);
+    /* A speed of 0 stops it even while "playing". */
+    apply(&st, "{\"type\":\"playback_changed\",\"status\":\"playing\"}", 24000U, 0U, true, __LINE__);
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":104000,\"speed\":0}}", 24000U, 0U, true,
+          __LINE__);
+    CHECK(soloist_playback_position_at(&st, 30000U) == 104000U);
+
+    /* A new track starts over (status and options stay) and an empty item clears the track. */
+    apply(&st,
+          "{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:n\",\"entity_type\":\"track\","
+          "\"decorations\":{\"identity\":{\"name\":\"Next\"},\"playback\":{\"duration_ms\":180000}}}}",
+          30000U, 0U, true, __LINE__);
+    CHECK_STR(st.title, "Next");
+    CHECK(st.artist[0] == '\0' && st.album[0] == '\0' && st.duration_ms == 180000U);
+    CHECK(st.position_ms == 0U && st.shuffle && st.has_options);
+    CHECK_STR(st.context_name, "Today's Top Hits");
+    apply(&st, "{\"type\":\"track_changed\",\"item\":{\"uri\":\"\",\"entity_type\":\"\"}}", 31000U, 0U, true, __LINE__);
+    CHECK(!st.has_track && st.title[0] == '\0' && st.track_uri[0] == '\0' && st.duration_ms == 0U);
+
+    /* options_changed / context_changed / volume_changed set only their own fields. */
+    apply(&st, "{\"type\":\"options_changed\",\"options\":{\"shuffle\":false,\"repeat\":\"track\"}}", 32000U, 0U, true,
+          __LINE__);
+    CHECK(!st.shuffle && st.repeat == SOLOIST_REPEAT_TRACK && st.volume == 65U);
+    apply(&st, "{\"type\":\"options_changed\",\"options\":{\"shuffle\":false}}", 32000U, 0U, false, __LINE__);
+    CHECK(st.repeat == SOLOIST_REPEAT_TRACK); /* repeat not mentioned: kept */
+    apply(&st, "{\"type\":\"volume_changed\",\"volume\":10}", 32000U, 0U, true, __LINE__);
+    CHECK(st.volume == 10U && !st.shuffle);
+    apply(&st, "{\"type\":\"context_changed\",\"context\":{\"uri\":\"spotify:album:z\",\"decorations\":{\"identity\":"
+               "{\"name\":\"Z\"}}}}",
+          32000U, 0U, true, __LINE__);
+    CHECK_STR(st.context_uri, "spotify:album:z");
+
+    /* A snapshot without item or context clears them; one with them replaces them. */
+    apply(&st, "{\"type\":\"playback_state\",\"status\":\"idle\"}", 33000U, 0U, true, __LINE__);
+    CHECK(!st.has_track && st.context_uri[0] == '\0' && st.context_name[0] == '\0');
+    CHECK(st.volume == 10U && st.repeat == SOLOIST_REPEAT_TRACK); /* fields it did not carry survive */
+
+    /* A snapshot that switches track without a position restarts it; one with the same track keeps it. */
+    apply(&st, state_json, 40000U, 0U, true, __LINE__);
+    CHECK(st.position_ms == 45000U);
+    apply(&st,
+          "{\"type\":\"playback_state\",\"status\":\"playing\",\"item\":{\"uri\":\"spotify:track:2JRo0gjbX4GrCqBYdRohoo\","
+          "\"decorations\":{\"identity\":{\"name\":\"My Song\"}}}}",
+          41000U, 0U, true, __LINE__);
+    CHECK(st.position_ms == 46000U && st.position_updated_ms == 41000U); /* re-anchored by the status, not reset */
+    apply(&st,
+          "{\"type\":\"playback_state\",\"status\":\"playing\",\"item\":{\"uri\":\"spotify:track:other\","
+          "\"decorations\":{\"identity\":{\"name\":\"Other\"}}}}",
+          42000U, 0U, true, __LINE__);
+    CHECK(st.position_ms == 0U && st.position_updated_ms == 42000U);
+    CHECK(soloist_playback_position_at(&st, 43000U) == 1000U);
+    /* track_changed restarts even the same track (repeat track, prev on the first seconds). */
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":90000,\"speed\":1}}", 44000U, 0U, true, __LINE__);
+    apply(&st,
+          "{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:other\","
+          "\"decorations\":{\"identity\":{\"name\":\"Other\"}}}}",
+          45000U, 0U, true, __LINE__);
+    CHECK(st.position_ms == 0U && st.position_updated_ms == 45000U);
+
+    /* Events that do not describe playback never change the state. */
+    {
+        soloist_playback_t before = st;
+
+        CHECK(parse_text("{\"type\":\"auth_state\",\"logged_in\":true}", &ev) == SOLOIST_EVENT_AUTH_STATE);
+        CHECK(!soloist_playback_apply_event(&st, &ev, 1U, 0U));
+        CHECK(parse_text("{\"type\":\"command_result\",\"command\":\"play\"}", &ev) == SOLOIST_EVENT_COMMAND_RESULT);
+        CHECK(!soloist_playback_apply_event(&st, &ev, 1U, 0U));
+        CHECK(parse_text("{\"type\":\"queue_changed\"}", &ev) == SOLOIST_EVENT_OTHER);
+        CHECK(!soloist_playback_apply_event(&st, &ev, 1U, 0U));
+        CHECK(parse_text("nonsense", &ev) == SOLOIST_EVENT_INVALID);
+        CHECK(!soloist_playback_apply_event(&st, &ev, 1U, 0U));
+        CHECK(!soloist_playback_apply_event(NULL, &ev, 1U, 0U));
+        CHECK(!soloist_playback_apply_event(&st, NULL, 1U, 0U));
+        CHECK(strcmp(st.status, before.status) == 0 && st.volume == before.volume && st.position_ms == before.position_ms &&
+              st.position_updated_ms == before.position_updated_ms);
+    }
+}
+
+static void test_playback_position_latency(void)
+{
+    soloist_playback_t st;
+    const uint64_t unix_now = 1747654400000ULL;
+
+    memset(&st, 0, sizeof(st));
+    /* The anchor is stamped with the server clock: its age is added so the display does not lag. */
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":1000,\"timestamp_ms\":1747654399750,\"speed\":1}}",
+          100U, unix_now, true, __LINE__);
+    CHECK(st.position_ms == 1250U);
+    /* Half speed: half the elapsed time. */
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":1000,\"timestamp_ms\":1747654399600,\"speed\":0.5}}",
+          100U, unix_now, true, __LINE__);
+    CHECK(st.position_ms == 1200U);
+    /* Not applied: a stamp in the future, older than the limit, a stopped position, no local wall clock, no stamp. */
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":1000,\"timestamp_ms\":1747654400500,\"speed\":1}}",
+          100U, unix_now, true, __LINE__);
+    CHECK(st.position_ms == 1000U);
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":2000,\"timestamp_ms\":1747654380000,\"speed\":1}}",
+          100U, unix_now, true, __LINE__);
+    CHECK(st.position_ms == 2000U);
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":3000,\"timestamp_ms\":1747654399000,\"speed\":0}}",
+          100U, unix_now, true, __LINE__);
+    CHECK(st.position_ms == 3000U);
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":4000,\"timestamp_ms\":1747654399000,\"speed\":1}}",
+          100U, 0U, true, __LINE__);
+    CHECK(st.position_ms == 4000U);
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":5000,\"speed\":1}}", 100U, unix_now, true,
+          __LINE__);
+    CHECK(st.position_ms == 5000U);
+    /* The limit itself is still corrected (10 s), one millisecond more is not. */
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":0,\"timestamp_ms\":1747654390000,\"speed\":1}}",
+          100U, unix_now, true, __LINE__);
+    CHECK(st.position_ms == 10000U);
+    apply(&st, "{\"type\":\"position_sync\",\"position\":{\"position_ms\":0,\"timestamp_ms\":1747654389999,\"speed\":1}}",
+          100U, unix_now, true, __LINE__);
+    CHECK(st.position_ms == 0U);
+}
+
+/* ------------------------------------------------------- key decoder */
+
+static int decode_str(const char *bytes, size_t len, bool elapsed, tui_input_event_t *ev, size_t *consumed)
+{
+    return platform_tui_decode_bytes((const uint8_t *)bytes, len, elapsed, ev, consumed);
+}
+
+#define EXPECT_KEY(bytes, expected_kind, expected_len)                                      \
+    do {                                                                                    \
+        tui_input_event_t ev_;                                                              \
+        size_t used_ = 99U;                                                                 \
+        const int rc_ = decode_str((bytes), sizeof(bytes) - 1U, false, &ev_, &used_);       \
+        CHECK(rc_ == 1 && ev_.kind == (expected_kind) && used_ == (size_t)(expected_len)); \
+    } while (0)
+
+#define EXPECT_DROP(bytes, expected_used)                                                   \
+    do {                                                                                    \
+        tui_input_event_t ev_;                                                              \
+        size_t used_ = 99U;                                                                 \
+        const int rc_ = decode_str((bytes), sizeof(bytes) - 1U, false, &ev_, &used_);       \
+        CHECK(rc_ == -1 && used_ == (size_t)(expected_used) && ev_.kind == TUI_KEY_NONE);  \
+    } while (0)
+
+#define EXPECT_WAIT(bytes)                                                                  \
+    do {                                                                                    \
+        tui_input_event_t ev_;                                                              \
+        size_t used_ = 99U;                                                                 \
+        const int rc_ = decode_str((bytes), sizeof(bytes) - 1U, false, &ev_, &used_);       \
+        CHECK(rc_ == 0 && used_ == 0U);                                                     \
+    } while (0)
+
+static void test_tui_decoder(void)
+{
+    tui_input_event_t ev;
+    size_t used = 0U;
+    uint32_t seed = 12345U;
+    unsigned round;
+
+    /* Arrows, both introducers. */
+    EXPECT_KEY("\x1b[A", TUI_KEY_UP, 3);
+    EXPECT_KEY("\x1b[B", TUI_KEY_DOWN, 3);
+    EXPECT_KEY("\x1b[C", TUI_KEY_RIGHT, 3);
+    EXPECT_KEY("\x1b[D", TUI_KEY_LEFT, 3);
+    EXPECT_KEY("\x1bOA", TUI_KEY_UP, 3);
+    EXPECT_KEY("\x1bOB", TUI_KEY_DOWN, 3);
+    EXPECT_KEY("\x1bOC", TUI_KEY_RIGHT, 3);
+    EXPECT_KEY("\x1bOD", TUI_KEY_LEFT, 3);
+    /* Paging, home/end/delete and their variants. */
+    EXPECT_KEY("\x1b[5~", TUI_KEY_PGUP, 4);
+    EXPECT_KEY("\x1b[6~", TUI_KEY_PGDN, 4);
+    EXPECT_KEY("\x1b[H", TUI_KEY_HOME, 3);
+    EXPECT_KEY("\x1b[F", TUI_KEY_END, 3);
+    EXPECT_KEY("\x1bOH", TUI_KEY_HOME, 3);
+    EXPECT_KEY("\x1bOF", TUI_KEY_END, 3);
+    EXPECT_KEY("\x1b[1~", TUI_KEY_HOME, 4);
+    EXPECT_KEY("\x1b[7~", TUI_KEY_HOME, 4);
+    EXPECT_KEY("\x1b[4~", TUI_KEY_END, 4);
+    EXPECT_KEY("\x1b[8~", TUI_KEY_END, 4);
+    EXPECT_KEY("\x1b[3~", TUI_KEY_DELETE, 4);
+    /* F1 in every spelling. */
+    EXPECT_KEY("\x1bOP", TUI_KEY_F1, 3);
+    EXPECT_KEY("\x1b[11~", TUI_KEY_F1, 5);
+    EXPECT_KEY("\x1b[[A", TUI_KEY_F1, 4);
+    EXPECT_KEY("\x1b[1;2P", TUI_KEY_F1, 6);
+    /* Modifiers are ignored: the key is still the key. */
+    EXPECT_KEY("\x1b[1;5A", TUI_KEY_UP, 6);
+    EXPECT_KEY("\x1b[1;3D", TUI_KEY_LEFT, 6);
+    EXPECT_KEY("\x1b[5;2~", TUI_KEY_PGUP, 6);
+    /* Plain keys. */
+    EXPECT_KEY("\t", TUI_KEY_TAB, 1);
+    EXPECT_KEY("\r", TUI_KEY_ENTER, 1);
+    EXPECT_KEY("\n", TUI_KEY_ENTER, 1);
+    EXPECT_KEY("\x7f", TUI_KEY_BACKSPACE, 1);
+    EXPECT_KEY("\x08", TUI_KEY_BACKSPACE, 1);
+    EXPECT_KEY(" ", TUI_KEY_SPACE, 1);
+    EXPECT_KEY("\x03", TUI_KEY_CTRL_C, 1);
+    EXPECT_KEY("\x1bx", TUI_KEY_ESC, 1); /* Alt+x: the Esc is reported, x comes next */
+
+    /* Characters: ASCII and UTF-8 of every length. */
+    CHECK(decode_str("a", 1U, false, &ev, &used) == 1 && ev.kind == TUI_KEY_CHAR && used == 1U);
+    CHECK(ev.utf8_len == 1U && strcmp(ev.utf8, "a") == 0);
+    CHECK(decode_str("\xC3\xA8", 2U, false, &ev, &used) == 1 && ev.kind == TUI_KEY_CHAR && used == 2U);
+    CHECK(ev.utf8_len == 2U && strcmp(ev.utf8, "\xC3\xA8") == 0);
+    CHECK(decode_str("\xE3\x82\xB5x", 4U, false, &ev, &used) == 1 && used == 3U && ev.utf8_len == 3U);
+    CHECK(strcmp(ev.utf8, "\xE3\x82\xB5") == 0); /* only the first character, the rest stays in the buffer */
+    CHECK(decode_str("\xF0\x9F\x8E\xB5", 4U, false, &ev, &used) == 1 && used == 4U && ev.utf8_len == 4U);
+
+    /* A lone Esc is ambiguous until the wait expires. */
+    CHECK(decode_str("\x1b", 1U, false, &ev, &used) == 0 && used == 0U);
+    CHECK(decode_str("\x1b", 1U, true, &ev, &used) == 1 && ev.kind == TUI_KEY_ESC && used == 1U);
+    /* Incomplete sequences wait; once the wait expired the Esc is reported and the rest is read next. */
+    EXPECT_WAIT("\x1b[");
+    EXPECT_WAIT("\x1b[1");
+    EXPECT_WAIT("\x1b[1;");
+    EXPECT_WAIT("\x1bO");
+    EXPECT_WAIT("\x1b[[");
+    EXPECT_WAIT("\xE3\x82");
+    EXPECT_WAIT("\xF0\x9F\x8E");
+    CHECK(decode_str("\x1b[1;", 4U, true, &ev, &used) == 1 && ev.kind == TUI_KEY_ESC && used == 1U);
+    CHECK(decode_str("\x1bO", 2U, true, &ev, &used) == 1 && ev.kind == TUI_KEY_ESC && used == 1U);
+    CHECK(decode_str("\xE3\x82", 2U, true, &ev, &used) == -1 && used == 1U);
+
+    /* Unknown or malformed input is discarded, never turned into a key. */
+    EXPECT_DROP("\x01", 1);
+    EXPECT_DROP("\x1f", 1);
+    EXPECT_DROP("\x80", 1);
+    EXPECT_DROP("\xFF", 1);
+    EXPECT_DROP("\xC0\x80", 1);
+    EXPECT_DROP("\xE0\x80\x80", 1);
+    EXPECT_DROP("\xED\xA0\x80", 1);
+    EXPECT_DROP("\xF4\x90\x80\x80", 1);
+    EXPECT_DROP("\xC2\x9B", 1); /* C1 CSI: some terminals act on it */
+    EXPECT_DROP("\xE3\x41\x80", 1);
+    EXPECT_DROP("\x1b[99~", 5);
+    EXPECT_DROP("\x1b[?25h", 6);
+    EXPECT_DROP("\x1b[2~", 4);
+    EXPECT_DROP("\x1b[[B", 4);
+    EXPECT_DROP("\x1bOZ", 3);
+    EXPECT_DROP("\x1b[\x1b[A", 2); /* a new sequence starts inside the broken one */
+    {
+        char garbage[48];
+
+        memset(garbage, '1', sizeof(garbage));
+        garbage[0] = '\x1b';
+        garbage[1] = '[';
+        CHECK(decode_str(garbage, sizeof(garbage), false, &ev, &used) == -1 && used >= 1U && used <= sizeof(garbage));
+    }
+
+    /* Degenerate calls. */
+    CHECK(decode_str("a", 0U, false, &ev, &used) == 0 && used == 0U);
+    CHECK(platform_tui_decode_bytes(NULL, 3U, false, &ev, &used) == 0);
+    CHECK(platform_tui_decode_bytes((const uint8_t *)"a", 1U, false, NULL, &used) == -1);
+    CHECK(platform_tui_decode_bytes((const uint8_t *)"a", 1U, false, &ev, NULL) == -1);
+
+    /* Random bytes: always terminates, always makes progress, and with the wait expired never asks for more. */
+    for (round = 0U; round < 2000U; ++round) {
+        uint8_t buf[16];
+        size_t len = 1U + (round % 16U);
+        size_t offset = 0U;
+        size_t i;
+        size_t steps = 0U;
+
+        for (i = 0U; i < len; ++i) {
+            seed = seed * 1664525U + 1013904223U;
+            /* Biased towards the interesting bytes: ESC, '[', 'O', digits, ';', '~', UTF-8 leads/continuations. */
+            switch ((seed >> 24) % 8U) {
+            case 0U:
+                buf[i] = 0x1BU;
+                break;
+            case 1U:
+                buf[i] = (uint8_t)"[O;~A1"[(seed >> 16) % 6U];
+                break;
+            case 2U:
+                buf[i] = (uint8_t)(0x80U + ((seed >> 8) % 0x80U));
+                break;
+            default:
+                buf[i] = (uint8_t)(seed >> 16);
+                break;
+            }
+        }
+        while (offset < len) {
+            const int rc = platform_tui_decode_bytes(buf + offset, len - offset, true, &ev, &used);
+
+            CHECK(rc != 0 && used >= 1U && used <= len - offset);
+            if (rc == 1) {
+                CHECK(ev.kind != TUI_KEY_NONE);
+                if (ev.kind == TUI_KEY_CHAR) {
+                    CHECK(ev.utf8_len >= 1U && ev.utf8_len <= 4U && strlen(ev.utf8) == ev.utf8_len && is_valid_utf8(ev.utf8));
+                    CHECK((unsigned char)ev.utf8[0] >= 0x21U && (unsigned char)ev.utf8[0] != 0x7FU);
+                }
+            } else {
+                CHECK(ev.kind == TUI_KEY_NONE);
+            }
+            offset += (rc == 0 || used == 0U) ? len : used;
+            if (++steps > 64U) {
+                CHECK(false); /* no progress */
+                break;
+            }
+        }
+    }
+
+    /* Without a TTY nothing is entered, and leaving is harmless and repeatable. */
+    platform_tui_leave();
+    platform_tui_leave();
+    CHECK(platform_tui_poll_event(0U, NULL) == -1);
+    CHECK(platform_tui_poll_event(0U, &ev) == -1); /* not entered: never reads the terminal */
+}
+
+/* ------------------------------------------------------- renderer */
+
+static const tui_style_t k_plain = {TUI_COLOR_DEFAULT, TUI_COLOR_DEFAULT, 0U};
+
+static const tui_cell_t *cell_at(const tui_screen_t *scr, unsigned x, unsigned y)
+{
+    return &scr->back[(size_t)y * scr->cols + x];
+}
+
+static bool cell_is(const tui_screen_t *scr, unsigned x, unsigned y, const char *text, unsigned width)
+{
+    const tui_cell_t *c = cell_at(scr, x, y);
+
+    return c->width == width && c->utf8_len == strlen(text) && memcmp(c->utf8, text, c->utf8_len) == 0;
+}
+
+static bool cell_is_blank(const tui_screen_t *scr, unsigned x, unsigned y)
+{
+    return cell_is(scr, x, y, " ", 1U);
+}
+
+static bool cell_is_continuation(const tui_screen_t *scr, unsigned x, unsigned y)
+{
+    const tui_cell_t *c = cell_at(scr, x, y);
+
+    return c->width == 0U && c->utf8_len == 0U;
+}
+
+static void test_tui_widths(void)
+{
+    CHECK(tui_codepoint_width('a') == 1U);
+    CHECK(tui_codepoint_width(0xE8U) == 1U);       /* e grave */
+    CHECK(tui_codepoint_width(0x2026U) == 1U);     /* the ellipsis itself */
+    CHECK(tui_codepoint_width(0x30B5U) == 2U);     /* katakana */
+    CHECK(tui_codepoint_width(0x30FCU) == 2U);     /* the long-vowel mark in the spec's example */
+    CHECK(tui_codepoint_width(0x3042U) == 2U);     /* hiragana */
+    CHECK(tui_codepoint_width(0x6F22U) == 2U);     /* CJK ideograph */
+    CHECK(tui_codepoint_width(0xD55CU) == 2U);     /* hangul syllable */
+    CHECK(tui_codepoint_width(0x3000U) == 2U);     /* ideographic space */
+    CHECK(tui_codepoint_width(0xFF21U) == 2U);     /* fullwidth A */
+    CHECK(tui_codepoint_width(0xFF71U) == 1U);     /* halfwidth katakana */
+    CHECK(tui_codepoint_width(0x1F600U) == 2U);    /* emoji */
+    CHECK(tui_codepoint_width(0x20000U) == 2U);    /* CJK extension B */
+    CHECK(tui_codepoint_width(0x0301U) == 0U);     /* combining acute */
+    CHECK(tui_codepoint_width(0x200DU) == 0U);     /* zero-width joiner */
+    CHECK(tui_codepoint_width(0xFE0FU) == 0U);     /* variation selector */
+    CHECK(tui_codepoint_width(0x1100U) == 2U);     /* Hangul initial jamo */
+    CHECK(tui_codepoint_width(0x1161U) == 0U);     /* ... the medial one combines with it */
+    CHECK(tui_codepoint_width(0x1BU) == 0U);
+    CHECK(tui_codepoint_width(0x7FU) == 0U);
+    CHECK(tui_codepoint_width(0x9BU) == 0U);
+    CHECK(tui_codepoint_width(0U) == 0U);
+
+    CHECK(tui_display_width(NULL) == 0U);
+    CHECK(tui_display_width("") == 0U);
+    CHECK(tui_display_width("abc") == 3U);
+    CHECK(tui_display_width("caf\xC3\xA9") == 4U);
+    CHECK(tui_display_width("\xE3\x82\xB5\xE3\x82\xB6\xE3\x83\xB3\xE3\x82\xAA\xE3\x83\xBC\xE3\x83\xAB\xE3\x82\xB9\xE3\x82\xBF\xE3\x83\xBC\xE3\x82\xBA") == 20U);
+    CHECK(tui_display_width("e\xCC\x81") == 1U);             /* combining mark: no extra column */
+    CHECK(tui_display_width("a\x1b[31m") == 6U);             /* ESC is drawn as '?' */
+    CHECK(tui_display_width("a\xC2\x9B") == 2U);             /* so is C1 */
+    CHECK(tui_display_width("\xFF") == 1U);
+    CHECK(tui_display_width("\xE3\x82") == 1U);              /* a truncated character is one '?' */
+    CHECK(tui_display_width("a\tb") == 3U);
+}
+
+static void test_tui_put_text(void)
+{
+    tui_screen_t scr;
+    static const char katakana[] =
+        "\xE3\x82\xB5\xE3\x82\xB6\xE3\x83\xB3\xE3\x82\xAA\xE3\x83\xBC\xE3\x83\xAB\xE3\x82\xB9\xE3\x82\xBF\xE3\x83\xBC\xE3\x82\xBA";
+    unsigned x;
+
+    CHECK(tui_screen_init(&scr, 20U, 4U) == 0);
+    CHECK(scr.cols == 20U && scr.rows == 4U && scr.full_redraw);
+
+    /* Plain text, cut by max_cols, cut with an ellipsis, exact fit without one. */
+    CHECK(tui_screen_put_text(&scr, 2U, 1U, 20U, "Hello", k_plain, false) == 5U);
+    CHECK(cell_is(&scr, 2U, 1U, "H", 1U) && cell_is(&scr, 6U, 1U, "o", 1U) && cell_is_blank(&scr, 7U, 1U));
+    tui_screen_clear(&scr, k_plain);
+    CHECK(tui_screen_put_text(&scr, 0U, 0U, 3U, "Hello", k_plain, false) == 3U);
+    CHECK(cell_is(&scr, 2U, 0U, "l", 1U) && cell_is_blank(&scr, 3U, 0U));
+    CHECK(tui_screen_put_text(&scr, 0U, 1U, 3U, "Hello", k_plain, true) == 3U);
+    CHECK(cell_is(&scr, 1U, 1U, "e", 1U) && cell_is(&scr, 2U, 1U, "\xE2\x80\xA6", 1U) && cell_is_blank(&scr, 3U, 1U));
+    CHECK(tui_screen_put_text(&scr, 0U, 2U, 3U, "abc", k_plain, true) == 3U); /* fits exactly: no ellipsis */
+    CHECK(cell_is(&scr, 2U, 2U, "c", 1U));
+    CHECK(tui_screen_put_text(&scr, 0U, 3U, 1U, "abc", k_plain, true) == 1U); /* only room for the ellipsis */
+    CHECK(cell_is(&scr, 0U, 3U, "\xE2\x80\xA6", 1U));
+    /* The grid edge limits the width as well. */
+    tui_screen_clear(&scr, k_plain);
+    CHECK(tui_screen_put_text(&scr, 18U, 0U, 50U, "xyz", k_plain, false) == 2U);
+    CHECK(cell_is(&scr, 19U, 0U, "y", 1U));
+    CHECK(tui_screen_put_text(&scr, 18U, 0U, 50U, "xyz", k_plain, true) == 2U);
+    CHECK(cell_is(&scr, 18U, 0U, "x", 1U) && cell_is(&scr, 19U, 0U, "\xE2\x80\xA6", 1U));
+    /* Outside, empty or unusable. */
+    CHECK(tui_screen_put_text(&scr, 20U, 0U, 5U, "a", k_plain, false) == 0U);
+    CHECK(tui_screen_put_text(&scr, 0U, 4U, 5U, "a", k_plain, false) == 0U);
+    CHECK(tui_screen_put_text(&scr, 0U, 0U, 0U, "a", k_plain, false) == 0U);
+    CHECK(tui_screen_put_text(&scr, 0U, 0U, 5U, NULL, k_plain, false) == 0U);
+    CHECK(tui_screen_put_text(NULL, 0U, 0U, 5U, "a", k_plain, false) == 0U);
+    CHECK(tui_screen_put_text(&scr, 0U, 0U, 5U, "", k_plain, true) == 0U);
+
+    /* The spec's example: ten katakana (20 columns) in 5 columns with an ellipsis. */
+    tui_screen_clear(&scr, k_plain);
+    CHECK(tui_screen_put_text(&scr, 0U, 0U, 5U, katakana, k_plain, true) == 5U);
+    CHECK(cell_is(&scr, 0U, 0U, "\xE3\x82\xB5", 2U) && cell_is_continuation(&scr, 1U, 0U));
+    CHECK(cell_is(&scr, 2U, 0U, "\xE3\x82\xB6", 2U) && cell_is_continuation(&scr, 3U, 0U));
+    CHECK(cell_is(&scr, 4U, 0U, "\xE2\x80\xA6", 1U));
+    for (x = 5U; x < scr.cols; ++x) {
+        CHECK(cell_is_blank(&scr, x, 0U)); /* nothing leaked past max_cols */
+    }
+    /* Without an ellipsis, a wide character that does not fit is simply not drawn. */
+    tui_screen_clear(&scr, k_plain);
+    CHECK(tui_screen_put_text(&scr, 0U, 0U, 5U, katakana, k_plain, false) == 4U);
+    CHECK(cell_is_blank(&scr, 4U, 0U));
+    tui_screen_clear(&scr, k_plain);
+    CHECK(tui_screen_put_text(&scr, 0U, 0U, 1U, katakana, k_plain, false) == 0U); /* never half a character */
+    CHECK(cell_is_blank(&scr, 0U, 0U));
+    CHECK(tui_screen_put_text(&scr, 19U, 1U, 5U, katakana, k_plain, false) == 0U);
+    CHECK(cell_is_blank(&scr, 19U, 1U));
+    CHECK(tui_screen_put_text(&scr, 0U, 2U, 20U, katakana, k_plain, false) == 20U); /* fits whole in 20 columns */
+    CHECK(cell_is(&scr, 18U, 2U, "\xE3\x82\xBA", 2U) && cell_is_continuation(&scr, 19U, 2U));
+
+    /* Drawing over half of a wide character blanks the other half. */
+    tui_screen_clear(&scr, k_plain);
+    (void)tui_screen_put_text(&scr, 0U, 0U, 20U, "\xE3\x82\xB5", k_plain, false);
+    (void)tui_screen_put_text(&scr, 1U, 0U, 20U, "x", k_plain, false);
+    CHECK(cell_is_blank(&scr, 0U, 0U) && cell_is(&scr, 1U, 0U, "x", 1U));
+    tui_screen_clear(&scr, k_plain);
+    (void)tui_screen_put_text(&scr, 0U, 0U, 20U, "\xE3\x82\xB5", k_plain, false);
+    (void)tui_screen_put_text(&scr, 0U, 0U, 20U, "x", k_plain, false);
+    CHECK(cell_is(&scr, 0U, 0U, "x", 1U) && cell_is_blank(&scr, 1U, 0U));
+    tui_screen_clear(&scr, k_plain);
+    (void)tui_screen_put_text(&scr, 0U, 0U, 20U, "\xE3\x82\xB5\xE3\x82\xB6", k_plain, false);
+    (void)tui_screen_put_text(&scr, 1U, 0U, 20U, "\xE6\xBC\xA2", k_plain, false); /* wide over the seam of two wide ones */
+    CHECK(cell_is_blank(&scr, 0U, 0U) && cell_is(&scr, 1U, 0U, "\xE6\xBC\xA2", 2U) && cell_is_continuation(&scr, 2U, 0U));
+    CHECK(cell_is_blank(&scr, 3U, 0U));
+
+    /* Sanitising: no escape sequence can reach a cell. */
+    tui_screen_clear(&scr, k_plain);
+    CHECK(tui_screen_put_text(&scr, 0U, 0U, 20U, "a\x1b[31m\x7f\xC2\x9B\xFF", k_plain, false) == 9U);
+    CHECK(cell_is(&scr, 0U, 0U, "a", 1U) && cell_is(&scr, 1U, 0U, "?", 1U) && cell_is(&scr, 2U, 0U, "[", 1U));
+    for (x = 0U; x < scr.cols; ++x) {
+        const tui_cell_t *c = cell_at(&scr, x, 0U);
+        unsigned i;
+
+        for (i = 0U; i < c->utf8_len; ++i) {
+            CHECK((unsigned char)c->utf8[i] >= 0x20U && (unsigned char)c->utf8[i] != 0x7FU);
+        }
+        CHECK(c->utf8_len <= 4U);
+    }
+    /* A combining mark is dropped, not given a cell. */
+    tui_screen_clear(&scr, k_plain);
+    CHECK(tui_screen_put_text(&scr, 0U, 0U, 20U, "e\xCC\x81x", k_plain, false) == 2U);
+    CHECK(cell_is(&scr, 0U, 0U, "e", 1U) && cell_is(&scr, 1U, 0U, "x", 1U));
+
+    tui_screen_free(&scr);
+    tui_screen_free(&scr); /* a freed screen can be freed again */
+    tui_screen_free(NULL);
+}
+
+static void test_tui_shapes_and_init(void)
+{
+    tui_screen_t scr;
+
+    CHECK(tui_screen_init(&scr, 0U, 5U) == -1);
+    CHECK(tui_screen_init(&scr, 5U, 0U) == -1);
+    CHECK(tui_screen_init(&scr, TUI_MAX_COLS + 1U, 5U) == -1);
+    CHECK(tui_screen_init(&scr, 5U, TUI_MAX_ROWS + 1U) == -1);
+    CHECK(tui_screen_init(NULL, 5U, 5U) == -1);
+    CHECK(tui_screen_init(&scr, TUI_MAX_COLS, TUI_MAX_ROWS) == 0);
+    tui_screen_free(&scr);
+
+    CHECK(tui_screen_init(&scr, 8U, 5U) == 0);
+    tui_screen_box(&scr, 0U, 0U, 8U, 5U, k_plain, true);
+    CHECK(cell_is(&scr, 0U, 0U, "\xE2\x95\xAD", 1U) && cell_is(&scr, 7U, 0U, "\xE2\x95\xAE", 1U));
+    CHECK(cell_is(&scr, 0U, 4U, "\xE2\x95\xB0", 1U) && cell_is(&scr, 7U, 4U, "\xE2\x95\xAF", 1U));
+    CHECK(cell_is(&scr, 3U, 0U, "\xE2\x94\x80", 1U) && cell_is(&scr, 3U, 4U, "\xE2\x94\x80", 1U));
+    CHECK(cell_is(&scr, 0U, 2U, "\xE2\x94\x82", 1U) && cell_is(&scr, 7U, 2U, "\xE2\x94\x82", 1U));
+    CHECK(cell_is_blank(&scr, 3U, 2U));
+
+    scr.ascii_borders = true;
+    tui_screen_clear(&scr, k_plain);
+    tui_screen_box(&scr, 1U, 1U, 4U, 3U, k_plain, false);
+    CHECK(cell_is(&scr, 1U, 1U, "+", 1U) && cell_is(&scr, 4U, 3U, "+", 1U) && cell_is(&scr, 2U, 1U, "-", 1U) &&
+          cell_is(&scr, 1U, 2U, "|", 1U) && cell_is_blank(&scr, 2U, 2U));
+    tui_screen_hline(&scr, 0U, 0U, 3U, k_plain);
+    tui_screen_vline(&scr, 0U, 0U, 3U, k_plain);
+    CHECK(cell_is(&scr, 2U, 0U, "-", 1U) && cell_is(&scr, 0U, 2U, "|", 1U));
+
+    /* Anything that sticks out is clipped, nothing crashes. */
+    tui_screen_box(&scr, 6U, 3U, 10U, 10U, k_plain, true);
+    tui_screen_hline(&scr, 5U, 0U, 100U, k_plain);
+    tui_screen_vline(&scr, 0U, 3U, 100U, k_plain);
+    tui_screen_hline(&scr, 0U, 99U, 3U, k_plain);
+    tui_screen_vline(&scr, 99U, 0U, 3U, k_plain);
+    tui_screen_box(&scr, 0U, 0U, 1U, 5U, k_plain, true); /* smaller than 2 x 2: ignored */
+    tui_screen_box(&scr, 99U, 99U, 4U, 4U, k_plain, true);
+    /* Huge sizes or coordinates must not wrap around onto the visible grid. */
+    tui_screen_clear(&scr, k_plain);
+    tui_screen_hline(&scr, UINT32_MAX, 1U, 5U, k_plain);
+    tui_screen_vline(&scr, 1U, UINT32_MAX, 5U, k_plain);
+    tui_screen_hline(&scr, 2U, 1U, UINT32_MAX, k_plain);
+    CHECK(cell_is_blank(&scr, 0U, 1U) && cell_is_blank(&scr, 1U, 1U) && cell_is(&scr, 7U, 1U, "-", 1U));
+    tui_screen_clear(&scr, k_plain);
+    tui_screen_box(&scr, 5U, 1U, UINT32_MAX, UINT32_MAX, k_plain, true);
+    CHECK(cell_is(&scr, 5U, 1U, "+", 1U) && cell_is(&scr, 7U, 1U, "-", 1U) && cell_is(&scr, 5U, 4U, "|", 1U));
+    CHECK(cell_is_blank(&scr, 3U, 1U) && cell_is_blank(&scr, 4U, 2U) && cell_is_blank(&scr, 0U, 0U));
+
+    /* Resize: new size, blank, repaint requested; an invalid size changes nothing. */
+    CHECK(tui_screen_resize(&scr, 0U, 3U) == -1 && scr.cols == 8U && scr.rows == 5U);
+    scr.full_redraw = false;
+    CHECK(tui_screen_resize(&scr, 12U, 3U) == 0 && scr.cols == 12U && scr.rows == 3U && scr.full_redraw);
+    CHECK(cell_is_blank(&scr, 11U, 2U));
+    CHECK(tui_screen_resize(NULL, 3U, 3U) == -1);
+    tui_screen_free(&scr);
+
+    /* NO_COLOR: set and non-empty disables colour; empty or unset does not. */
+    set_env_var("NO_COLOR", "1");
+    CHECK(tui_screen_init(&scr, 4U, 2U) == 0 && scr.no_color);
+    tui_screen_free(&scr);
+    set_env_var("NO_COLOR", "");
+    CHECK(tui_screen_init(&scr, 4U, 2U) == 0 && !scr.no_color);
+    tui_screen_free(&scr);
+    set_env_var("NO_COLOR", NULL);
+    CHECK(tui_screen_init(&scr, 4U, 2U) == 0 && !scr.no_color);
+    tui_screen_free(&scr);
+}
+
+static bool out_is(const tui_screen_t *scr, const char *expected)
+{
+    return scr->out_len == strlen(expected) && memcmp(scr->out_buf, expected, scr->out_len) == 0;
+}
+
+static bool out_has(const tui_screen_t *scr, const char *needle)
+{
+    size_t i;
+    const size_t n = strlen(needle);
+
+    for (i = 0U; i + n <= scr->out_len; ++i) {
+        if (memcmp(scr->out_buf + i, needle, n) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_tui_diff(void)
+{
+    tui_screen_t scr;
+    const tui_style_t green = {TUI_COLOR_GREEN, TUI_COLOR_DEFAULT, 0U};
+    const tui_style_t bold_green = {TUI_COLOR_GREEN, TUI_COLOR_DEFAULT, TUI_ATTR_BOLD};
+    const tui_style_t gray_on_blue = {TUI_COLOR_GRAY, TUI_COLOR_BLUE, TUI_ATTR_UNDERLINE | TUI_ATTR_REVERSE};
+
+    set_env_var("NO_COLOR", NULL);
+    CHECK(tui_screen_init(&scr, 10U, 3U) == 0);
+    CHECK(tui_screen_build_diff(NULL) == -1);
+
+    /* First frame: reset + clear; a blank screen paints nothing more. */
+    CHECK(tui_screen_build_diff(&scr) == 0);
+    CHECK(out_is(&scr, "\x1b[0m\x1b[2J") && !scr.full_redraw);
+    /* An identical frame costs nothing. */
+    CHECK(tui_screen_build_diff(&scr) == 0 && scr.out_len == 0U);
+
+    /* One cell: one cursor move and the character, nothing else. */
+    (void)tui_screen_put_text(&scr, 3U, 1U, 10U, "X", k_plain, false);
+    CHECK(tui_screen_build_diff(&scr) == 0);
+    CHECK(out_is(&scr, "\x1b[2;4HX"));
+    CHECK(tui_screen_build_diff(&scr) == 0 && scr.out_len == 0U);
+    /* Writing the same character again is not a change. */
+    (void)tui_screen_put_text(&scr, 3U, 1U, 10U, "X", k_plain, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && scr.out_len == 0U);
+
+    /* Adjacent cells share one cursor move; separated ones need two. */
+    (void)tui_screen_put_text(&scr, 0U, 0U, 10U, "ab", k_plain, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[1;1Hab"));
+    (void)tui_screen_put_text(&scr, 0U, 0U, 10U, "AB", k_plain, false);
+    (void)tui_screen_put_text(&scr, 5U, 0U, 10U, "Z", k_plain, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[1;1HAB\x1b[1;6HZ"));
+    /* The end of a row and the start of the next are not adjacent for the cursor. */
+    (void)tui_screen_put_text(&scr, 9U, 0U, 10U, "r", k_plain, false);
+    (void)tui_screen_put_text(&scr, 0U, 1U, 10U, "n", k_plain, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[1;10Hr\x1b[2;1Hn"));
+
+    /* A style: emitted when it changes, reset at the end; reused across neighbours. */
+    (void)tui_screen_put_text(&scr, 0U, 2U, 10U, "go", green, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[3;1H\x1b[0;32mgo\x1b[0m"));
+    (void)tui_screen_put_text(&scr, 0U, 2U, 10U, "g", bold_green, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[3;1H\x1b[0;1;32mg\x1b[0m"));
+    (void)tui_screen_put_text(&scr, 0U, 2U, 10U, "q", gray_on_blue, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[3;1H\x1b[0;4;7;90;44mq\x1b[0m"));
+    /* Back to the default style: the plain cell is repainted with a reset first. */
+    (void)tui_screen_put_text(&scr, 0U, 2U, 10U, "q", k_plain, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[3;1Hq"));
+    /* Only the style differs: the cell is still repainted. */
+    (void)tui_screen_put_text(&scr, 0U, 2U, 10U, "q", green, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_has(&scr, "\x1b[0;32mq"));
+
+    /* NO_COLOR: colours are never emitted, attributes still are, and colour-only changes cost nothing. */
+    scr.no_color = true;
+    tui_screen_clear(&scr, k_plain);
+    CHECK(tui_screen_build_diff(&scr) == 0);
+    (void)tui_screen_put_text(&scr, 0U, 0U, 10U, "mono", bold_green, false);
+    (void)tui_screen_put_text(&scr, 0U, 1U, 10U, "mono", gray_on_blue, false);
+    CHECK(tui_screen_build_diff(&scr) == 0);
+    CHECK(out_has(&scr, "\x1b[0;1m") && out_has(&scr, "\x1b[0;4;7m"));
+    CHECK(!out_has(&scr, "32") && !out_has(&scr, "90") && !out_has(&scr, "44"));
+    (void)tui_screen_put_text(&scr, 0U, 0U, 10U, "mono", (tui_style_t){TUI_COLOR_RED, TUI_COLOR_DEFAULT, TUI_ATTR_BOLD},
+                              false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && scr.out_len == 0U);
+
+    /* Wide characters: the first half carries the character, the second is never emitted on its own. */
+    scr.no_color = false;
+    tui_screen_clear(&scr, k_plain);
+    CHECK(tui_screen_build_diff(&scr) == 0);
+    (void)tui_screen_put_text(&scr, 0U, 0U, 10U, "\xE3\x82\xB5", k_plain, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[1;1H\xE3\x82\xB5"));
+    (void)tui_screen_put_text(&scr, 0U, 0U, 10U, "x", k_plain, false); /* narrow over wide: the freed half is repainted */
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[1;1Hx "));
+    (void)tui_screen_put_text(&scr, 0U, 0U, 10U, "\xE3\x82\xB5", k_plain, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[1;1H\xE3\x82\xB5"));
+    (void)tui_screen_put_text(&scr, 1U, 0U, 10U, "y", k_plain, false); /* narrow over the right half */
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[1;1H y"));
+
+    /* After a resize everything is repainted: clear, then the non-blank cells only. */
+    CHECK(tui_screen_resize(&scr, 6U, 2U) == 0);
+    (void)tui_screen_put_text(&scr, 1U, 1U, 5U, "ok", green, false);
+    CHECK(tui_screen_build_diff(&scr) == 0);
+    CHECK(out_is(&scr, "\x1b[0m\x1b[2J\x1b[2;2H\x1b[0;32mok\x1b[0m"));
+    CHECK(tui_screen_build_diff(&scr) == 0 && scr.out_len == 0U);
+    /* A blank cell with a background is not "blank" for the repaint. */
+    tui_screen_clear(&scr, (tui_style_t){TUI_COLOR_DEFAULT, TUI_COLOR_BLUE, 0U});
+    scr.full_redraw = true;
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_has(&scr, "\x1b[0;44m "));
+
+    /* A frame with no changes needs no write at all. */
+    CHECK(tui_screen_build_diff(&scr) == 0 && scr.out_len == 0U);
+    CHECK(tui_screen_present(&scr) == 0);
+    tui_screen_free(&scr);
+
+    /* After a wide character the cursor is placed explicitly: terminals disagree on emoji widths. */
+    CHECK(tui_screen_init(&scr, 10U, 2U) == 0);
+    CHECK(tui_screen_build_diff(&scr) == 0);
+    (void)tui_screen_put_text(&scr, 0U, 0U, 10U, "\xE3\x82\xB5" "ab", k_plain, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[1;1H\xE3\x82\xB5\x1b[1;3Hab"));
+
+    /* Styles outside the enum or with unknown attribute bits are emitted as their known part only. */
+    (void)tui_screen_put_text(&scr, 0U, 1U, 10U, "k", (tui_style_t){(tui_color_t)77, (tui_color_t)200, 0xF0U}, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[2;1Hk"));
+    (void)tui_screen_put_text(&scr, 0U, 1U, 10U, "k", (tui_style_t){(tui_color_t)99, TUI_COLOR_DEFAULT, 0x80U}, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && scr.out_len == 0U); /* nothing visible changed */
+    (void)tui_screen_put_text(&scr, 0U, 1U, 10U, "k", (tui_style_t){(tui_color_t)99, TUI_COLOR_GRAY, 0x81U}, false);
+    CHECK(tui_screen_build_diff(&scr) == 0 && out_is(&scr, "\x1b[2;1H\x1b[0;1;100mk\x1b[0m"));
+    tui_screen_free(&scr);
+}
+
+static void test_tui_word_wrap(void)
+{
+    char lines[6][64];
+    unsigned n;
+    unsigned i;
+    static const char katakana[] =
+        "\xE3\x82\xB5\xE3\x82\xB6\xE3\x83\xB3\xE3\x82\xAA\xE3\x83\xBC\xE3\x83\xAB\xE3\x82\xB9\xE3\x82\xBF\xE3\x83\xBC\xE3\x82\xBA";
+    static const char podcast[] =
+        "In this episode we talk about the long history of the programming language C, its standard "
+        "library, the strange corners of undefined behaviour and why people keep using it fifty years later.";
+
+    /* Short text: one line. */
+    n = tui_word_wrap("Hello world", 20U, 3U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 1U && strcmp(lines[0], "Hello world") == 0);
+    /* A word break at the last fitting position. */
+    n = tui_word_wrap("The quick brown fox jumps over the lazy dog", 10U, 6U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 5U);
+    CHECK_STR(lines[0], "The quick");
+    CHECK_STR(lines[1], "brown fox");
+    CHECK_STR(lines[2], "jumps over");
+    CHECK_STR(lines[3], "the lazy");
+    CHECK_STR(lines[4], "dog");
+    /* Too many lines: the last one ends with an ellipsis and still fits. */
+    n = tui_word_wrap("The quick brown fox jumps over the lazy dog", 10U, 3U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 3U);
+    CHECK_STR(lines[0], "The quick");
+    CHECK_STR(lines[2], "jumps ove\xE2\x80\xA6");
+    CHECK(tui_display_width(lines[2]) == 10U);
+    /* An exactly fitting last line is not an overflow. */
+    n = tui_word_wrap("The quick brown fox jumps over the lazy dog", 10U, 5U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 5U && strcmp(lines[4], "dog") == 0);
+    n = tui_word_wrap("one two three", 20U, 1U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 1U && strcmp(lines[0], "one two three") == 0);
+    n = tui_word_wrap("one two three", 7U, 1U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 1U && strcmp(lines[0], "one tw\xE2\x80\xA6") == 0);
+
+    /* A long description in three lines of 40 columns. */
+    n = tui_word_wrap(podcast, 40U, 3U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 3U);
+    for (i = 0U; i < n; ++i) {
+        CHECK(tui_display_width(lines[i]) <= 40U && is_valid_utf8(lines[i]));
+    }
+    CHECK(strstr(lines[2], "\xE2\x80\xA6") != NULL);
+    CHECK(strncmp(lines[0], "In this episode we talk about the long", 38U) == 0);
+
+    /* A word longer than a line is cut between characters. */
+    n = tui_word_wrap("Supercalifragilistic", 8U, 5U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 3U);
+    CHECK_STR(lines[0], "Supercal");
+    CHECK_STR(lines[1], "ifragili");
+    CHECK_STR(lines[2], "stic");
+    n = tui_word_wrap("a Supercalifragilistic b", 8U, 5U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 4U && strcmp(lines[0], "a") == 0 && strcmp(lines[1], "Supercal") == 0 && strcmp(lines[3], "stic b") == 0);
+    /* The same for wide characters, never inside a UTF-8 sequence. */
+    n = tui_word_wrap(katakana, 8U, 5U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 3U);
+    for (i = 0U; i < n; ++i) {
+        CHECK(tui_display_width(lines[i]) <= 8U && is_valid_utf8(lines[i]));
+    }
+    CHECK_STR(lines[0], "\xE3\x82\xB5\xE3\x82\xB6\xE3\x83\xB3\xE3\x82\xAA");
+    n = tui_word_wrap(katakana, 7U, 5U, &lines[0][0], sizeof(lines[0])); /* odd width: 3 characters per line */
+    CHECK(n == 4U && tui_display_width(lines[0]) == 6U && is_valid_utf8(lines[3]));
+    /* Nothing can be drawn in a single column, and that must not loop. */
+    n = tui_word_wrap("\xE3\x82\xB5\xE3\x82\xB6", 1U, 3U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n <= 3U);
+
+    /* Whitespace runs collapse; control characters and bad bytes are replaced. */
+    n = tui_word_wrap("  a \t\n  b  ", 20U, 2U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 1U && strcmp(lines[0], "a b") == 0);
+    n = tui_word_wrap("a\x1b[31mz \xFF" "b", 20U, 2U, &lines[0][0], sizeof(lines[0]));
+    CHECK(n == 1U && strcmp(lines[0], "a?[31mz ?b") == 0);
+
+    /* Degenerate input. */
+    CHECK(tui_word_wrap("", 10U, 2U, &lines[0][0], sizeof(lines[0])) == 0U);
+    CHECK(tui_word_wrap("   \t ", 10U, 2U, &lines[0][0], sizeof(lines[0])) == 0U);
+    CHECK(tui_word_wrap(NULL, 10U, 2U, &lines[0][0], sizeof(lines[0])) == 0U);
+    CHECK(tui_word_wrap("a", 0U, 2U, &lines[0][0], sizeof(lines[0])) == 0U);
+    CHECK(tui_word_wrap("a", 10U, 0U, &lines[0][0], sizeof(lines[0])) == 0U);
+    CHECK(tui_word_wrap("a", 10U, 2U, NULL, 64U) == 0U);
+    CHECK(tui_word_wrap("a", 10U, 2U, &lines[0][0], 4U) == 0U);
+    /* A small row capacity limits the bytes as well as the columns. */
+    {
+        char tight[3][8];
+
+        n = tui_word_wrap("abcdefghij klmnop", 20U, 3U, &tight[0][0], sizeof(tight[0]));
+        CHECK(n == 3U && strlen(tight[0]) < sizeof(tight[0]) && strlen(tight[1]) < sizeof(tight[1]));
+        CHECK(strstr(tight[2], "\xE2\x80\xA6") != NULL || strlen(tight[2]) > 0U);
+    }
+}
+
+/* Child programs for the stop/TTY checks: the process-wide stop flag must not leak into this binary. */
+static int tui_child_main(const char *mode)
+{
+    if (strcmp(mode, "--child-request-stop") == 0) {
+        if (platform_stop_requested()) {
+            return 12;
+        }
+        platform_request_stop();
+        return platform_stop_requested() ? 11 : 13;
+    }
+    if (strcmp(mode, "--child-tui-no-tty") == 0) {
+        /* The harness gives the child pipes: entering must fail and leave the terminal alone. */
+        const int rc = platform_tui_enter();
+
+        platform_tui_leave();
+        return (rc == -1 && !platform_tui_is_tty()) ? 11 : 12;
+    }
+    return -1;
+}
+
+static void test_tui_child_modes(void)
+{
+    const char *stop_argv[] = {g_self_path, "--child-request-stop", NULL};
+    const char *tty_argv[] = {g_self_path, "--child-tui-no-tty", NULL};
+    char capture[64];
+    int code = -1;
+
+    CHECK(platform_exec_sync(stop_argv, NULL, 10000U, &code, capture, sizeof(capture)) == 0 && code == 11);
+    code = -1;
+    CHECK(platform_exec_sync(tty_argv, NULL, 10000U, &code, capture, sizeof(capture)) == 0 && code == 11);
+    CHECK(!platform_stop_requested()); /* this process was not touched */
+}
+
+static void run_iteration_4_1_tests(void)
+{
+    test_utf8_codec();
+    test_unix_time_ms();
+    test_platform_thread();
+    test_tcp_wait_readable();
+    test_ws_recv_timeout_and_poll();
+    test_ws_recv_timeout_raw_failures();
+    test_event_live_playback_state();
+    test_event_live_granular();
+    test_event_live_sanitizing();
+    test_playback_apply_and_position();
+    test_playback_position_latency();
+    test_tui_decoder();
+    test_tui_widths();
+    test_tui_put_text();
+    test_tui_shapes_and_init();
+    test_tui_diff();
+    test_tui_word_wrap();
+    test_tui_child_modes();
+}
+
 int main(int argc, char **argv)
 {
     const int child_rc = child_main(argc, argv);
@@ -3564,6 +5207,7 @@ int main(int argc, char **argv)
     }
     g_self_path = argv[0];
 
+    run_iteration_4_1_tests();
     test_uri_valid();
     test_uri_invalid();
     test_uri_length_limits();

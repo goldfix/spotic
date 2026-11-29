@@ -186,6 +186,19 @@ int platform_tcp_accept(spotic_socket_t listen_sock, uint32_t timeout_ms, uint32
 int platform_tcp_recv_some(spotic_socket_t sock, uint8_t *buf, size_t cap);
 
 /**
+ * @brief Waits until `sock` has data to read (or a pending EOF/error), for at most `timeout_ms`.
+ *
+ * Uses poll()/WSAPoll(), so there is no FD_SETSIZE limit. A signal that interrupts the wait is
+ * reported as a timeout (0) so the caller re-checks its stop flag and calls again.
+ *
+ * @param sock Connected socket.
+ * @param timeout_ms Maximum wait; 0 only polls.
+ * @return 1 when a following recv() will not block (data, EOF or a socket error is pending),
+ *         0 when the timeout expired, -1 on an invalid socket or a poll failure.
+ */
+int platform_tcp_wait_readable(spotic_socket_t sock, uint32_t timeout_ms);
+
+/**
  * @brief Closes `*sock` if valid and resets it to SPOTIC_INVALID_SOCKET.
  * @param sock Pointer to the socket handle; may be NULL.
  */
@@ -196,6 +209,16 @@ void platform_tcp_close(spotic_socket_t *sock);
  * @return Seconds since 1970-01-01 UTC, or 0 when the clock cannot be read.
  */
 int64_t platform_unix_time_s(void);
+
+/**
+ * @brief Returns the wall-clock time as milliseconds since the Unix epoch.
+ *
+ * Used to compare with timestamps produced by a service on the same machine (Soloist's
+ * position anchors); not monotonic: use platform_now_ms() for deadlines.
+ *
+ * @return Milliseconds since 1970-01-01 UTC, or 0 when the clock cannot be read.
+ */
+uint64_t platform_unix_time_ms(void);
 
 /**
  * @brief Fills `buf` with `len` cryptographically secure random bytes.
@@ -475,6 +498,13 @@ int platform_stop_signals_install(void);
 
 /** @brief True once a termination request was received (async-signal-safe flag). */
 bool platform_stop_requested(void);
+
+/**
+ * @brief Raises the same flag as a termination signal, from normal code (e.g. the TUI's Ctrl+C key).
+ *
+ * Does not install any handler and needs no prior platform_stop_signals_install().
+ */
+void platform_request_stop(void);
 
 /**
  * @brief Tells the Windows console-close handler that cleanup finished (no-op on POSIX).

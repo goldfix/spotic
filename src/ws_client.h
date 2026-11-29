@@ -80,6 +80,27 @@ int ws_send_text(spotic_ws_t *ws, const char *text, size_t len);
 int ws_recv_text(spotic_ws_t *ws, char **out_text, size_t *out_len);
 
 /**
+ * @brief Like ws_recv_text(), but first waits at most `timeout_ms` for a frame to start.
+ *
+ * Meant for a persistent session that must also react to other work (outgoing commands, a quit
+ * request). Once data is readable the frame is read with the normal socket receive timeout, so a
+ * truncated frame cannot block forever; if that timeout expires the stream is out of sync and the
+ * -1 is fatal: the caller must close the session and reconnect.
+ * A Ping (answered with a Pong) or a Pong that arrives while no message is in progress ends the call
+ * with 2, so keep-alives never turn into a long wait.
+ *
+ * On every outcome other than 0 `*out_text` is NULL and `*out_len` is 0 (free() is always safe).
+ *
+ * @param ws Connected WebSocket context.
+ * @param timeout_ms Maximum wait for the first byte (0 only polls).
+ * @param out_text Output receiving the heap-allocated null-terminated payload (free() it).
+ * @param out_len Optional output receiving the payload length (without NUL).
+ * @return 0 text message received, 1 clean server Close, 2 nothing to report yet (timeout or
+ *         keep-alive), -1 network or protocol error.
+ */
+int ws_recv_text_timeout(spotic_ws_t *ws, uint32_t timeout_ms, char **out_text, size_t *out_len);
+
+/**
  * @brief Sends a masked Close frame (best effort) and closes the TCP socket.
  * @param ws Context to close; safe to call on an already closed context.
  */

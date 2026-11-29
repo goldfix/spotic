@@ -841,6 +841,11 @@ bool platform_stop_requested(void)
     return g_stop_requested != 0;
 }
 
+void platform_request_stop(void)
+{
+    (void)InterlockedExchange(&g_stop_requested, 1);
+}
+
 void platform_stop_signals_done(void)
 {
     (void)InterlockedExchange(&g_cleanup_done, 1);
@@ -1572,6 +1577,11 @@ int platform_stop_signals_install(void)
 bool platform_stop_requested(void)
 {
     return g_stop_requested != 0;
+}
+
+void platform_request_stop(void)
+{
+    g_stop_requested = 1;
 }
 
 void platform_stop_signals_done(void)

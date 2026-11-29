@@ -44,6 +44,15 @@ prima di lanciare la skill `release-packager`.
 - `spotic_build_station_uri()` in `uri_parser.h`: costruisce l'URI radio da un id Base62 o da un URI coerente
   (per la futura TUI; nessun nuovo comando CLI).
 
+### Aggiunto (Iterazione 4.1: fondamenta della TUI, nessun cambiamento della CLI)
+- Eventi live di Soloist (`playback_state`, `track_changed`, `playback_changed`, `position_sync`, `options_changed`,
+  `context_changed`, `volume_changed`) uniti in uno stato di riproduzione (titolo, artisti, album, durata, contesto,
+  shuffle, repeat, volume) con posizione interpolata; invio di comandi senza attendere la risposta e lettura con
+  timeout su una connessione WebSocket persistente.
+- Livello thread portabile (Win32/pthread), livello terminale (raw mode, schermo alternato, decoder dei tasti,
+  dimensione, uscita sicura) e motore di rendering a doppio buffer con larghezze Unicode (CJK/emoji), box e a-capo
+  delle righe. Nessuna nuova dipendenza.
+
 ### Modificato
 - Il messaggio di `play` per un URI non valido elenca anche `artist` e le forme radio.
 - Gli elementi `--json` delle tracce contengono anche `album` (stringa vuota fuori dai risultati di ricerca).

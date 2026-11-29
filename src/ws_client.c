@@ -649,7 +649,12 @@ int ws_send_text(spotic_ws_t *ws, const char *text, size_t len)
     return ws_send_frame(ws, WS_OPCODE_TEXT, (const uint8_t *)text, len);
 }
 
-int ws_recv_text(spotic_ws_t *ws, char **out_text, size_t *out_len)
+/*
+ * `idle_on_control`: after a Ping/Pong with no message in progress, return 2 instead of waiting
+ * for the next text frame. A persistent session polling with a short timeout must not be pushed
+ * into the (longer) socket receive timeout, and so into a fatal error, by a keep-alive.
+ */
+static int ws_recv_message(spotic_ws_t *ws, bool idle_on_control, char **out_text, size_t *out_len)
 {
     char *message = NULL;
     size_t message_len = 0U;
@@ -679,10 +684,16 @@ int ws_recv_text(spotic_ws_t *ws, char **out_text, size_t *out_len)
         if (opcode == WS_OPCODE_PING) {
             (void)ws_send_frame(ws, WS_OPCODE_PONG, payload, payload_len);
             free(payload);
+            if (idle_on_control && !fragmented) {
+                return 2;
+            }
             continue;
         }
         if (opcode == WS_OPCODE_PONG) {
             free(payload);
+            if (idle_on_control && !fragmented) {
+                return 2;
+            }
             continue;
         }
         if (opcode == WS_OPCODE_CLOSE) {
@@ -750,6 +761,35 @@ int ws_recv_text(spotic_ws_t *ws, char **out_text, size_t *out_len)
         }
         return 0;
     }
+}
+
+int ws_recv_text(spotic_ws_t *ws, char **out_text, size_t *out_len)
+{
+    return ws_recv_message(ws, false, out_text, out_len);
+}
+
+int ws_recv_text_timeout(spotic_ws_t *ws, uint32_t timeout_ms, char **out_text, size_t *out_len)
+{
+    int ready;
+
+    if (out_text != NULL) {
+        *out_text = NULL;
+    }
+    if (out_len != NULL) {
+        *out_len = 0U;
+    }
+    if (ws == NULL || out_text == NULL || !ws->is_open) {
+        return -1;
+    }
+    /* The library keeps no read-ahead buffer, so socket readability is exactly "a frame starts". */
+    ready = platform_tcp_wait_readable(ws->sock, timeout_ms);
+    if (ready < 0) {
+        return -1;
+    }
+    if (ready == 0) {
+        return 2;
+    }
+    return ws_recv_message(ws, true, out_text, out_len);
 }
 
 void ws_close(spotic_ws_t *ws)

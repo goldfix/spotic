@@ -527,6 +527,29 @@ int64_t platform_unix_time_s(void)
 #endif
 }
 
+uint64_t platform_unix_time_ms(void)
+{
+#if defined(_WIN32)
+    FILETIME ft;
+    ULARGE_INTEGER ticks;
+
+    GetSystemTimeAsFileTime(&ft);
+    ticks.LowPart = ft.dwLowDateTime;
+    ticks.HighPart = ft.dwHighDateTime;
+    if (ticks.QuadPart < 116444736000000000ULL) {
+        return 0U;
+    }
+    return (ticks.QuadPart - 116444736000000000ULL) / 10000ULL;
+#else
+    struct timespec ts;
+
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0 || ts.tv_sec < 0) {
+        return 0U;
+    }
+    return (uint64_t)ts.tv_sec * 1000U + (uint64_t)ts.tv_nsec / 1000000U;
+#endif
+}
+
 int platform_tcp_listen_loopback(uint16_t port, spotic_socket_t *out_sock)
 {
     struct sockaddr_in addr;
@@ -649,6 +672,50 @@ int platform_tcp_recv_some(spotic_socket_t sock, uint8_t *buf, size_t cap)
     got = (int)recv(sock, buf, (size_t)chunk, 0);
 #endif
     return (got < 0) ? -1 : got;
+}
+
+int platform_tcp_wait_readable(spotic_socket_t sock, uint32_t timeout_ms)
+{
+    const int wait_ms = (timeout_ms > (uint32_t)INT_MAX) ? INT_MAX : (int)timeout_ms;
+    int ready;
+
+    if (!spotic_sock_is_valid(sock)) {
+        return -1;
+    }
+#if defined(_WIN32)
+    {
+        WSAPOLLFD fd;
+
+        fd.fd = sock;
+        fd.events = POLLRDNORM;
+        fd.revents = 0;
+        ready = WSAPoll(&fd, 1U, wait_ms);
+        if (ready < 0) {
+            return -1;
+        }
+        if (ready == 0) {
+            return 0;
+        }
+        /* POLLHUP/POLLERR also mean "recv() will not block": let it report the details. */
+        return ((fd.revents & POLLNVAL) != 0) ? -1 : 1;
+    }
+#else
+    {
+        struct pollfd fd;
+
+        fd.fd = sock;
+        fd.events = POLLIN;
+        fd.revents = 0;
+        ready = poll(&fd, 1U, wait_ms);
+        if (ready < 0) {
+            return (errno == EINTR) ? 0 : -1;
+        }
+        if (ready == 0) {
+            return 0;
+        }
+        return ((fd.revents & POLLNVAL) != 0) ? -1 : 1;
+    }
+#endif
 }
 
 int platform_write_file_atomic(const char *path, const void *data, size_t len, bool owner_only)

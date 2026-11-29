@@ -617,10 +617,13 @@ src/
   exit_codes.h        exit codes shared by all commands
   platform.h/.c       sockets, CSPRNG, clock, files/directories, path helpers, UTF-8 arguments
   platform_proc.c     child processes, terminal input, termination signals (POSIX/Win32)
+  platform_thread.h/.c  threads, mutexes, condition variables (Win32 / pthreads)
+  platform_tui.h/.c   terminal layer for the TUI: raw mode, alternate screen, key decoder, size, output
+  tui_screen.h/.c     double-buffered cell renderer: Unicode widths, boxes, word wrap, ANSI diff
   endpoint.h/.c       ws.addr / ws.port parsing and validation
   uri_parser.h/.c     canonical Spotify URI validation (Base62)
   ws_client.h/.c      RFC 6455 client: SHA-1, Base64, handshake, framing, masking
-  soloist_proto.h/.c  Soloist JSON commands (play, pause, skip, shuffle, repeat) and event parsing
+  soloist_proto.h/.c  Soloist JSON commands (play, pause, skip, shuffle, repeat), live events and playback state
   soloist_install.h/.c  binary check, download/extract/install, API key setup
   soloist_proc.h/.c   daemon start/stop/status and supervised run
   crypto_util.h/.c    SHA-256, Base64URL, percent-encoding, constant-time compare (PKCE primitives)
