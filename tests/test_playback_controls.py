@@ -222,7 +222,7 @@ async def test_addr_and_port_are_scoped_to_the_soloist_commands() -> None:
     code, _out, err = await run_spotic("albums", "--port", "9090")
 
     assert code == 1
-    assert "--addr and --port are only valid with play, stop, next, prev, shuffle and repeat" in err
+    assert "--addr and --port are only valid with play, stop, next, prev, shuffle, repeat and the TUI" in err
 
 
 async def test_help_lists_the_playback_controls() -> None:

@@ -1,0 +1,387 @@
+/** @file tui_render.c
+ *  @brief Drawing of the TUI skeleton (see tui_render.h).
+ */
+
+#include "tui_render.h"
+
+#include "platform_tui.h"
+#include "soloist_proto.h"
+#include "spotify_browse.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#define TUI_LEFT_MIN 23U /* "(A)rtist - (P)laylist" (21) plus a blank column on each side */
+#define TUI_LEFT_MAX 30U
+#define TUI_HEADER_ROWS 3U
+#define TUI_MIN_TITLE_COLS 12U /* below this the separators lose their spaces */
+#define TUI_LINE_CAP 1024U
+
+static const tui_style_t k_plain = {TUI_COLOR_DEFAULT, TUI_COLOR_DEFAULT, TUI_ATTR_NONE};
+static const tui_style_t k_dim = {TUI_COLOR_DEFAULT, TUI_COLOR_DEFAULT, TUI_ATTR_DIM};
+static const tui_style_t k_bold = {TUI_COLOR_DEFAULT, TUI_COLOR_DEFAULT, TUI_ATTR_BOLD};
+static const tui_style_t k_focus = {TUI_COLOR_GREEN, TUI_COLOR_DEFAULT, TUI_ATTR_BOLD};
+static const tui_style_t k_active = {TUI_COLOR_GREEN, TUI_COLOR_DEFAULT, TUI_ATTR_REVERSE};
+static const tui_style_t k_notice = {TUI_COLOR_YELLOW, TUI_COLOR_DEFAULT, TUI_ATTR_NONE};
+
+/* ---------------------------------------------------------------- geometry */
+
+bool tui_layout_compute(unsigned cols, unsigned rows, tui_layout_t *out)
+{
+    unsigned left;
+
+    if (cols < TUI_MIN_COLS || rows < TUI_MIN_ROWS) {
+        return false;
+    }
+    left = cols / 4U;
+    left = (left < TUI_LEFT_MIN) ? TUI_LEFT_MIN : (left > TUI_LEFT_MAX ? TUI_LEFT_MAX : left);
+    out->cols = cols;
+    out->rows = rows;
+    out->left_w = left;
+    out->divider_x = left + 1U;
+    out->right_x = left + 2U;
+    out->right_w = cols - left - 3U;
+    out->header_y = 1U;
+    out->header_sep_y = 1U + TUI_HEADER_ROWS;
+    out->body_y = out->header_sep_y + 1U;
+    out->footer_y = rows - 2U;
+    out->footer_sep_y = rows - 3U;
+    out->body_h = out->footer_sep_y - out->body_y;
+    return true;
+}
+
+/* -------------------------------------------------------------------- text */
+
+unsigned tui_fit_text(const char *text, unsigned max_cols, char *out, size_t cap)
+{
+    const size_t len = (text != NULL) ? strlen(text) : 0U;
+    size_t pos = 0U;
+    size_t used = 0U;
+    unsigned width = 0U;
+    unsigned total;
+    unsigned budget;
+    size_t reserve;
+    bool fits;
+
+    if (cap == 0U) {
+        return 0U;
+    }
+    out[0] = '\0';
+    if (max_cols == 0U || len == 0U) {
+        return 0U;
+    }
+    total = tui_display_width(text);
+    fits = (total <= max_cols);
+    if (!fits && cap < 4U) {
+        return 0U; /* no room even for the ellipsis: an empty text is the only safe cut */
+    }
+    /* A cut text keeps room for the ellipsis (one column, three bytes); every text keeps the terminator. */
+    budget = fits ? max_cols : max_cols - 1U;
+    reserve = fits ? 1U : 4U;
+    while (pos < len) {
+        uint32_t cp = 0U;
+        unsigned char_w;
+        size_t char_len;
+        char bytes[4];
+        int used_bytes = platform_utf8_decode((const uint8_t *)text + pos, len - pos, &cp);
+
+        if (used_bytes <= 0 || cp < 0x20U || (cp >= 0x7FU && cp <= 0x9FU)) {
+            bytes[0] = '?';
+            char_len = 1U;
+            char_w = 1U;
+            pos += (used_bytes > 0) ? (size_t)used_bytes : 1U;
+        } else {
+            char_len = (size_t)used_bytes;
+            memcpy(bytes, text + pos, char_len);
+            char_w = tui_codepoint_width(cp);
+            pos += char_len;
+        }
+        if (width + char_w > budget || used + char_len + reserve > cap) {
+            break;
+        }
+        memcpy(out + used, bytes, char_len);
+        used += char_len;
+        width += char_w;
+    }
+    if (fits) {
+        out[used] = '\0';
+        return width;
+    }
+    memcpy(out + used, "\xE2\x80\xA6", 3U);
+    used += 3U;
+    out[used] = '\0';
+    return width + 1U;
+}
+
+/** Replaces the glyphs that need UTF-8 by ASCII look-alikes. */
+static void tui_fold_ascii(const char *in, char *out, size_t cap)
+{
+    static const struct {
+        const char *glyph;
+        const char *plain;
+    } k_map[] = {{"\xE2\x86\x91", "^"}, {"\xE2\x86\x93", "v"}, {"\xE2\x86\x90", "<"}, {"\xE2\x86\x92", ">"}};
+    size_t used = 0U;
+
+    while (*in != '\0' && used + 2U < cap) {
+        size_t i;
+        bool mapped = false;
+
+        for (i = 0U; i < sizeof(k_map) / sizeof(k_map[0]); ++i) {
+            const size_t glyph_len = strlen(k_map[i].glyph);
+
+            if (strncmp(in, k_map[i].glyph, glyph_len) == 0) {
+                out[used++] = k_map[i].plain[0];
+                in += glyph_len;
+                mapped = true;
+                break;
+            }
+        }
+        if (!mapped) {
+            out[used++] = *in++;
+        }
+    }
+    out[used] = '\0';
+}
+
+const char *tui_footer_text(unsigned cols)
+{
+    if (cols >= 104U) {
+        return "Prev.(\xE2\x86\x91/PgUp) | Next(\xE2\x86\x93/PgDn) | Play/Pause(Space) | (\xE2\x86\x90/\xE2\x86\x92)Track | "
+               "(S)huffle | Repea(T) | (H)elp";
+    }
+    if (cols >= 80U) {
+        return "(\xE2\x86\x91/\xE2\x86\x93)Nav | (Space)Play/Pause | (\xE2\x86\x90/\xE2\x86\x92)Track | (S)hf | Rpt(T) | (H)elp | (Q)uit";
+    }
+    /* No spaces around the bars: the spaced form is one column too wide for a 60-column terminal. */
+    return "(Space)Play|(\xE2\x86\x90/\xE2\x86\x92)Trk|(S)hf|(T)Rpt|(H)elp|(Q)uit";
+}
+
+const char *tui_section_name(tui_section_t section)
+{
+    switch (section) {
+    case TUI_SECTION_FIND:
+        return "Search";
+    case TUI_SECTION_PLAYLISTS:
+        return "Playlists";
+    case TUI_SECTION_PODCASTS:
+        return "Podcasts";
+    case TUI_SECTION_RADIO:
+        return "Radio";
+    case TUI_SECTION_ARTISTS:
+    default:
+        return "Artists";
+    }
+}
+
+unsigned tui_format_now_playing(const tui_app_t *app, uint64_t now_ms, unsigned width, char *out, size_t cap)
+{
+    const soloist_playback_t *pb = &app->snap.playback;
+    const bool playing = strcmp(pb->status, "playing") == 0;
+    const char *icon = playing ? (app->ascii ? ">" : "\xE2\x96\xB6") : (app->ascii ? "||" : "\xE2\x8F\xB8");
+    const char *shuffle = pb->shuffle ? "SHF:ON" : "SHF:OFF";
+    const char *repeat = (pb->repeat == SOLOIST_REPEAT_CONTEXT) ? "RPT:CTX"
+                         : (pb->repeat == SOLOIST_REPEAT_TRACK)  ? "RPT:TRK"
+                                                                 : "RPT:OFF";
+    const char *title = pb->has_track ? (pb->title[0] != '\0' ? pb->title : "Unknown") : "No Song";
+    char elapsed[24];
+    char duration[24];
+    char fitted[TUI_LINE_CAP];
+    char head[64];
+    char tail[160];
+    const char *sep = " | ";
+    unsigned fixed;
+    unsigned avail;
+
+    if (cap == 0U) {
+        return 0U;
+    }
+    spotify_format_duration(pb->has_track ? soloist_playback_position_at(pb, now_ms) : 0U, elapsed, sizeof(elapsed));
+    spotify_format_duration(pb->has_track ? pb->duration_ms : 0U, duration, sizeof(duration));
+
+    /* Full separators when the title keeps a sensible room, otherwise the compact form. */
+    (void)snprintf(head, sizeof(head), "%s%s", elapsed, sep);
+    (void)snprintf(tail, sizeof(tail), "%s%s%s%s%s%s%s%s", sep, duration, sep, icon, sep, shuffle, sep, repeat);
+    fixed = tui_display_width(head) + tui_display_width(tail);
+    if (width < fixed + TUI_MIN_TITLE_COLS) {
+        sep = "|";
+        (void)snprintf(head, sizeof(head), "%s%s", elapsed, sep);
+        (void)snprintf(tail, sizeof(tail), "%s%s%s%s%s%s%s%s", sep, duration, sep, icon, sep, shuffle, sep, repeat);
+        fixed = tui_display_width(head) + tui_display_width(tail);
+    }
+    avail = (width > fixed) ? width - fixed : 0U;
+    if (avail == 0U) {
+        /* No room for a title at all: keep every badge, drop the title and one separator. */
+        (void)snprintf(out, cap, "%s%s", elapsed, tail);
+        return tui_display_width(out);
+    }
+    (void)tui_fit_text(title, avail, fitted, sizeof(fitted));
+    (void)snprintf(out, cap, "%s%s%s", head, fitted, tail);
+    return tui_display_width(out);
+}
+
+/* ----------------------------------------------------------------- drawing */
+
+/** Writes one border junction (or '+' in ASCII mode). */
+static void tui_junction(tui_screen_t *scr, unsigned x, unsigned y, const char *glyph)
+{
+    (void)tui_screen_put_text(scr, x, y, 1U, scr->ascii_borders ? "+" : glyph, k_plain, false);
+}
+
+static void tui_draw_frame(tui_screen_t *scr, const tui_layout_t *lay)
+{
+    tui_screen_box(scr, 0U, 0U, lay->cols, lay->rows, k_plain, false);
+    tui_screen_hline(scr, 1U, lay->header_sep_y, lay->cols - 2U, k_plain);
+    tui_screen_hline(scr, 1U, lay->footer_sep_y, lay->cols - 2U, k_plain);
+    tui_screen_vline(scr, lay->divider_x, 1U, lay->footer_sep_y - 1U, k_plain);
+    tui_junction(scr, 0U, lay->header_sep_y, "\xE2\x94\x9C");
+    tui_junction(scr, lay->cols - 1U, lay->header_sep_y, "\xE2\x94\xA4");
+    tui_junction(scr, lay->divider_x, lay->header_sep_y, "\xE2\x94\xBC");
+    tui_junction(scr, 0U, lay->footer_sep_y, "\xE2\x94\x9C");
+    tui_junction(scr, lay->cols - 1U, lay->footer_sep_y, "\xE2\x94\xA4");
+    tui_junction(scr, lay->divider_x, lay->footer_sep_y, "\xE2\x94\xB4");
+    tui_junction(scr, lay->divider_x, 0U, "\xE2\x94\xAC");
+}
+
+/** Draws `text` at (x, y) and repaints the `len`-byte segment starting at `offset` highlighted. */
+static void tui_menu_entry(tui_screen_t *scr, unsigned x, unsigned y, unsigned max_cols, const char *text,
+                           unsigned offset, unsigned len, bool active)
+{
+    char segment[48];
+
+    (void)tui_screen_put_text(scr, x, y, max_cols, text, k_plain, false);
+    if (active && len < sizeof(segment) && offset + len <= strlen(text) && offset < max_cols) {
+        memcpy(segment, text + offset, len);
+        segment[len] = '\0';
+        (void)tui_screen_put_text(scr, x + offset, y, max_cols - offset, segment, k_active, false);
+    }
+}
+
+static void tui_draw_header(const tui_app_t *app, tui_screen_t *scr, const tui_layout_t *lay, uint64_t now_ms)
+{
+    const unsigned lx = 2U;
+    const unsigned lw = lay->left_w - 1U; /* the text starts one column in */
+    const unsigned rx = lay->right_x + 1U;
+    const unsigned rw = (lay->right_w > 1U) ? lay->right_w - 1U : 1U;
+    char line[TUI_LINE_CAP];
+    unsigned used;
+
+    tui_menu_entry(scr, lx, 1U, lw, "(F)ind / Search:", 0U, 16U, app->section == TUI_SECTION_FIND);
+    tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 0U, 8U, app->section == TUI_SECTION_ARTISTS);
+    if (app->section == TUI_SECTION_PLAYLISTS) {
+        tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 11U, 10U, true);
+    }
+    tui_menu_entry(scr, lx, 3U, lw, "Pod(C)ast - (R)adio", 0U, 9U, app->section == TUI_SECTION_PODCASTS);
+    if (app->section == TUI_SECTION_RADIO) {
+        tui_menu_entry(scr, lx, 3U, lw, "Pod(C)ast - (R)adio", 12U, 7U, true);
+    }
+
+    (void)tui_screen_put_text(scr, rx, 1U, rw, (app->section == TUI_SECTION_FIND) ? "Search:" : tui_section_name(app->section),
+                              k_bold, true);
+
+    used = tui_format_now_playing(app, now_ms, rw, line, sizeof(line));
+    (void)tui_screen_put_text(scr, rx + ((rw > used) ? (rw - used) / 2U : 0U), 2U, rw, line, k_plain, true);
+
+    if (tui_app_toast_active(app, now_ms)) {
+        (void)tui_screen_put_text(scr, rx, 3U, rw, app->toast, k_notice, true);
+    } else if (!app->snap.connected) {
+        (void)tui_screen_put_text(scr, rx, 3U, rw, "Soloist disconnected - reconnecting...", k_notice, true);
+    } else if (!app->snap.logged_in) {
+        (void)tui_screen_put_text(scr, rx, 3U, rw, "Soloist is not logged in", k_notice, true);
+    }
+}
+
+static void tui_draw_panels(const tui_app_t *app, tui_screen_t *scr, const tui_layout_t *lay)
+{
+    const bool left_focus = (app->focus == TUI_FOCUS_LEFT);
+    const char *left_text = (app->section == TUI_SECTION_FIND) ? "Search is not available yet."
+                                                               : "Nothing to show yet.";
+    char wrapped[4][64];
+    unsigned lines;
+    unsigned i;
+
+    (void)tui_screen_put_text(scr, 2U, lay->body_y, lay->left_w - 1U, tui_section_name(app->section),
+                              left_focus ? k_focus : k_dim, true);
+    lines = tui_word_wrap(left_text, lay->left_w - 1U, 4U, &wrapped[0][0], sizeof(wrapped[0]));
+    for (i = 0U; i < lines; ++i) {
+        (void)tui_screen_put_text(scr, 2U, lay->body_y + 2U + i, lay->left_w - 1U, wrapped[i], k_dim, true);
+    }
+
+    (void)tui_screen_put_text(scr, lay->right_x + 1U, lay->body_y, lay->right_w - 1U,
+                              (app->section == TUI_SECTION_FIND) ? "Results" : "Content",
+                              left_focus ? k_dim : k_focus, true);
+    lines = tui_word_wrap("The content of the selected item will appear here.", lay->right_w - 2U, 4U,
+                          &wrapped[0][0], sizeof(wrapped[0]));
+    for (i = 0U; i < lines; ++i) {
+        (void)tui_screen_put_text(scr, lay->right_x + 1U, lay->body_y + 2U + i, lay->right_w - 1U, wrapped[i], k_dim,
+                                  true);
+    }
+}
+
+static void tui_draw_footer(const tui_app_t *app, tui_screen_t *scr, const tui_layout_t *lay)
+{
+    char folded[256];
+    const char *text = tui_footer_text(lay->cols);
+
+    if (app->ascii) {
+        tui_fold_ascii(text, folded, sizeof(folded));
+        text = folded;
+    }
+    (void)tui_screen_put_text(scr, 2U, lay->footer_y, lay->cols - 4U, text, k_dim, true);
+}
+
+static void tui_draw_help(const tui_app_t *app, tui_screen_t *scr)
+{
+    unsigned x;
+    unsigned y;
+    unsigned w;
+    unsigned h;
+    unsigned content;
+    unsigned i;
+    unsigned scroll = app->help_scroll;
+    const unsigned max_scroll = tui_app_help_max_scroll(app);
+    char folded[128];
+    const char *hint = "\xE2\x86\x91/\xE2\x86\x93 PgUp/PgDn scroll - Esc/H/F1 close";
+
+    if (scroll > max_scroll) {
+        scroll = max_scroll;
+    }
+    tui_help_geometry(scr->cols, scr->rows, &x, &y, &w, &h, &content);
+    tui_screen_box(scr, x, y, w, h, k_focus, true);
+    (void)tui_screen_put_text(scr, x + 2U, y, w - 4U, " Help ", k_focus, true);
+    for (i = 0U; i < content; ++i) {
+        const char *line = tui_help_line(scroll + i);
+
+        if (line == NULL) {
+            break;
+        }
+        (void)tui_screen_put_text(scr, x + 2U, y + 1U + i, w - 4U, line, k_plain, true);
+    }
+    if (app->ascii) {
+        tui_fold_ascii(hint, folded, sizeof(folded));
+        hint = folded;
+    }
+    (void)tui_screen_put_text(scr, x + 2U, y + h - 2U, w - 4U, hint, k_dim, true);
+}
+
+void tui_render(const tui_app_t *app, tui_screen_t *scr, uint64_t now_ms)
+{
+    tui_layout_t lay;
+
+    scr->ascii_borders = app->ascii;
+    tui_screen_clear(scr, k_plain);
+    if (!tui_layout_compute(scr->cols, scr->rows, &lay)) {
+        const char *notice = "Terminal too small (min 60x16)";
+        const unsigned width = tui_display_width(notice);
+
+        (void)tui_screen_put_text(scr, (scr->cols > width) ? (scr->cols - width) / 2U : 0U, scr->rows / 2U, scr->cols,
+                                  notice, k_plain, true);
+        return;
+    }
+    tui_draw_frame(scr, &lay);
+    tui_draw_header(app, scr, &lay, now_ms);
+    tui_draw_panels(app, scr, &lay);
+    tui_draw_footer(app, scr, &lay);
+    if (app->help_open) {
+        tui_draw_help(app, scr);
+    }
+}

@@ -221,13 +221,25 @@ async def test_invalid_uri_is_rejected_without_side_effects(uri: str) -> None:
     assert not (HOME_DIR / ".spotic").exists()
 
 
+async def test_no_command_starts_the_tui_which_needs_a_terminal() -> None:
+    """Iteration 4.2: `spotic` alone is the TUI; without a terminal it refuses and touches nothing."""
+    async with MockSoloist() as server:
+        code, out, err = await run_spotic("--addr", server.addr, "--port", str(server.port))
+
+    assert code == 1
+    assert "interactive terminal required for TUI" in err
+    assert "missing command" not in err
+    assert out == ""
+    assert server.connections == 0
+    assert not (HOME_DIR / ".spotic").exists()
+
+
 # ---------------------------------------------------------------- CLI parsing
 
 
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        ((), "missing command"),
         (("bogus",), "unknown command"),
         (("--bogus", "stop"), "unknown option"),
         (("-x", "stop"), "unknown option"),

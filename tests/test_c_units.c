@@ -3570,7 +3570,10 @@ static void test_spotify_search_arguments(void)
 
 #include "platform_thread.h"
 #include "platform_tui.h"
+#include "tui_app.h"
+#include "tui_render.h"
 #include "tui_screen.h"
+#include "tui_soloist.h"
 
 static bool is_valid_utf8(const char *text)
 {
@@ -3881,10 +3884,9 @@ static bool ws_srv_read_text(spotic_socket_t conn, char *out, size_t cap)
     return false;
 }
 
-static void ws_srv_thread(void *arg)
+/* Reads the client's HTTP Upgrade request and answers 101. Returns false (connection unusable) on any problem. */
+static bool ws_srv_handshake(spotic_socket_t conn)
 {
-    ws_srv_t *s = (ws_srv_t *)arg;
-    spotic_socket_t conn = SPOTIC_INVALID_SOCKET;
     char request[2048];
     size_t used = 0U;
     const char *key;
@@ -3894,9 +3896,7 @@ static void ws_srv_thread(void *arg)
     size_t key_len;
     int n;
 
-    if (platform_tcp_accept(s->listener, 5000U, 3000U, &conn) != 0) {
-        return;
-    }
+    request[0] = '\0';
     while (used + 1U < sizeof(request)) {
         const int got = platform_tcp_recv_some(conn, (uint8_t *)request + used, sizeof(request) - 1U - used);
 
@@ -3910,28 +3910,37 @@ static void ws_srv_thread(void *arg)
         }
     }
     key = strstr(request, "Sec-WebSocket-Key: ");
-    if (key == NULL) {
-        platform_tcp_close(&conn);
-        return;
+    if (used == 0U || key == NULL) {
+        return false;
     }
     key += strlen("Sec-WebSocket-Key: ");
     key_len = strcspn(key, "\r\n");
     if (key_len >= sizeof(key_copy)) {
-        platform_tcp_close(&conn);
-        return;
+        return false;
     }
     memcpy(key_copy, key, key_len);
     key_copy[key_len] = '\0';
     if (ws_compute_accept_key(key_copy, accept, sizeof(accept)) != 0) {
-        platform_tcp_close(&conn);
-        return;
+        return false;
     }
     n = snprintf(response, sizeof(response),
                  "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                  "Sec-WebSocket-Accept: %s\r\n\r\n",
                  accept);
-    if (n > 0) {
-        (void)platform_tcp_send_all(conn, (const uint8_t *)response, (size_t)n);
+    return n > 0 && platform_tcp_send_all(conn, (const uint8_t *)response, (size_t)n) == 0;
+}
+
+static void ws_srv_thread(void *arg)
+{
+    ws_srv_t *s = (ws_srv_t *)arg;
+    spotic_socket_t conn = SPOTIC_INVALID_SOCKET;
+
+    if (platform_tcp_accept(s->listener, 5000U, 3000U, &conn) != 0) {
+        return;
+    }
+    if (!ws_srv_handshake(conn)) {
+        platform_tcp_close(&conn);
+        return;
     }
 
     if (ws_srv_wait(s, 1)) {
@@ -5198,6 +5207,1345 @@ static void run_iteration_4_1_tests(void)
     test_tui_child_modes();
 }
 
+/* ================================================================== Iteration 4.2 */
+
+static tui_input_event_t key_of(tui_key_kind_t kind)
+{
+    tui_input_event_t ev;
+
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = kind;
+    return ev;
+}
+
+static tui_input_event_t key_char(char c)
+{
+    tui_input_event_t ev = key_of(TUI_KEY_CHAR);
+
+    ev.utf8[0] = c;
+    ev.utf8_len = 1U;
+    return ev;
+}
+
+/** Presses a key; returns true when a command came out (in *cmd). */
+static bool press(tui_app_t *app, tui_input_event_t ev, tui_scmd_t *cmd)
+{
+    return tui_app_handle_key(app, &ev, cmd);
+}
+
+static bool press_none(tui_app_t *app, tui_input_event_t ev)
+{
+    tui_scmd_t cmd;
+
+    return !press(app, ev, &cmd) && cmd.kind == TUI_SCMD_PLAY_URI && cmd.uri[0] == '\0';
+}
+
+static void app_set_state(tui_app_t *app, const char *status, bool shuffle, soloist_repeat_t repeat)
+{
+    snprintf(app->snap.playback.status, sizeof(app->snap.playback.status), "%s", status);
+    app->snap.playback.shuffle = shuffle;
+    app->snap.playback.repeat = repeat;
+}
+
+static void test_tui_repeat_plan_and_ascii_mode(void)
+{
+    soloist_cmd_type_t first;
+    soloist_cmd_type_t second;
+    bool first_on = true;
+    bool second_on = false;
+
+    /* The flag that is switched off always goes first (documented order, as in `spotic repeat`). */
+    CHECK(tui_repeat_plan(SOLOIST_REPEAT_OFF, &first, &first_on, &second, &second_on));
+    CHECK(first == SOLOIST_CMD_SET_REPEAT_TRACK && !first_on && second == SOLOIST_CMD_SET_REPEAT_CONTEXT && !second_on);
+    CHECK(tui_repeat_plan(SOLOIST_REPEAT_CONTEXT, &first, &first_on, &second, &second_on));
+    CHECK(first == SOLOIST_CMD_SET_REPEAT_TRACK && !first_on && second == SOLOIST_CMD_SET_REPEAT_CONTEXT && second_on);
+    CHECK(tui_repeat_plan(SOLOIST_REPEAT_TRACK, &first, &first_on, &second, &second_on));
+    CHECK(first == SOLOIST_CMD_SET_REPEAT_CONTEXT && !first_on && second == SOLOIST_CMD_SET_REPEAT_TRACK && second_on);
+    CHECK(!tui_repeat_plan((soloist_repeat_t)7, &first, &first_on, &second, &second_on));
+
+    /* ASCII mode: explicit switch first, then TERM, then the POSIX locale. */
+    CHECK(!tui_ascii_mode(NULL, NULL, NULL, NULL, NULL, false));                      /* nothing set: UTF-8 (Termux) */
+    CHECK(tui_ascii_mode("1", NULL, "en_US.UTF-8", NULL, NULL, false));               /* forced */
+    CHECK(!tui_ascii_mode("0", "linux", "C", NULL, NULL, false));                     /* forced UTF-8 wins */
+    CHECK(tui_ascii_mode("yes", NULL, NULL, NULL, NULL, true));
+    CHECK(tui_ascii_mode(NULL, "linux", NULL, NULL, NULL, true));
+    CHECK(tui_ascii_mode(NULL, "dumb", "en_US.UTF-8", NULL, NULL, false));
+    CHECK(!tui_ascii_mode(NULL, "xterm-256color", "en_US.UTF-8", NULL, NULL, false));
+    CHECK(tui_ascii_mode(NULL, "xterm", "C", NULL, NULL, false));                     /* a C locale cannot show UTF-8 */
+    CHECK(tui_ascii_mode(NULL, "xterm", NULL, NULL, "POSIX", false));
+    CHECK(!tui_ascii_mode(NULL, "xterm", NULL, NULL, "it_IT.utf8", false));
+    CHECK(!tui_ascii_mode(NULL, "xterm", NULL, NULL, "it_IT.UTF-8", false));
+    CHECK(tui_ascii_mode(NULL, "xterm", NULL, NULL, "it_IT.ISO-8859-1", false));
+    CHECK(!tui_ascii_mode(NULL, "xterm", "C.UTF-8", "C", "C", false));                /* LC_ALL decides */
+    CHECK(tui_ascii_mode(NULL, "xterm", "", "C", "en_US.UTF-8", false));              /* empty LC_ALL: LC_CTYPE decides */
+    CHECK(!tui_ascii_mode(NULL, "xterm", "", "", "en_US.UTF-8", false));
+    CHECK(!tui_ascii_mode(NULL, "xterm", "C", NULL, NULL, true));                     /* Windows ignores the locale */
+    CHECK(tui_ascii_mode(NULL, "xterm", NULL, NULL, "xUTF-", false));               /* a truncated name never reads past the end */
+}
+
+static void test_tui_key_map(void)
+{
+    tui_app_t app;
+    tui_scmd_t cmd;
+    const char *sections = "aApPcCrR";
+    const tui_section_t expected[] = {TUI_SECTION_ARTISTS, TUI_SECTION_ARTISTS, TUI_SECTION_PLAYLISTS,
+                                      TUI_SECTION_PLAYLISTS, TUI_SECTION_PODCASTS, TUI_SECTION_PODCASTS,
+                                      TUI_SECTION_RADIO, TUI_SECTION_RADIO};
+    size_t i;
+
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(app.section == TUI_SECTION_ARTISTS && app.focus == TUI_FOCUS_LEFT && app.level == 1U);
+    CHECK(!app.help_open && !app.should_quit && app.dirty);
+
+    /* Tab swaps the focus both ways. */
+    CHECK(press_none(&app, key_of(TUI_KEY_TAB)) && app.focus == TUI_FOCUS_RIGHT);
+    CHECK(press_none(&app, key_of(TUI_KEY_TAB)) && app.focus == TUI_FOCUS_LEFT);
+
+    /* A/P/C/R (either case) select the section and bring the focus back to the left. */
+    for (i = 0U; i < 8U; ++i) {
+        app.focus = TUI_FOCUS_RIGHT;
+        app.level = 3U;
+        app.dirty = false;
+        CHECK(press_none(&app, key_char(sections[i])));
+        CHECK(app.section == expected[i] && app.focus == TUI_FOCUS_LEFT && app.level == 1U && app.dirty);
+    }
+    CHECK(press_none(&app, key_char('f')) && app.section == TUI_SECTION_FIND);
+    CHECK(press_none(&app, key_char('r')) && app.section == TUI_SECTION_RADIO);
+    CHECK(press_none(&app, key_char('/')) && app.section == TUI_SECTION_FIND);
+    CHECK(press_none(&app, key_char('F')) && app.section == TUI_SECTION_FIND);
+
+    /* Keys without a meaning change nothing. */
+    app.section = TUI_SECTION_PLAYLISTS;
+    CHECK(press_none(&app, key_char('z')) && press_none(&app, key_of(TUI_KEY_ENTER)) && press_none(&app, key_of(TUI_KEY_UP)));
+    CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && press_none(&app, key_of(TUI_KEY_BACKSPACE)));
+    {
+        tui_input_event_t multibyte = key_of(TUI_KEY_CHAR);
+
+        memcpy(multibyte.utf8, "\xC3\xA9", 3U); /* a multi-byte character is never a command letter */
+        multibyte.utf8_len = 2U;
+        CHECK(press_none(&app, multibyte));
+    }
+    CHECK(app.section == TUI_SECTION_PLAYLISTS && !app.should_quit && !app.help_open);
+
+    /* Esc at level 1 does nothing and never quits; Q / Ctrl+C do. */
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.should_quit);
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.should_quit);
+    CHECK(press_none(&app, key_char('q')) && app.should_quit);
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(press_none(&app, key_char('Q')) && app.should_quit);
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(press_none(&app, key_of(TUI_KEY_CTRL_C)) && app.should_quit);
+
+    /* Space: pause only while "playing", resume in every other state (never a stop). */
+    tui_app_init(&app, 80U, 24U, false);
+    app_set_state(&app, "playing", false, SOLOIST_REPEAT_OFF);
+    CHECK(press(&app, key_of(TUI_KEY_SPACE), &cmd) && cmd.kind == TUI_SCMD_PAUSE);
+    {
+        const char *others[] = {"paused", "idle", "buffering", ""};
+
+        for (i = 0U; i < 4U; ++i) {
+            app_set_state(&app, others[i], false, SOLOIST_REPEAT_OFF);
+            CHECK(press(&app, key_of(TUI_KEY_SPACE), &cmd) && cmd.kind == TUI_SCMD_PLAY_RESUME);
+        }
+    }
+
+    /* Left / Right: previous / next track. */
+    CHECK(press(&app, key_of(TUI_KEY_LEFT), &cmd) && cmd.kind == TUI_SCMD_SKIP_PREV);
+    CHECK(press(&app, key_of(TUI_KEY_RIGHT), &cmd) && cmd.kind == TUI_SCMD_SKIP_NEXT);
+
+    /* S flips the *reported* shuffle; T walks off > context > track > off. */
+    app_set_state(&app, "paused", false, SOLOIST_REPEAT_OFF);
+    CHECK(press(&app, key_char('s'), &cmd) && cmd.kind == TUI_SCMD_SET_SHUFFLE && cmd.enabled);
+    app_set_state(&app, "paused", true, SOLOIST_REPEAT_OFF);
+    CHECK(press(&app, key_char('S'), &cmd) && cmd.kind == TUI_SCMD_SET_SHUFFLE && !cmd.enabled);
+    app_set_state(&app, "paused", false, SOLOIST_REPEAT_OFF);
+    CHECK(press(&app, key_char('t'), &cmd) && cmd.kind == TUI_SCMD_SET_REPEAT && cmd.repeat == SOLOIST_REPEAT_CONTEXT);
+    app_set_state(&app, "paused", false, SOLOIST_REPEAT_CONTEXT);
+    CHECK(press(&app, key_char('T'), &cmd) && cmd.kind == TUI_SCMD_SET_REPEAT && cmd.repeat == SOLOIST_REPEAT_TRACK);
+    app_set_state(&app, "paused", false, SOLOIST_REPEAT_TRACK);
+    CHECK(press(&app, key_char('t'), &cmd) && cmd.kind == TUI_SCMD_SET_REPEAT && cmd.repeat == SOLOIST_REPEAT_OFF);
+
+    /* A resize only asks for a redraw. */
+    app.dirty = false;
+    CHECK(press_none(&app, key_of(TUI_KEY_RESIZE)) && app.dirty);
+}
+
+static void test_tui_help_popup(void)
+{
+    tui_app_t app;
+    tui_scmd_t cmd;
+    unsigned x;
+    unsigned y;
+    unsigned w;
+    unsigned h;
+    unsigned content;
+    unsigned i;
+
+    /* Geometry: min(cols - 4, 84) x min(rows - 4, 24), centred; the text area loses 3 rows. */
+    tui_help_geometry(120U, 40U, &x, &y, &w, &h, &content);
+    CHECK(w == 84U && h == 24U && x == 18U && y == 8U && content == 21U);
+    tui_help_geometry(60U, 16U, &x, &y, &w, &h, &content);
+    CHECK(w == 56U && h == 12U && x == 2U && y == 2U && content == 9U);
+    tui_help_geometry(2U, 2U, &x, &y, &w, &h, &content); /* degenerate sizes stay sane */
+    CHECK(w >= 1U && h >= 1U && content >= 1U);
+
+    /* The text is fixed, plain ASCII and narrow enough for the smallest terminal. */
+    CHECK(tui_help_line_count() >= 20U && tui_help_line(tui_help_line_count()) == NULL);
+    for (i = 0U; i < tui_help_line_count(); ++i) {
+        const char *line = tui_help_line(i);
+        const char *p;
+
+        CHECK(line != NULL && tui_display_width(line) <= 50U);
+        for (p = line; *p != '\0'; ++p) {
+            CHECK((unsigned char)*p >= 0x20U && (unsigned char)*p < 0x7FU);
+        }
+    }
+    CHECK_STR(tui_help_line(0U), "Sections");
+
+    /* Every key of the map is documented. */
+    {
+        static const char *const must_mention[] = {"Space", "Left", "Right", "Shuffle", "Repeat", "Tab", "PgUp/PgDn",
+                                                    "Enter", "Esc", "F1", "Quit", "Artists", "Playlists", "Podcasts",
+                                                    "Radio", "Search"};
+        size_t m;
+
+        for (m = 0U; m < sizeof(must_mention) / sizeof(must_mention[0]); ++m) {
+            bool found = false;
+
+            for (i = 0U; i < tui_help_line_count() && !found; ++i) {
+                found = strstr(tui_help_line(i), must_mention[m]) != NULL;
+            }
+            CHECK(found);
+        }
+    }
+
+    /* Open with H or F1, close with H, F1 or Esc; the scroll restarts at the top. */
+    tui_app_init(&app, 60U, 16U, false);
+    CHECK(tui_app_help_max_scroll(&app) == tui_help_line_count() - 9U);
+    CHECK(press_none(&app, key_char('h')) && app.help_open);
+    CHECK(press_none(&app, key_of(TUI_KEY_DOWN)) && app.help_scroll == 1U);
+    CHECK(press_none(&app, key_char('H')) && !app.help_open);
+    CHECK(press_none(&app, key_of(TUI_KEY_F1)) && app.help_open && app.help_scroll == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_F1)) && !app.help_open);
+    CHECK(press_none(&app, key_of(TUI_KEY_F1)) && app.help_open);
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.help_open && !app.should_quit);
+
+    /* While it is open nothing underneath reacts, playback keys included. */
+    app.section = TUI_SECTION_ARTISTS;
+    CHECK(press_none(&app, key_char('h')) && app.help_open);
+    CHECK(press_none(&app, key_char('p')) && press_none(&app, key_char('r')) && press_none(&app, key_char('f')));
+    CHECK(press_none(&app, key_of(TUI_KEY_TAB)) && app.focus == TUI_FOCUS_LEFT);
+    CHECK(press_none(&app, key_of(TUI_KEY_SPACE)) && press_none(&app, key_of(TUI_KEY_LEFT)) &&
+          press_none(&app, key_of(TUI_KEY_RIGHT)) && press_none(&app, key_char('s')) && press_none(&app, key_char('t')));
+    CHECK(app.section == TUI_SECTION_ARTISTS && app.help_open);
+
+    /* Scrolling is clamped to 0..max (9 text rows here: 24 lines, page = 8). */
+    {
+        const unsigned max_scroll = tui_app_help_max_scroll(&app);
+
+        CHECK(max_scroll == tui_help_line_count() - 9U);
+        CHECK(press_none(&app, key_of(TUI_KEY_UP)) && app.help_scroll == 0U);
+        CHECK(press_none(&app, key_of(TUI_KEY_DOWN)) && press_none(&app, key_of(TUI_KEY_DOWN)) &&
+              press_none(&app, key_of(TUI_KEY_DOWN)) && app.help_scroll == 3U);
+        CHECK(press_none(&app, key_of(TUI_KEY_UP)) && app.help_scroll == 2U);
+        CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && app.help_scroll == 10U);
+        CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && app.help_scroll == max_scroll);
+        CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && press_none(&app, key_of(TUI_KEY_DOWN)) && app.help_scroll == max_scroll);
+        CHECK(press_none(&app, key_of(TUI_KEY_PGUP)) && app.help_scroll == max_scroll - 8U);
+        CHECK(press_none(&app, key_of(TUI_KEY_HOME)) && app.help_scroll == 0U);
+        CHECK(press_none(&app, key_of(TUI_KEY_PGUP)) && app.help_scroll == 0U);
+        CHECK(press_none(&app, key_of(TUI_KEY_END)) && app.help_scroll == max_scroll);
+
+        /* A bigger terminal shows more text and clamps an old scroll position. */
+        tui_app_resize(&app, 120U, 40U);
+        CHECK(tui_app_help_max_scroll(&app) == tui_help_line_count() - 21U && app.help_scroll == tui_app_help_max_scroll(&app));
+        tui_app_resize(&app, 60U, 16U);
+        CHECK(tui_app_help_max_scroll(&app) == max_scroll);
+    }
+
+    /* Q still quits from inside Help, Ctrl+C too. */
+    CHECK(press_none(&app, key_char('q')) && app.should_quit);
+    tui_app_init(&app, 60U, 16U, false);
+    app.help_open = true;
+    CHECK(press_none(&app, key_of(TUI_KEY_CTRL_C)) && app.should_quit);
+    CHECK(!press(&app, key_char('q'), &cmd));
+}
+
+static void test_tui_app_sync_and_tick(void)
+{
+    tui_app_t app;
+    tui_soloist_snapshot_t snap;
+    soloist_event_t ev;
+
+    memset(&snap, 0, sizeof(snap));
+    tui_app_init(&app, 80U, 24U, false);
+
+    /* Same version: nothing copied, nothing dirty. */
+    app.dirty = false;
+    CHECK(!tui_app_sync(&app, &snap, 1000U) && !app.dirty);
+
+    snap.version = 3U;
+    snap.connected = true;
+    snap.logged_in = true;
+    CHECK(soloist_parse_event(STATE_JSON, strlen(STATE_JSON), &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(soloist_playback_apply_event(&snap.playback, &ev, 1000U, 0U));
+    CHECK(tui_app_sync(&app, &snap, 1000U) && app.dirty && app.snap.connected);
+    CHECK_STR(app.snap.playback.title, "My Song");
+    CHECK(!tui_app_toast_active(&app, 1000U));
+
+    /* An error raises a toast that lasts TUI_TOAST_MS, even when the same text comes again. */
+    snap.version = 4U;
+    snap.error_seq = 1U;
+    snprintf(snap.last_error, sizeof(snap.last_error), "%s", "command requires authentication");
+    CHECK(tui_app_sync(&app, &snap, 2000U));
+    CHECK_STR(app.toast, "command requires authentication");
+    CHECK(tui_app_toast_active(&app, 2000U) && tui_app_toast_active(&app, 2000U + TUI_TOAST_MS - 1U));
+    CHECK(!tui_app_toast_active(&app, 2000U + TUI_TOAST_MS));
+    snap.version = 5U;
+    snap.error_seq = 2U;
+    CHECK(tui_app_sync(&app, &snap, 9000U) && tui_app_toast_active(&app, 9500U));
+    snap.version = 6U; /* a change without a new error keeps the old toast untouched */
+    CHECK(tui_app_sync(&app, &snap, 9100U) && app.toast_until_ms == 9000U + TUI_TOAST_MS);
+    app.toast_until_ms = 0U;
+
+    /* The counter: elapsed seconds advance only while playing; a frame is due once per second. */
+    tui_app_mark_drawn(&app, 1000U);
+    CHECK(!app.dirty && app.drawn_second == 45U && tui_app_elapsed_second(&app, 1000U) == 45U);
+    tui_app_tick(&app, 1400U);
+    CHECK(!app.dirty);
+    tui_app_tick(&app, 2000U);
+    CHECK(app.dirty && tui_app_elapsed_second(&app, 2000U) == 46U);
+    tui_app_mark_drawn(&app, 2000U);
+    snprintf(app.snap.playback.status, sizeof(app.snap.playback.status), "%s", "paused");
+    app.snap.playback.position_ms = 46000U; /* frozen */
+    app.snap.playback.position_updated_ms = 2000U;
+    tui_app_tick(&app, 60000U);
+    CHECK(!app.dirty);
+
+    /* A toast that expires needs one more frame, to erase it. */
+    app.toast_until_ms = 61000U;
+    tui_app_mark_drawn(&app, 60000U);
+    CHECK(app.drawn_toast);
+    tui_app_tick(&app, 60500U);
+    CHECK(!app.dirty);
+    tui_app_tick(&app, 61000U);
+    CHECK(app.dirty);
+    tui_app_mark_drawn(&app, 61000U);
+    CHECK(!app.drawn_toast && !app.dirty);
+}
+
+/** Text of one row of the back grid (wide-character halves are skipped). */
+static void row_text(const tui_screen_t *scr, unsigned y, char *out, size_t cap)
+{
+    size_t used = 0U;
+    unsigned x;
+
+    for (x = 0U; x < scr->cols; ++x) {
+        const tui_cell_t *c = cell_at(scr, x, y);
+
+        if (c->utf8_len == 0U || used + c->utf8_len + 1U > cap) {
+            continue;
+        }
+        memcpy(out + used, c->utf8, c->utf8_len);
+        used += c->utf8_len;
+    }
+    out[used] = '\0';
+}
+
+static bool row_has(const tui_screen_t *scr, unsigned y, const char *needle)
+{
+    char row[2048];
+
+    row_text(scr, y, row, sizeof(row));
+    return strstr(row, needle) != NULL;
+}
+
+static void app_with_song(tui_app_t *app, unsigned cols, unsigned rows, bool ascii)
+{
+    soloist_event_t ev;
+
+    tui_app_init(app, cols, rows, ascii);
+    CHECK(soloist_parse_event(STATE_JSON, strlen(STATE_JSON), &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
+    CHECK(soloist_playback_apply_event(&app->snap.playback, &ev, 1000U, 0U));
+    app->snap.connected = true;
+    app->snap.logged_in = true;
+}
+
+static void test_tui_layout_text_and_now_playing(void)
+{
+    tui_layout_t lay;
+    tui_app_t app;
+    char out[1024];
+    char small[8];
+    unsigned width;
+
+    /* Geometry. */
+    CHECK(!tui_layout_compute(59U, 16U, &lay) && !tui_layout_compute(60U, 15U, &lay));
+    CHECK(tui_layout_compute(60U, 16U, &lay));
+    CHECK(lay.left_w == 23U && lay.divider_x == 24U && lay.right_x == 25U && lay.right_w == 34U);
+    CHECK(lay.header_y == 1U && lay.header_sep_y == 4U && lay.body_y == 5U && lay.body_h == 8U);
+    CHECK(lay.footer_sep_y == 13U && lay.footer_y == 14U);
+    CHECK(tui_layout_compute(100U, 24U, &lay) && lay.left_w == 25U && lay.right_w == 72U);
+    CHECK(tui_layout_compute(120U, 30U, &lay) && lay.left_w == 30U && lay.body_h == 22U);
+    CHECK(tui_layout_compute(512U, 256U, &lay) && lay.left_w == 30U && lay.right_w == 479U);
+
+    /* tui_fit_text. */
+    CHECK(tui_fit_text("Hello", 5U, out, sizeof(out)) == 5U && strcmp(out, "Hello") == 0);
+    CHECK(tui_fit_text("Hello", 4U, out, sizeof(out)) == 4U && strcmp(out, "Hel\xE2\x80\xA6") == 0);
+    CHECK(tui_fit_text("Hello", 1U, out, sizeof(out)) == 1U && strcmp(out, "\xE2\x80\xA6") == 0);
+    CHECK(tui_fit_text("Hello", 0U, out, sizeof(out)) == 0U && out[0] == '\0');
+    CHECK(tui_fit_text("", 5U, out, sizeof(out)) == 0U && out[0] == '\0');
+    CHECK(tui_fit_text(NULL, 5U, out, sizeof(out)) == 0U);
+    CHECK(tui_fit_text("Hello", 9U, out, 0U) == 0U);
+    /* Wide characters are never split: 20 columns of katakana cut to 7 give 3 characters (6) + the ellipsis. */
+    CHECK(tui_fit_text("\xE3\x82\xB5\xE3\x82\xB6\xE3\x83\xB3\xE3\x82\xAA\xE3\x83\xBC\xE3\x83\xAB\xE3\x82\xB9\xE3\x82\xBF",
+                       7U, out, sizeof(out)) == 7U);
+    CHECK(tui_display_width(out) == 7U && is_valid_utf8(out));
+    CHECK(tui_fit_text("\xE3\x82\xB5\xE3\x82\xB6\xE3\x83\xB3\xE3\x82\xAA", 6U, out, sizeof(out)) == 5U);
+    CHECK(strcmp(out, "\xE3\x82\xB5\xE3\x82\xB6\xE2\x80\xA6") == 0);
+    /* Bad bytes and controls are copied as '?', the buffer limit is respected. */
+    CHECK(tui_fit_text("a\xFF" "b\x1b" "c", 3U, out, sizeof(out)) == 3U && strcmp(out, "a?\xE2\x80\xA6") == 0);
+    CHECK(tui_fit_text("abcdefghijklmnop", 10U, small, sizeof(small)) <= 10U && strlen(small) < sizeof(small) &&
+          is_valid_utf8(small));
+    /* A cut needs 4 bytes (ellipsis + terminator): a smaller buffer gets an empty text, never an overflow. */
+    {
+        char tiny[8];
+
+        memset(tiny, 'X', sizeof(tiny));
+        CHECK(tui_fit_text("Hello", 3U, tiny, 3U) == 0U && tiny[0] == '\0' && tiny[3] == 'X');
+        memset(tiny, 'X', sizeof(tiny));
+        CHECK(tui_fit_text("Hello", 3U, tiny, 4U) == 1U && strcmp(tiny, "\xE2\x80\xA6") == 0 && tiny[4] == 'X');
+        memset(tiny, 'X', sizeof(tiny));
+        CHECK(tui_fit_text("Hi", 3U, tiny, 3U) == 2U && strcmp(tiny, "Hi") == 0 && tiny[3] == 'X');
+    }
+
+    /* Footer: three tiers, each fits the inside of a terminal of that width. */
+    CHECK(strstr(tui_footer_text(104U), "Play/Pause(Space)") != NULL && strstr(tui_footer_text(104U), "(S)huffle") != NULL);
+    /* Left/Right change the track in every tier (they are not a back/forward navigation). */
+    CHECK(strstr(tui_footer_text(104U), "(\xE2\x86\x90/\xE2\x86\x92)Track") != NULL && strstr(tui_footer_text(104U), "Back") == NULL);
+    CHECK(strstr(tui_footer_text(80U), "(Space)Play/Pause") != NULL && strstr(tui_footer_text(103U), "(Q)uit") != NULL);
+    CHECK(strstr(tui_footer_text(60U), "(Space)Play|") != NULL && strstr(tui_footer_text(79U), "(Q)uit") != NULL);
+    CHECK(strcmp(tui_footer_text(104U), tui_footer_text(500U)) == 0 && strcmp(tui_footer_text(104U), tui_footer_text(103U)) != 0);
+    /* The row has a one-column margin on each side of the inner width. */
+    CHECK(tui_display_width(tui_footer_text(104U)) <= 101U && tui_display_width(tui_footer_text(80U)) <= 77U &&
+          tui_display_width(tui_footer_text(60U)) <= 57U && tui_display_width(tui_footer_text(79U)) <= 76U);
+
+    /* Now Playing: the exact format, playing and paused. */
+    app_with_song(&app, 80U, 24U, false);
+    CHECK(tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out)) == tui_display_width(out));
+    CHECK_STR(out, "00:45 | My Song | 03:30 | \xE2\x96\xB6 | SHF:ON | RPT:CTX");
+    CHECK_STR(tui_section_name(TUI_SECTION_ARTISTS), "Artists");
+    (void)tui_format_now_playing(&app, 3000U, 100U, out, sizeof(out));
+    CHECK(strncmp(out, "00:47 | My Song", 15U) == 0);
+    snprintf(app.snap.playback.status, sizeof(app.snap.playback.status), "%s", "paused");
+    app.snap.playback.shuffle = false;
+    app.snap.playback.repeat = SOLOIST_REPEAT_TRACK;
+    app.snap.playback.position_ms = 45000U;
+    app.snap.playback.position_updated_ms = 1000U;
+    (void)tui_format_now_playing(&app, 90000U, 100U, out, sizeof(out)); /* frozen while paused */
+    CHECK_STR(out, "00:45 | My Song | 03:30 | \xE2\x8F\xB8 | SHF:OFF | RPT:TRK");
+    CHECK(strstr(out, "\xE2\x96\xA0") == NULL); /* never a stop square */
+    app.snap.playback.repeat = SOLOIST_REPEAT_OFF;
+    (void)tui_format_now_playing(&app, 90000U, 100U, out, sizeof(out));
+    CHECK(strstr(out, "RPT:OFF") != NULL);
+
+    /* ASCII mode swaps the icons. */
+    app.ascii = true;
+    (void)tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out));
+    CHECK_STR(out, "00:45 | My Song | 03:30 | || | SHF:OFF | RPT:OFF");
+    snprintf(app.snap.playback.status, sizeof(app.snap.playback.status), "%s", "playing");
+    (void)tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out));
+    CHECK_STR(out, "00:45 | My Song | 03:30 | > | SHF:OFF | RPT:OFF");
+    app.ascii = false;
+
+    /* No track: placeholders; any non-playing status shows the pause icon. */
+    tui_app_init(&app, 80U, 24U, false);
+    (void)tui_format_now_playing(&app, 5000U, 100U, out, sizeof(out));
+    CHECK_STR(out, "00:00 | No Song | 00:00 | \xE2\x8F\xB8 | SHF:OFF | RPT:OFF");
+    app_set_state(&app, "buffering", true, SOLOIST_REPEAT_CONTEXT);
+    (void)tui_format_now_playing(&app, 5000U, 100U, out, sizeof(out));
+    CHECK_STR(out, "00:00 | No Song | 00:00 | \xE2\x8F\xB8 | SHF:ON | RPT:CTX");
+
+    /* One hour or more switches to H:MM:SS. */
+    app_with_song(&app, 80U, 24U, false);
+    app.snap.playback.duration_ms = 3700000U;
+    app.snap.playback.position_ms = 3661000U;
+    app.snap.playback.position_updated_ms = 1000U;
+    (void)tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out));
+    CHECK(strncmp(out, "1:01:01 | My Song | 1:01:40 |", 29U) == 0);
+
+    /* A long title is cut with "...", the times, the icon and both badges stay whole at every width. */
+    app_with_song(&app, 80U, 24U, false);
+    memset(app.snap.playback.title, 'x', 200U);
+    app.snap.playback.title[200] = '\0';
+    for (width = 40U; width <= 130U; ++width) {
+        const unsigned used = tui_format_now_playing(&app, 1000U, width, out, sizeof(out));
+
+        CHECK(used <= width && used == tui_display_width(out));
+        CHECK(strstr(out, "SHF:ON") != NULL && strstr(out, "RPT:CTX") != NULL && strstr(out, "\xE2\x96\xB6") != NULL);
+        CHECK(strstr(out, "03:30") != NULL && strncmp(out, "00:45", 5U) == 0 && strstr(out, "\xE2\x80\xA6") != NULL);
+        CHECK(strlen(out) >= 20U && strcmp(out + strlen(out) - 7U, "RPT:CTX") == 0);
+    }
+    /* The compact form (no spaces around the bars) keeps a few title columns at the minimum width. */
+    CHECK(tui_format_now_playing(&app, 1000U, 34U, out, sizeof(out)) <= 34U && strstr(out, " | ") == NULL);
+    CHECK(strstr(out, "xx") != NULL || strstr(out, "x\xE2\x80\xA6") != NULL);
+    CHECK(tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out)) <= 100U && strstr(out, " | ") != NULL);
+    /* Even with no room at all the badges survive and nothing overflows the buffer. */
+    (void)tui_format_now_playing(&app, 1000U, 5U, out, sizeof(out));
+    CHECK(strstr(out, "RPT:CTX") != NULL && strstr(out, "xxx") == NULL);
+    CHECK(tui_format_now_playing(&app, 1000U, 100U, small, sizeof(small)) < 8U);
+    CHECK(tui_format_now_playing(&app, 1000U, 100U, out, 0U) == 0U);
+
+    /* Hostile titles never put a control byte on screen. */
+    snprintf(app.snap.playback.title, sizeof(app.snap.playback.title), "%s", "A\x1b[2Jb");
+    (void)tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out));
+    {
+        tui_screen_t scr;
+
+        CHECK(tui_screen_init(&scr, 100U, 3U) == 0);
+        (void)tui_screen_put_text(&scr, 0U, 0U, 100U, out, k_plain, false);
+        CHECK(row_has(&scr, 0U, "A?[2Jb") && !row_has(&scr, 0U, "\x1b"));
+        tui_screen_free(&scr);
+    }
+}
+
+static void check_frame_borders(const tui_screen_t *scr)
+{
+    unsigned y;
+
+    CHECK(cell_is(scr, 0U, 0U, "\xE2\x95\xAD", 1U) && cell_is(scr, scr->cols - 1U, 0U, "\xE2\x95\xAE", 1U));
+    CHECK(cell_is(scr, 0U, scr->rows - 1U, "\xE2\x95\xB0", 1U) && cell_is(scr, scr->cols - 1U, scr->rows - 1U, "\xE2\x95\xAF", 1U));
+    for (y = 1U; y + 1U < scr->rows; ++y) {
+        CHECK(!cell_is_blank(scr, 0U, y) && !cell_is_blank(scr, scr->cols - 1U, y));
+    }
+}
+
+static void test_tui_render(void)
+{
+    static const unsigned sizes[][2] = {{120U, 30U}, {80U, 24U}, {60U, 16U}, {104U, 20U}, {200U, 60U}};
+    tui_app_t app;
+    tui_screen_t scr;
+    tui_layout_t lay;
+    char row[2048];
+    size_t s;
+
+    for (s = 0U; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        const unsigned cols = sizes[s][0];
+        const unsigned rows = sizes[s][1];
+
+        app_with_song(&app, cols, rows, false);
+        CHECK(tui_screen_init(&scr, cols, rows) == 0);
+        CHECK(tui_layout_compute(cols, rows, &lay));
+        tui_render(&app, &scr, 1000U);
+        check_frame_borders(&scr);
+
+        /* Menu, section title, Now Playing and footer are where the layout says. */
+        CHECK(row_has(&scr, 1U, "(F)ind / Search:") && row_has(&scr, 2U, "(A)rtist - (P)laylist") &&
+              row_has(&scr, 3U, "Pod(C)ast - (R)adio"));
+        row_text(&scr, 1U, row, sizeof(row));
+        CHECK(strstr(row, "\xE2\x94\x82 Artists") != NULL);
+        CHECK(row_has(&scr, 2U, "00:45") && row_has(&scr, 2U, "SHF:ON") && row_has(&scr, 2U, "RPT:CTX") && row_has(&scr, 2U, "\xE2\x96\xB6"));
+        CHECK(row_has(&scr, lay.footer_y, "(H)elp"));
+        CHECK(cell_is(&scr, 0U, lay.header_sep_y, "\xE2\x94\x9C", 1U) && cell_is(&scr, cols - 1U, lay.header_sep_y, "\xE2\x94\xA4", 1U));
+        CHECK(cell_is(&scr, lay.divider_x, 0U, "\xE2\x94\xAC", 1U) && cell_is(&scr, lay.divider_x, lay.header_sep_y, "\xE2\x94\xBC", 1U));
+        CHECK(cell_is(&scr, lay.divider_x, lay.footer_sep_y, "\xE2\x94\xB4", 1U) && cell_is(&scr, lay.divider_x, 2U, "\xE2\x94\x82", 1U));
+        CHECK(row_has(&scr, lay.body_y, "Artists") && row_has(&scr, lay.body_y, "Content"));
+        /* The Now Playing line never leaves the right-hand column. */
+        CHECK(cell_is(&scr, lay.divider_x, 2U, "\xE2\x94\x82", 1U) && cell_is(&scr, cols - 1U, 2U, "\xE2\x94\x82", 1U));
+        CHECK(tui_screen_build_diff(&scr) == 0 && scr.out_len > 0U);
+        tui_screen_free(&scr);
+    }
+
+    /* The wide footer only appears from 104 columns. */
+    app_with_song(&app, 104U, 20U, false);
+    CHECK(tui_screen_init(&scr, 104U, 20U) == 0);
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, 18U, "Play/Pause(Space)") && row_has(&scr, 18U, "Repea(T)"));
+    tui_screen_free(&scr);
+    app_with_song(&app, 80U, 24U, false);
+    CHECK(tui_screen_init(&scr, 80U, 24U) == 0);
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, 22U, "(Space)Play/Pause") && row_has(&scr, 22U, "(Q)uit"));
+
+    /* The active section is highlighted (reverse + green) and only it. */
+    CHECK(cell_at(&scr, 2U, 2U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 2U, 2U)->style.fg == TUI_COLOR_GREEN);
+    CHECK(cell_at(&scr, 9U, 2U)->style.attr == TUI_ATTR_REVERSE); /* "(A)rtist" is 8 cells, from column 2 */
+    CHECK(cell_at(&scr, 10U, 2U)->style.attr == TUI_ATTR_NONE && cell_at(&scr, 13U, 2U)->style.attr == TUI_ATTR_NONE);
+    CHECK(cell_at(&scr, 2U, 1U)->style.attr == TUI_ATTR_NONE && cell_at(&scr, 2U, 3U)->style.attr == TUI_ATTR_NONE);
+    app.section = TUI_SECTION_PLAYLISTS;
+    tui_render(&app, &scr, 1000U);
+    CHECK(cell_at(&scr, 2U, 2U)->style.attr == TUI_ATTR_NONE && cell_at(&scr, 13U, 2U)->style.attr == TUI_ATTR_REVERSE);
+    CHECK(cell_at(&scr, 22U, 2U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 12U, 2U)->style.attr == TUI_ATTR_NONE);
+    CHECK(row_has(&scr, 1U, "\xE2\x94\x82 Playlists"));
+    app.section = TUI_SECTION_PODCASTS;
+    tui_render(&app, &scr, 1000U);
+    CHECK(cell_at(&scr, 2U, 3U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 10U, 3U)->style.attr == TUI_ATTR_REVERSE);
+    CHECK(cell_at(&scr, 11U, 3U)->style.attr == TUI_ATTR_NONE);
+    app.section = TUI_SECTION_RADIO;
+    tui_render(&app, &scr, 1000U);
+    CHECK(cell_at(&scr, 14U, 3U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 2U, 3U)->style.attr == TUI_ATTR_NONE);
+    app.section = TUI_SECTION_FIND;
+    tui_render(&app, &scr, 1000U);
+    CHECK(cell_at(&scr, 2U, 1U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 17U, 1U)->style.attr == TUI_ATTR_REVERSE);
+    CHECK(cell_at(&scr, 18U, 1U)->style.attr == TUI_ATTR_NONE);
+    CHECK(row_has(&scr, 1U, "Search:") && row_has(&scr, 5U, "Results"));
+
+    /* The panel that has the focus has the green title. */
+    app.section = TUI_SECTION_ARTISTS;
+    app.focus = TUI_FOCUS_LEFT;
+    tui_render(&app, &scr, 1000U);
+    CHECK(tui_layout_compute(80U, 24U, &lay));
+    CHECK(cell_at(&scr, 2U, lay.body_y)->style.fg == TUI_COLOR_GREEN && (cell_at(&scr, 2U, lay.body_y)->style.attr & TUI_ATTR_BOLD) != 0U);
+    CHECK(cell_at(&scr, lay.right_x + 1U, lay.body_y)->style.fg == TUI_COLOR_DEFAULT &&
+          (cell_at(&scr, lay.right_x + 1U, lay.body_y)->style.attr & TUI_ATTR_DIM) != 0U);
+    app.focus = TUI_FOCUS_RIGHT;
+    tui_render(&app, &scr, 1000U);
+    CHECK(cell_at(&scr, lay.right_x + 1U, lay.body_y)->style.fg == TUI_COLOR_GREEN && cell_at(&scr, 2U, lay.body_y)->style.fg == TUI_COLOR_DEFAULT);
+
+    /* Status messages in the third header row: toast first, then connection problems. */
+    app.snap.connected = true;
+    CHECK(!row_has(&scr, 3U, "disconnected"));
+    app.snap.connected = false;
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, 3U, "Soloist disconnected - reconnecting..."));
+    app.snap.connected = true;
+    app.snap.logged_in = false;
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, 3U, "Soloist is not logged in") && !row_has(&scr, 3U, "disconnected"));
+    tui_app_set_toast(&app, "boom \x1b[31m", 1000U);
+    tui_render(&app, &scr, 1500U);
+    CHECK(row_has(&scr, 3U, "boom ?[31m") && !row_has(&scr, 3U, "not logged in"));
+    tui_render(&app, &scr, 1000U + TUI_TOAST_MS);
+    CHECK(!row_has(&scr, 3U, "boom") && row_has(&scr, 3U, "not logged in"));
+
+    /* The Help popup is drawn over the frame and scrolls. */
+    app.help_open = true;
+    app.help_scroll = 0U;
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, 2U, "\xE2\x95\xAD") && row_has(&scr, 2U, " Help ") && row_has(&scr, 3U, "Sections"));
+    CHECK(row_has(&scr, 20U, "scroll") && row_has(&scr, 20U, "Esc/H/F1 close"));
+    CHECK(row_has(&scr, 21U, "\xE2\x95\xB0"));
+    app.help_scroll = tui_app_help_max_scroll(&app);
+    tui_render(&app, &scr, 1000U);
+    CHECK(!row_has(&scr, 3U, "Sections") && row_has(&scr, 19U, "Quit"));
+    app.help_scroll = 999U; /* an out-of-range value is clamped at draw time */
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, 19U, "Quit"));
+    tui_screen_free(&scr);
+
+    /* Too small: a single notice, no frame. */
+    app_with_song(&app, 50U, 12U, false);
+    CHECK(tui_screen_init(&scr, 50U, 12U) == 0);
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, 6U, "Terminal too small (min 60x16)") && cell_is_blank(&scr, 0U, 0U));
+    CHECK(tui_screen_build_diff(&scr) == 0);
+    tui_screen_free(&scr);
+    CHECK(tui_screen_init(&scr, 59U, 40U) == 0);
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, 20U, "Terminal too small (min 60x16)"));
+    tui_screen_free(&scr);
+    CHECK(tui_screen_init(&scr, 12U, 2U) == 0); /* narrower than the notice: clipped, never outside */
+    tui_render(&app, &scr, 1000U);
+    CHECK(tui_screen_build_diff(&scr) == 0);
+    tui_screen_free(&scr);
+    CHECK(tui_screen_init(&scr, 1U, 1U) == 0);
+    tui_render(&app, &scr, 1000U);
+    tui_screen_free(&scr);
+}
+
+static void test_tui_render_ascii(void)
+{
+    tui_app_t app;
+    tui_screen_t scr;
+    tui_layout_t lay;
+    unsigned y;
+    unsigned x;
+    bool all_ascii = true;
+
+    app_with_song(&app, 80U, 24U, true);
+    app.help_open = true;
+    CHECK(tui_screen_init(&scr, 80U, 24U) == 0);
+    tui_render(&app, &scr, 1000U);
+    for (y = 0U; y < scr.rows; ++y) {
+        for (x = 0U; x < scr.cols; ++x) {
+            all_ascii = all_ascii && cell_at(&scr, x, y)->utf8_len == 1U && (unsigned char)cell_at(&scr, x, y)->utf8[0] < 0x80U;
+        }
+    }
+    CHECK(all_ascii && scr.ascii_borders);
+    CHECK(cell_is(&scr, 0U, 0U, "+", 1U) && row_has(&scr, 2U, "+"));
+    app.help_open = false;
+    tui_render(&app, &scr, 1000U);
+    CHECK(tui_layout_compute(80U, 24U, &lay));
+    CHECK(row_has(&scr, 2U, " > | SHF:ON") && row_has(&scr, lay.footer_y, "(^/v)Nav") && row_has(&scr, lay.footer_y, "(</>)Track"));
+    app_set_state(&app, "paused", true, SOLOIST_REPEAT_CONTEXT);
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, 2U, " || | SHF:ON"));
+    tui_screen_free(&scr);
+
+    /* UTF-8 mode on the same data really uses the glyphs. */
+    app.ascii = false;
+    CHECK(tui_screen_init(&scr, 80U, 24U) == 0);
+    tui_render(&app, &scr, 1000U);
+    CHECK(!scr.ascii_borders && row_has(&scr, 2U, "\xE2\x8F\xB8") && row_has(&scr, lay.footer_y, "(\xE2\x86\x91/\xE2\x86\x93)Nav"));
+    tui_screen_free(&scr);
+}
+
+/* ---------------------------------------------------- the Soloist worker thread */
+
+typedef struct {
+    spotic_socket_t listener;
+    platform_mutex_t mutex;
+    int max_connections;
+    int connections;
+    bool stop;
+    bool drop_now;       /* close the current connection */
+    bool refuse_shuffle; /* answer set_shuffle with an `error` event */
+    bool refuse_repeat_track; /* answer set_repeat_track with an `error` event */
+    bool mute_repeat_track;   /* never answer set_repeat_track */
+    bool unauthenticated;
+    bool push_auth;      /* send a logged-in auth_state spontaneously */
+    bool shuffle;        /* what the fake Soloist reports in options_changed */
+    char repeat[12];
+    char received[24][128];
+    int received_count;
+} wk_srv_t;
+
+#define WK_STATE_A                                                                                            \
+    "{\"type\":\"playback_state\",\"status\":\"paused\","                                                       \
+    "\"item\":{\"uri\":\"spotify:track:2JRo0gjbX4GrCqBYdRohoo\",\"entity_type\":\"track\","                       \
+    "\"decorations\":{\"identity\":{\"name\":\"Song A\"},\"playback\":{\"duration_ms\":200000}}},"              \
+    "\"position\":{\"position_ms\":1000,\"timestamp_ms\":0,\"speed\":0.0},\"volume\":50,\"is_active\":true,"    \
+    "\"options\":{\"shuffle\":false,\"repeat\":\"off\"}}"
+
+#define WK_TRACK_B                                                                                            \
+    "{\"type\":\"track_changed\",\"item\":{\"uri\":\"spotify:track:4cOdK2wGLETKBW3PvgPWqT\","                    \
+    "\"entity_type\":\"track\",\"decorations\":{\"identity\":{\"name\":\"Song B\"},"                            \
+    "\"playback\":{\"duration_ms\":180000}}}}"
+
+/** Sends one unmasked server text frame of any length up to 64 KiB. */
+static void wk_send(spotic_socket_t conn, const char *payload)
+{
+    uint8_t frame[1024];
+    const size_t len = strlen(payload);
+    size_t head;
+
+    frame[0] = 0x81U;
+    if (len < 126U) {
+        frame[1] = (uint8_t)len;
+        head = 2U;
+    } else {
+        frame[1] = 126U;
+        frame[2] = (uint8_t)(len >> 8);
+        frame[3] = (uint8_t)(len & 0xFFU);
+        head = 4U;
+    }
+    memcpy(frame + head, payload, len);
+    (void)platform_tcp_send_all(conn, frame, head + len);
+}
+
+static void wk_send_ack(spotic_socket_t conn, const char *command)
+{
+    char text[96];
+
+    snprintf(text, sizeof(text), "{\"type\":\"command_result\",\"command\":\"%s\"}", command);
+    wk_send(conn, text);
+}
+
+/** options_changed with the fake Soloist's current shuffle and repeat (the state a real one keeps). */
+static void wk_send_options(wk_srv_t *s, spotic_socket_t conn)
+{
+    char text[160];
+
+    platform_mutex_lock(&s->mutex);
+    snprintf(text, sizeof(text), "{\"type\":\"options_changed\",\"options\":{\"shuffle\":%s,\"repeat\":\"%s\"}}",
+             s->shuffle ? "true" : "false", s->repeat);
+    platform_mutex_unlock(&s->mutex);
+    wk_send(conn, text);
+}
+
+static void wk_send_auth(spotic_socket_t conn, bool logged_in)
+{
+    wk_send(conn, logged_in ? "{\"type\":\"auth_state\",\"logged_in\":true,\"is_active\":true,\"device_name\":\"worker-test\"}"
+                            : "{\"type\":\"auth_state\",\"logged_in\":false,\"is_active\":false,\"device_name\":\"worker-test\"}");
+}
+
+static void wk_serve(wk_srv_t *s, spotic_socket_t conn)
+{
+    bool logged_in;
+
+    platform_mutex_lock(&s->mutex);
+    logged_in = !s->unauthenticated;
+    platform_mutex_unlock(&s->mutex);
+    wk_send_auth(conn, logged_in);
+
+    for (;;) {
+        bool stop;
+        bool drop;
+        bool refuse;
+        bool refuse_repeat;
+        bool mute_repeat;
+        bool push;
+        char text[160];
+
+        platform_mutex_lock(&s->mutex);
+        stop = s->stop;
+        drop = s->drop_now;
+        refuse = s->refuse_shuffle;
+        refuse_repeat = s->refuse_repeat_track;
+        mute_repeat = s->mute_repeat_track;
+        push = s->push_auth;
+        s->drop_now = false;
+        s->push_auth = false;
+        platform_mutex_unlock(&s->mutex);
+        if (stop || drop) {
+            return;
+        }
+        if (push) {
+            wk_send_auth(conn, true);
+        }
+        if (platform_tcp_wait_readable(conn, 30U) != 1) {
+            continue;
+        }
+        if (!ws_srv_read_text(conn, text, sizeof(text))) {
+            return; /* the client closed */
+        }
+        platform_mutex_lock(&s->mutex);
+        if (s->received_count < 24) {
+            snprintf(s->received[s->received_count++], sizeof(s->received[0]), "%s", text);
+        }
+        logged_in = !s->unauthenticated;
+        platform_mutex_unlock(&s->mutex);
+
+        if (strstr(text, "\"get_auth_state\"") != NULL) {
+            wk_send_auth(conn, logged_in);
+        } else if (strstr(text, "\"get_state\"") != NULL) {
+            wk_send(conn, WK_STATE_A);
+        } else if (strstr(text, "\"skip_next\"") != NULL) {
+            wk_send_ack(conn, "skip_next");
+            wk_send(conn, WK_TRACK_B);
+        } else if (strstr(text, "\"play\"") != NULL) {
+            wk_send_ack(conn, "play");
+            wk_send(conn, "{\"type\":\"playback_changed\",\"status\":\"playing\"}");
+        } else if (strstr(text, "\"pause\"") != NULL) {
+            wk_send_ack(conn, "pause");
+            wk_send(conn, "{\"type\":\"playback_changed\",\"status\":\"paused\"}");
+        } else if (strstr(text, "\"set_shuffle\"") != NULL) {
+            if (refuse) {
+                wk_send(conn, "{\"type\":\"error\",\"message\":\"shuffle refused for the test\"}");
+            } else {
+                platform_mutex_lock(&s->mutex);
+                s->shuffle = strstr(text, "true") != NULL;
+                platform_mutex_unlock(&s->mutex);
+                wk_send_ack(conn, "set_shuffle");
+                wk_send_options(s, conn);
+            }
+        } else if (strstr(text, "\"set_repeat_track\"") != NULL || strstr(text, "\"set_repeat_context\"") != NULL) {
+            const bool is_track = strstr(text, "\"set_repeat_track\"") != NULL;
+            const bool enabled = strstr(text, "true") != NULL;
+            const char *mine = is_track ? "track" : "context";
+
+            if (is_track && mute_repeat) {
+                continue;
+            }
+            if (is_track && refuse_repeat) {
+                wk_send(conn, "{\"type\":\"error\",\"message\":\"repeat refused for the test\"}");
+                continue;
+            }
+            platform_mutex_lock(&s->mutex);
+            if (enabled) {
+                snprintf(s->repeat, sizeof(s->repeat), "%s", mine);
+            } else if (strcmp(s->repeat, mine) == 0) {
+                snprintf(s->repeat, sizeof(s->repeat), "%s", "off");
+            }
+            platform_mutex_unlock(&s->mutex);
+            wk_send_ack(conn, is_track ? "set_repeat_track" : "set_repeat_context");
+            wk_send_options(s, conn);
+        }
+    }
+}
+
+static void wk_thread(void *arg)
+{
+    wk_srv_t *s = (wk_srv_t *)arg;
+
+    for (;;) {
+        spotic_socket_t conn = SPOTIC_INVALID_SOCKET;
+        bool done;
+        int rc;
+
+        platform_mutex_lock(&s->mutex);
+        done = s->stop || s->connections >= s->max_connections;
+        platform_mutex_unlock(&s->mutex);
+        if (done) {
+            return;
+        }
+        rc = platform_tcp_accept(s->listener, 100U, 3000U, &conn);
+        if (rc == 1) {
+            continue;
+        }
+        if (rc != 0) {
+            return;
+        }
+        platform_mutex_lock(&s->mutex);
+        ++s->connections;
+        s->shuffle = false;
+        snprintf(s->repeat, sizeof(s->repeat), "%s", "off");
+        platform_mutex_unlock(&s->mutex);
+        if (ws_srv_handshake(conn)) {
+            wk_serve(s, conn);
+        }
+        platform_tcp_close(&conn);
+    }
+}
+
+typedef bool (*wk_pred_t)(const tui_soloist_snapshot_t *snap);
+
+static bool wk_wait(tui_soloist_t *w, wk_pred_t pred, tui_soloist_snapshot_t *out)
+{
+    const uint64_t deadline = platform_now_ms() + 8000U;
+
+    for (;;) {
+        tui_soloist_snapshot(w, out);
+        if (pred(out)) {
+            return true;
+        }
+        if (platform_now_ms() >= deadline) {
+            return false;
+        }
+        platform_sleep_ms(15U);
+    }
+}
+
+static bool wk_is_song_a(const tui_soloist_snapshot_t *s) { return s->connected && strcmp(s->playback.title, "Song A") == 0; }
+static bool wk_is_song_b(const tui_soloist_snapshot_t *s) { return strcmp(s->playback.title, "Song B") == 0; }
+static bool wk_is_shuffle(const tui_soloist_snapshot_t *s) { return s->playback.shuffle; }
+static bool wk_is_repeat_context(const tui_soloist_snapshot_t *s) { return s->playback.repeat == SOLOIST_REPEAT_CONTEXT; }
+static bool wk_is_repeat_track(const tui_soloist_snapshot_t *s) { return s->playback.repeat == SOLOIST_REPEAT_TRACK; }
+static bool wk_is_playing(const tui_soloist_snapshot_t *s) { return strcmp(s->playback.status, "playing") == 0; }
+static bool wk_has_error(const tui_soloist_snapshot_t *s) { return s->error_seq >= 1U; }
+static bool wk_is_logged_in(const tui_soloist_snapshot_t *s) { return s->connected && s->logged_in; }
+static bool wk_is_connected_logged_out(const tui_soloist_snapshot_t *s) { return s->connected && !s->logged_in && s->error_seq >= 1U; }
+
+static int wk_index_of(wk_srv_t *s, const char *needle, int from)
+{
+    int i;
+    int found = -1;
+
+    platform_mutex_lock(&s->mutex);
+    for (i = from; i < s->received_count && found < 0; ++i) {
+        if (strstr(s->received[i], needle) != NULL) {
+            found = i;
+        }
+    }
+    platform_mutex_unlock(&s->mutex);
+    return found;
+}
+
+/** Waits until the fake Soloist has received a frame containing `needle`. */
+static bool wk_wait_received(wk_srv_t *s, const char *needle)
+{
+    const uint64_t deadline = platform_now_ms() + 8000U;
+
+    while (wk_index_of(s, needle, 0) < 0) {
+        if (platform_now_ms() >= deadline) {
+            return false;
+        }
+        platform_sleep_ms(15U);
+    }
+    return true;
+}
+
+static tui_scmd_t wk_cmd(tui_scmd_kind_t kind)
+{
+    tui_scmd_t cmd;
+
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.kind = kind;
+    return cmd;
+}
+
+static bool wk_start_server(wk_srv_t *srv, platform_thread_t *thread, uint16_t *port, int max_connections)
+{
+    uint16_t candidate;
+
+    memset(srv, 0, sizeof(*srv));
+    srv->listener = SPOTIC_INVALID_SOCKET;
+    srv->max_connections = max_connections;
+    if (platform_mutex_init(&srv->mutex) != 0) {
+        return false;
+    }
+    for (candidate = 47500U; candidate < 47560U; ++candidate) {
+        if (platform_tcp_listen_loopback(candidate, &srv->listener) == 0) {
+            *port = candidate;
+            return platform_thread_create(thread, wk_thread, srv) == 0;
+        }
+    }
+    return false;
+}
+
+static void wk_stop_server(wk_srv_t *srv, platform_thread_t *thread)
+{
+    platform_mutex_lock(&srv->mutex);
+    srv->stop = true;
+    platform_mutex_unlock(&srv->mutex);
+    (void)platform_thread_join(thread);
+    platform_tcp_close(&srv->listener);
+    platform_mutex_destroy(&srv->mutex);
+}
+
+static void test_tui_soloist_worker(void)
+{
+    wk_srv_t srv;
+    platform_thread_t thread;
+    tui_soloist_t worker;
+    tui_soloist_config_t config;
+    tui_soloist_snapshot_t snap;
+    tui_scmd_t cmd;
+    uint16_t port = 0U;
+    uint64_t version_before;
+    uint64_t stop_started;
+    int first;
+    int second;
+
+    CHECK(platform_net_init() == 0);
+    CHECK(wk_start_server(&srv, &thread, &port, 2));
+    memset(&config, 0, sizeof(config));
+    snprintf(config.endpoint.addr, sizeof(config.endpoint.addr), "%s", "127.0.0.1");
+    config.endpoint.port = port;
+    config.timeout_ms = 2000U;
+
+    /* Nothing runs before the start: posting is refused and a snapshot is empty. */
+    memset(&worker, 0, sizeof(worker));
+    cmd = wk_cmd(TUI_SCMD_PAUSE);
+    CHECK(tui_soloist_post(&worker, &cmd) == -1);
+    tui_soloist_stop(&worker); /* safe on a worker that never started */
+
+    CHECK(tui_soloist_start(&worker, &config) == 0);
+
+    /* Connects, reads the login and asks for the state by itself. */
+    CHECK(wk_wait(&worker, wk_is_song_a, &snap));
+    CHECK(snap.connected && snap.logged_in && snap.version > 0U);
+    CHECK_STR(snap.playback.status, "paused");
+    CHECK(snap.playback.duration_ms == 200000U && !snap.playback.shuffle && snap.playback.repeat == SOLOIST_REPEAT_OFF);
+    CHECK(wk_index_of(&srv, "\"get_state\"", 0) >= 0);
+    CHECK(tui_soloist_post(&worker, &(tui_scmd_t){.kind = (tui_scmd_kind_t)99}) == -1); /* an unknown kind */
+
+    /* Commands travel to Soloist, events come back into the snapshot. */
+    cmd = wk_cmd(TUI_SCMD_SKIP_NEXT);
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    CHECK(wk_wait(&worker, wk_is_song_b, &snap));
+    CHECK(snap.playback.duration_ms == 180000U && snap.error_seq == 0U);
+    CHECK(wk_index_of(&srv, "{\"type\":\"command\",\"command\":\"skip_next\"}", 0) >= 0);
+
+    cmd = wk_cmd(TUI_SCMD_PLAY_RESUME);
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    CHECK(wk_wait(&worker, wk_is_playing, &snap));
+    CHECK(wk_index_of(&srv, "{\"type\":\"command\",\"command\":\"play\"}", 0) >= 0);
+    cmd = wk_cmd(TUI_SCMD_SKIP_PREV);
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    cmd = wk_cmd(TUI_SCMD_PAUSE);
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    cmd = wk_cmd(TUI_SCMD_GET_STATE);
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    CHECK(wk_wait(&worker, wk_is_song_a, &snap)); /* the snapshot reply is applied */
+    first = wk_index_of(&srv, "\"skip_prev\"", 0);
+    second = wk_index_of(&srv, "\"pause\"", 0);
+    CHECK(first >= 0 && second > first); /* queue order is preserved */
+
+    cmd = wk_cmd(TUI_SCMD_PLAY_URI);
+    snprintf(cmd.uri, sizeof(cmd.uri), "%s", "spotify:album:4aawyAB9vmqN3uQ7FjRGTy");
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    CHECK(wk_wait_received(&srv, "\"play\",\"uri\":\"spotify:album:4aawyAB9vmqN3uQ7FjRGTy\""));
+
+    /* An invalid URI never reaches the wire: it becomes an error shown to the user. */
+    cmd = wk_cmd(TUI_SCMD_PLAY_URI);
+    snprintf(cmd.uri, sizeof(cmd.uri), "%s", "https://example.com/x\"}");
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    CHECK(wk_wait(&worker, wk_has_error, &snap));
+    CHECK(strstr(snap.last_error, "invalid") != NULL);
+    CHECK(wk_index_of(&srv, "example.com", 0) < 0);
+    /* A URI without a terminator inside its buffer is refused before it is queued. */
+    cmd = wk_cmd(TUI_SCMD_PLAY_URI);
+    memset(cmd.uri, 'a', sizeof(cmd.uri));
+    CHECK(tui_soloist_post(&worker, &cmd) == -1);
+
+    /* Shuffle on, then repeat: the two-step sequence goes out in order, each step acknowledged. */
+    cmd = wk_cmd(TUI_SCMD_SET_SHUFFLE);
+    cmd.enabled = true;
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    CHECK(wk_wait(&worker, wk_is_shuffle, &snap));
+    CHECK(wk_index_of(&srv, "\"set_shuffle\",\"enabled\":true", 0) >= 0);
+
+    cmd = wk_cmd(TUI_SCMD_SET_REPEAT);
+    cmd.repeat = SOLOIST_REPEAT_CONTEXT;
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    CHECK(wk_wait(&worker, wk_is_repeat_context, &snap));
+    first = wk_index_of(&srv, "\"set_repeat_track\",\"enabled\":false", 0);
+    second = wk_index_of(&srv, "\"set_repeat_context\",\"enabled\":true", 0);
+    CHECK(first >= 0 && second > first);
+    CHECK(snap.playback.shuffle); /* events that arrived while waiting for the acknowledgement were not lost */
+
+    cmd = wk_cmd(TUI_SCMD_SET_REPEAT);
+    cmd.repeat = SOLOIST_REPEAT_TRACK;
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    CHECK(wk_wait(&worker, wk_is_repeat_track, &snap));
+    first = wk_index_of(&srv, "\"set_repeat_context\",\"enabled\":false", second);
+    second = wk_index_of(&srv, "\"set_repeat_track\",\"enabled\":true", first);
+    CHECK(first >= 0 && second > first);
+
+    /* The first repeat command is refused: the second one must not be sent (the sequence stops there). */
+    platform_mutex_lock(&srv.mutex);
+    srv.refuse_repeat_track = true;
+    platform_mutex_unlock(&srv.mutex);
+    tui_soloist_snapshot(&worker, &snap);
+    first = (int)snap.error_seq;
+    second = wk_index_of(&srv, "\"set_repeat_context\",\"enabled\":false", 0); /* sent by the earlier requests */
+    cmd = wk_cmd(TUI_SCMD_SET_REPEAT);
+    cmd.repeat = SOLOIST_REPEAT_OFF; /* off = track false, then context false */
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    {
+        const uint64_t deadline = platform_now_ms() + 8000U;
+
+        do {
+            platform_sleep_ms(15U);
+            tui_soloist_snapshot(&worker, &snap);
+        } while ((int)snap.error_seq == first && platform_now_ms() < deadline);
+    }
+    CHECK((int)snap.error_seq == first + 1 && strcmp(snap.last_error, "repeat refused for the test") == 0);
+    platform_sleep_ms(200U); /* a wrongly sent second command would have arrived by now */
+    CHECK(snap.playback.repeat == SOLOIST_REPEAT_TRACK);
+    {
+        int refused_at = wk_index_of(&srv, "\"set_repeat_track\",\"enabled\":false", 0);
+        int last_refused = refused_at;
+
+        while (refused_at >= 0) { /* the last track-false frame is the refused one */
+            last_refused = refused_at;
+            refused_at = wk_index_of(&srv, "\"set_repeat_track\",\"enabled\":false", last_refused + 1);
+        }
+        CHECK(last_refused > second);
+        CHECK(wk_index_of(&srv, "\"set_repeat_context\",\"enabled\":false", last_refused + 1) < 0);
+    }
+    platform_mutex_lock(&srv.mutex);
+    srv.refuse_repeat_track = false;
+    platform_mutex_unlock(&srv.mutex);
+
+    /* Soloist refuses a command: the text reaches the snapshot, a new error is a new sequence number. */
+    platform_mutex_lock(&srv.mutex);
+    srv.refuse_shuffle = true;
+    platform_mutex_unlock(&srv.mutex);
+    tui_soloist_snapshot(&worker, &snap);
+    version_before = snap.version;
+    first = (int)snap.error_seq;
+    cmd = wk_cmd(TUI_SCMD_SET_SHUFFLE);
+    cmd.enabled = false;
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    {
+        const uint64_t deadline = platform_now_ms() + 8000U;
+
+        do {
+            platform_sleep_ms(15U);
+            tui_soloist_snapshot(&worker, &snap);
+        } while ((int)snap.error_seq == first && platform_now_ms() < deadline);
+    }
+    CHECK((int)snap.error_seq == first + 1 && strcmp(snap.last_error, "shuffle refused for the test") == 0);
+    CHECK(snap.version > version_before && snap.connected && snap.playback.shuffle); /* nothing else changed */
+
+    /* The socket drops: the worker reconnects by itself, asks for the state again and keeps working. */
+    platform_mutex_lock(&srv.mutex);
+    srv.drop_now = true;
+    srv.refuse_shuffle = false;
+    platform_mutex_unlock(&srv.mutex);
+    {
+        const uint64_t deadline = platform_now_ms() + 10000U;
+        int connections;
+
+        do {
+            platform_sleep_ms(20U);
+            platform_mutex_lock(&srv.mutex);
+            connections = srv.connections;
+            platform_mutex_unlock(&srv.mutex);
+        } while (connections < 2 && platform_now_ms() < deadline);
+        CHECK(connections == 2);
+    }
+    CHECK(wk_wait(&worker, wk_is_logged_in, &snap));
+    cmd = wk_cmd(TUI_SCMD_SKIP_NEXT);
+    {
+        const uint64_t deadline = platform_now_ms() + 8000U;
+
+        while (tui_soloist_post(&worker, &cmd) != 0 && platform_now_ms() < deadline) {
+            platform_sleep_ms(15U); /* refused while the session is still being re-opened */
+        }
+    }
+    CHECK(wk_wait(&worker, wk_is_song_b, &snap));
+
+    /* Stopping is prompt and repeatable; posting afterwards is refused. */
+    stop_started = platform_now_ms();
+    tui_soloist_stop(&worker);
+    CHECK(platform_now_ms() - stop_started < 3000U);
+    tui_soloist_stop(&worker);
+    cmd = wk_cmd(TUI_SCMD_PAUSE);
+    CHECK(tui_soloist_post(&worker, &cmd) == -1);
+
+    wk_stop_server(&srv, &thread);
+    platform_net_cleanup();
+}
+
+/* With a data directory the worker follows ws.addr / ws.port on every (re)connect: a daemon restarted on another
+ * port is found again. The configured endpoint is only the fallback. */
+static void test_tui_soloist_worker_follows_discovery_files(void)
+{
+    wk_srv_t srv;
+    platform_thread_t thread;
+    tui_soloist_t worker;
+    tui_soloist_config_t config;
+    tui_soloist_snapshot_t snap;
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    char dir[512];
+    char file[512];
+    char port_text[16];
+    uint16_t port = 0U;
+
+    CHECK(platform_net_init() == 0);
+    CHECK(wk_start_server(&srv, &thread, &port, 1));
+    make_path(dir, sizeof(dir), root, "worker-discovery");
+    CHECK(platform_ensure_dir(dir) == 0);
+    snprintf(port_text, sizeof(port_text), "%u", (unsigned)port);
+    make_path(file, sizeof(file), dir, "ws.addr");
+    CHECK(write_file(file, "127.0.0.1\n"));
+    make_path(file, sizeof(file), dir, "ws.port");
+    CHECK(write_file(file, port_text));
+
+    memset(&config, 0, sizeof(config));
+    snprintf(config.endpoint.addr, sizeof(config.endpoint.addr), "%s", "127.0.0.1");
+    config.endpoint.port = 1U; /* wrong on purpose: only the files lead to the server */
+    config.timeout_ms = 2000U;
+    snprintf(config.data_dir, sizeof(config.data_dir), "%s", dir);
+    CHECK(tui_soloist_start(&worker, &config) == 0);
+    CHECK(wk_wait(&worker, wk_is_song_a, &snap));
+    tui_soloist_stop(&worker);
+    wk_stop_server(&srv, &thread);
+
+    (void)remove(file);
+    make_path(file, sizeof(file), dir, "ws.addr");
+    (void)remove(file);
+    (void)TEST_RMDIR(dir);
+    platform_net_cleanup();
+}
+
+static void test_tui_soloist_worker_unreachable_and_unpaired(void)
+{
+    wk_srv_t srv;
+    platform_thread_t thread;
+    tui_soloist_t worker;
+    tui_soloist_config_t config;
+    tui_soloist_snapshot_t snap;
+    tui_scmd_t cmd;
+    uint16_t port = 0U;
+    uint64_t started;
+
+    CHECK(platform_net_init() == 0);
+
+    /* Nobody listens: the worker keeps trying quietly and stops promptly. */
+    memset(&config, 0, sizeof(config));
+    snprintf(config.endpoint.addr, sizeof(config.endpoint.addr), "%s", "127.0.0.1");
+    config.endpoint.port = 1U;
+    config.timeout_ms = 500U;
+    CHECK(tui_soloist_start(&worker, &config) == 0);
+    platform_sleep_ms(300U);
+    tui_soloist_snapshot(&worker, &snap);
+    CHECK(!snap.connected && !snap.logged_in && snap.playback.title[0] == '\0');
+    cmd = wk_cmd(TUI_SCMD_PAUSE);
+    CHECK(tui_soloist_post(&worker, &cmd) == -1); /* a command for a dead session would be stale */
+    started = platform_now_ms();
+    tui_soloist_stop(&worker);
+    CHECK(platform_now_ms() - started < 3000U);
+
+    /* A Soloist that is not logged in: connected, flagged, error shown; it recovers when the login arrives. */
+    CHECK(wk_start_server(&srv, &thread, &port, 1));
+    platform_mutex_lock(&srv.mutex);
+    srv.unauthenticated = true;
+    platform_mutex_unlock(&srv.mutex);
+    config.endpoint.port = port;
+    config.timeout_ms = 2000U;
+    CHECK(tui_soloist_start(&worker, &config) == 0);
+    CHECK(wk_wait(&worker, wk_is_connected_logged_out, &snap));
+    CHECK_STR(snap.last_error, "Soloist is not logged in");
+    CHECK(snap.playback.title[0] == '\0');
+    platform_mutex_lock(&srv.mutex);
+    srv.unauthenticated = false;
+    srv.push_auth = true;
+    platform_mutex_unlock(&srv.mutex);
+    CHECK(wk_wait(&worker, wk_is_song_a, &snap) && snap.logged_in); /* auth_state -> get_state -> snapshot */
+    tui_soloist_stop(&worker);
+    wk_stop_server(&srv, &thread);
+    platform_net_cleanup();
+}
+
+/* Soloist never answers the first repeat command: after the acknowledgement timeout the user is told, the second
+ * command is never sent and the session is opened again (a silent Soloist is treated as a broken connection). */
+static void test_tui_soloist_worker_repeat_without_answer(void)
+{
+    wk_srv_t srv;
+    platform_thread_t thread;
+    tui_soloist_t worker;
+    tui_soloist_config_t config;
+    tui_soloist_snapshot_t snap;
+    tui_scmd_t cmd;
+    uint16_t port = 0U;
+    int connections = 0;
+
+    CHECK(platform_net_init() == 0);
+    CHECK(wk_start_server(&srv, &thread, &port, 2));
+    platform_mutex_lock(&srv.mutex);
+    srv.mute_repeat_track = true;
+    platform_mutex_unlock(&srv.mutex);
+    memset(&config, 0, sizeof(config));
+    snprintf(config.endpoint.addr, sizeof(config.endpoint.addr), "%s", "127.0.0.1");
+    config.endpoint.port = port;
+    config.timeout_ms = 2000U;
+    CHECK(tui_soloist_start(&worker, &config) == 0);
+    CHECK(wk_wait(&worker, wk_is_song_a, &snap));
+
+    cmd = wk_cmd(TUI_SCMD_SET_REPEAT);
+    cmd.repeat = SOLOIST_REPEAT_CONTEXT; /* track false (never answered), then context true */
+    CHECK(tui_soloist_post(&worker, &cmd) == 0);
+    CHECK(wk_wait(&worker, wk_has_error, &snap));
+    CHECK(strstr(snap.last_error, "did not answer") != NULL);
+    {
+        const uint64_t deadline = platform_now_ms() + 10000U;
+
+        do {
+            platform_sleep_ms(20U);
+            platform_mutex_lock(&srv.mutex);
+            connections = srv.connections;
+            platform_mutex_unlock(&srv.mutex);
+        } while (connections < 2 && platform_now_ms() < deadline);
+    }
+    CHECK(connections == 2);
+    CHECK(wk_wait(&worker, wk_is_logged_in, &snap));
+    CHECK(wk_index_of(&srv, "\"set_repeat_track\",\"enabled\":false", 0) >= 0);
+    CHECK(wk_index_of(&srv, "\"set_repeat_context\"", 0) < 0);
+    tui_soloist_stop(&worker);
+    wk_stop_server(&srv, &thread);
+    platform_net_cleanup();
+}
+
+static void run_iteration_4_2_tests(void)
+{
+    test_tui_repeat_plan_and_ascii_mode();
+    test_tui_key_map();
+    test_tui_help_popup();
+    test_tui_app_sync_and_tick();
+    test_tui_layout_text_and_now_playing();
+    test_tui_render();
+    test_tui_render_ascii();
+    test_tui_soloist_worker();
+    test_tui_soloist_worker_follows_discovery_files();
+    test_tui_soloist_worker_unreachable_and_unpaired();
+    test_tui_soloist_worker_repeat_without_answer();
+}
+
 int main(int argc, char **argv)
 {
     const int child_rc = child_main(argc, argv);
@@ -5208,6 +6556,7 @@ int main(int argc, char **argv)
     g_self_path = argv[0];
 
     run_iteration_4_1_tests();
+    run_iteration_4_2_tests();
     test_uri_valid();
     test_uri_invalid();
     test_uri_length_limits();

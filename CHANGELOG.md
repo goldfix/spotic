@@ -53,7 +53,26 @@ prima di lanciare la skill `release-packager`.
   dimensione, uscita sicura) e motore di rendering a doppio buffer con larghezze Unicode (CJK/emoji), box e a-capo
   delle righe. Nessuna nuova dipendenza.
 
+### Aggiunto (Iterazione 4.2: la TUI)
+- `spotic` senza comando apre l'interfaccia a schermo intero collegata a Soloist in tempo reale: menu delle sezioni,
+  riga "in riproduzione" (`MM:SS | titolo | MM:SS | ▶/⏸ | SHF:ON/OFF | RPT:OFF/CTX/TRK`, timer aggiornato ogni
+  secondo), due pannelli (segnaposto fino alla 4.3), footer che si adatta alla larghezza, popup Help scorrevole,
+  gestione del ridimensionamento e messaggio "Terminal too small (min 60x16)". Tasti: `Space` play/pause, `←`/`→`
+  brano precedente/successivo, `S` shuffle, `T` repeat (off, context, track), `A`/`P`/`C`/`R`/`F` sezioni, `Tab`
+  focus, `H`/`F1` Help, `Esc` chiude l'Help (non esce mai), `Q`/`Ctrl+C` esce.
+- Controlli prima di aprire lo schermo, con messaggio su stderr e codice di uscita (2 binario mancante o rete, 3 non
+  loggato o Soloist non avviabile, 4 build scaduta): binario di Soloist (saltato con `--addr`/`--port`), login Web API
+  (il token viene rinnovato se serve), Soloist raggiungibile e abbinato. Soloist viene agganciato (endpoint esplicito o
+  daemon gia' attivo: mai fermati da spotic) oppure avviato in modo supervisionato e fermato all'uscita, anche se la
+  finestra del terminale viene chiusa. Se Soloist muore durante l'uso la TUI esce con codice 3.
+- Un thread dedicato mantiene la connessione WebSocket, riconnette da solo e mostra gli errori di Soloist per qualche
+  secondo; `SPOTIC_ASCII=1|0` forza i glifi ASCII o UTF-8 (automatico con `TERM=linux|dumb` o locale POSIX non UTF-8).
+- `soloist_supervisor_start/poll/stop` (`soloist_proc.h`) condivisi da `run` e dalla TUI.
+- Variabile per i test: `SPOTIC_TUI_PREFLIGHT_ONLY=1` esegue i controlli e esce senza aprire il terminale.
+
 ### Modificato
+- `spotic` senza argomenti non stampa piu' "missing command": avvia la TUI (senza terminale esce con codice 1 e
+  `interactive terminal required for TUI`). `--addr`/`--port` sono ammessi anche con la TUI.
 - Il messaggio di `play` per un URI non valido elenca anche `artist` e le forme radio.
 - Gli elementi `--json` delle tracce contengono anche `album` (stringa vuota fuori dai risultati di ricerca).
 - Il messaggio per `--addr`/`--port` fuori contesto elenca i sei comandi Soloist che li accettano.

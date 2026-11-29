@@ -15,24 +15,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SOLOIST_EXIT_BUILD_EXPIRED 10
 #define SOLOIST_POLL_INTERVAL_MS 50U
 #define SOLOIST_RUN_POLL_INTERVAL_MS 100U
 #define SOLOIST_STOP_GRACE_MS 2000U
 #define SOLOIST_START_KILL_GRACE_MS 500U
 #define SOLOIST_PROBE_MAX_TIMEOUT_MS 1000U
 #define SOLOIST_PROCESS_NAME "soloist"
-
-/** All files spotic reads or writes around one Soloist instance. */
-typedef struct {
-    char binary[SPOTIC_PATH_CAP];
-    char data[SPOTIC_PATH_CAP];
-    char cache[SPOTIC_PATH_CAP];
-    char log[SPOTIC_PATH_CAP];
-    char pid_file[SPOTIC_PATH_CAP];
-    char addr_file[SPOTIC_PATH_CAP];
-    char port_file[SPOTIC_PATH_CAP];
-} soloist_paths_t;
 
 /** Why soloist_wait_ready() returned. */
 typedef enum {
@@ -504,6 +492,7 @@ int soloist_cmd_status(const char *spotic_dir, const char *data_dir, uint32_t ti
 /* Last line of defence on POSIX/Windows alike: any exit() path still stops Soloist.
  * Crashes are covered by the kernel (Job Object / PR_SET_PDEATHSIG). */
 static spotic_child_t *g_supervised_child = NULL;
+static bool g_atexit_registered = false;
 
 static void soloist_run_atexit(void)
 {
@@ -513,14 +502,109 @@ static void soloist_run_atexit(void)
     }
 }
 
-int soloist_cmd_run(const char *spotic_dir, const char *data_dir, uint32_t timeout_ms)
+int soloist_find_daemon(const char *data_dir, uint32_t timeout_ms, endpoint_t *out_endpoint,
+                        soloist_auth_state_t *out_auth)
 {
     soloist_paths_t paths;
-    spotic_child_t child;
-    endpoint_t endpoint;
-    soloist_auth_state_t auth;
+    spotic_pid_t pid = SPOTIC_INVALID_PID;
+
+    if (soloist_data_paths_init(&paths, data_dir) != 0 || !soloist_daemon_running(&paths, &pid)) {
+        return 0;
+    }
+    if (endpoint_load(paths.data, out_endpoint) == 0 &&
+        soloist_probe(out_endpoint, timeout_ms, true, out_auth, NULL, 0U) == 0) {
+        return 1;
+    }
+    fprintf(stderr,
+            "spotic: Soloist is running (PID %lu) but its WebSocket endpoint is not reachable.\n"
+            "        Run 'spotic soloist-stop' and try again.\n",
+            (unsigned long)pid);
+    return -1;
+}
+
+int soloist_supervisor_start(soloist_supervisor_t *sup, const char *spotic_dir, const char *data_dir,
+                             uint32_t timeout_ms, endpoint_t *out_endpoint, soloist_auth_state_t *out_auth)
+{
     const char *argv[12 + 1];
     spotic_pid_t pid = SPOTIC_INVALID_PID;
+    int exit_code = 0;
+    int result;
+
+    memset(sup, 0, sizeof(*sup));
+    if (soloist_paths_init(&sup->paths, spotic_dir, data_dir) != 0) {
+        fputs("spotic: the spotic directory path is too long\n", stderr);
+        return SPOTIC_EXIT_USAGE;
+    }
+    if (soloist_daemon_running(&sup->paths, &pid)) {
+        fprintf(stderr,
+                "spotic: a Soloist daemon is already running (PID %lu).\n"
+                "        Run 'spotic soloist-stop' first.\n",
+                (unsigned long)pid);
+        return SPOTIC_EXIT_PROTOCOL;
+    }
+    soloist_remove_runtime_files(&sup->paths);
+    if (soloist_prepare_dirs(&sup->paths, spotic_dir) != 0) {
+        return SPOTIC_EXIT_NETWORK;
+    }
+
+    if (platform_stop_signals_install() != 0 || (!g_atexit_registered && atexit(soloist_run_atexit) != 0)) {
+        fputs("spotic: cannot install the termination handlers\n", stderr);
+        return SPOTIC_EXIT_PROTOCOL;
+    }
+    g_atexit_registered = true;
+    soloist_build_argv(&sup->paths, argv);
+    argv[12] = NULL;
+    if (platform_spawn_child(argv, sup->paths.log, true, &sup->child) != 0) {
+        fprintf(stderr, "spotic: cannot start %s (log: %s)\n", sup->paths.binary, sup->paths.log);
+        return SPOTIC_EXIT_PROTOCOL;
+    }
+    g_supervised_child = &sup->child;
+    sup->active = true;
+
+    switch (soloist_wait_ready(&sup->paths, &sup->child, timeout_ms, SOLOIST_POLL_INTERVAL_MS, out_endpoint,
+                               out_auth, &exit_code)) {
+    case SOLOIST_WAIT_READY:
+        sup->pid = (soloist_read_pid(&sup->paths, &pid) == 0) ? pid : sup->child.pid;
+        return SPOTIC_EXIT_OK;
+    case SOLOIST_WAIT_EXITED:
+        result = soloist_report_early_exit(&sup->paths, exit_code);
+        break;
+    case SOLOIST_WAIT_INTERRUPTED:
+        result = SOLOIST_SUPERVISOR_INTERRUPTED; /* Ctrl+C during startup is a clean user stop */
+        break;
+    case SOLOIST_WAIT_TIMEOUT:
+    default:
+        fprintf(stderr, "spotic: Soloist did not become ready within %u ms. See %s.\n", (unsigned)timeout_ms,
+                sup->paths.log);
+        result = SPOTIC_EXIT_PROTOCOL;
+        break;
+    }
+    soloist_supervisor_stop(sup);
+    return result;
+}
+
+int soloist_supervisor_poll(soloist_supervisor_t *sup, int *exit_code)
+{
+    return sup->active ? platform_child_poll(&sup->child, exit_code) : -1;
+}
+
+void soloist_supervisor_stop(soloist_supervisor_t *sup)
+{
+    if (!sup->active) {
+        return;
+    }
+    /* No-op for a child that already exited; always releases the Windows job handle. */
+    platform_child_terminate_and_close(&sup->child, SOLOIST_STOP_GRACE_MS);
+    g_supervised_child = NULL;
+    soloist_remove_runtime_files(&sup->paths);
+    sup->active = false;
+}
+
+int soloist_cmd_run(const char *spotic_dir, const char *data_dir, uint32_t timeout_ms)
+{
+    soloist_supervisor_t sup;
+    endpoint_t endpoint;
+    soloist_auth_state_t auth;
     int exit_code = 0;
     int result = SPOTIC_EXIT_OK;
     int rc;
@@ -529,75 +613,38 @@ int soloist_cmd_run(const char *spotic_dir, const char *data_dir, uint32_t timeo
     if (rc != 0) {
         return rc;
     }
-    if (soloist_paths_init(&paths, spotic_dir, data_dir) != 0) {
-        fputs("spotic: the spotic directory path is too long\n", stderr);
-        return SPOTIC_EXIT_USAGE;
+    rc = soloist_supervisor_start(&sup, spotic_dir, data_dir, timeout_ms, &endpoint, &auth);
+    if (rc == SOLOIST_SUPERVISOR_INTERRUPTED) {
+        platform_stop_signals_done();
+        return SPOTIC_EXIT_OK;
     }
-    if (soloist_daemon_running(&paths, &pid)) {
-        fprintf(stderr,
-                "spotic: a Soloist daemon is already running (PID %lu).\n"
-                "        Run 'spotic soloist-stop' first.\n",
-                (unsigned long)pid);
-        return SPOTIC_EXIT_PROTOCOL;
-    }
-    soloist_remove_runtime_files(&paths);
-    if (soloist_prepare_dirs(&paths, spotic_dir) != 0) {
-        return SPOTIC_EXIT_NETWORK;
+    if (rc != 0) {
+        platform_stop_signals_done();
+        return rc;
     }
 
-    if (platform_stop_signals_install() != 0 || atexit(soloist_run_atexit) != 0) {
-        fputs("spotic: cannot install the termination handlers\n", stderr);
-        return SPOTIC_EXIT_PROTOCOL;
+    soloist_print_ready("Soloist is running", sup.pid, &endpoint, &auth);
+    if (auth.device_name[0] != '\0') {
+        printf("Device name: %s\n", auth.device_name);
     }
-    soloist_build_argv(&paths, argv);
-    argv[12] = NULL;
-    if (platform_spawn_child(argv, paths.log, true, &child) != 0) {
-        fprintf(stderr, "spotic: cannot start %s (log: %s)\n", paths.binary, paths.log);
-        return SPOTIC_EXIT_PROTOCOL;
-    }
-    g_supervised_child = &child;
-
-    switch (soloist_wait_ready(&paths, &child, timeout_ms, SOLOIST_POLL_INTERVAL_MS, &endpoint,
-                               &auth, &exit_code)) {
-    case SOLOIST_WAIT_READY:
-        if (soloist_read_pid(&paths, &pid) != 0) {
-            pid = child.pid;
-        }
-        soloist_print_ready("Soloist is running", pid, &endpoint, &auth);
-        if (auth.device_name[0] != '\0') {
-            printf("Device name: %s\n", auth.device_name);
-        }
-        fputs("Press Ctrl+C to stop Soloist and exit.\n", stdout);
-        (void)fflush(stdout);
-        break;
-    case SOLOIST_WAIT_EXITED:
-        result = soloist_report_early_exit(&paths, exit_code);
-        goto finish;
-    case SOLOIST_WAIT_INTERRUPTED:
-        goto finish; /* Ctrl+C during startup is a clean user stop */
-    case SOLOIST_WAIT_TIMEOUT:
-    default:
-        fprintf(stderr, "spotic: Soloist did not become ready within %u ms. See %s.\n",
-                (unsigned)timeout_ms, paths.log);
-        result = SPOTIC_EXIT_PROTOCOL;
-        goto finish;
-    }
+    fputs("Press Ctrl+C to stop Soloist and exit.\n", stdout);
+    (void)fflush(stdout);
 
     for (;;) {
-        const int poll_rc = platform_child_poll(&child, &exit_code);
+        const int poll_rc = soloist_supervisor_poll(&sup, &exit_code);
 
         if (platform_stop_requested()) {
             break;
         }
         if (poll_rc < 0) {
             /* Never spin forever "supervising" a process we can no longer observe. */
-            fprintf(stderr, "spotic: lost track of the Soloist process. See %s.\n", paths.log);
+            fprintf(stderr, "spotic: lost track of the Soloist process. See %s.\n", sup.paths.log);
             result = SPOTIC_EXIT_PROTOCOL;
             break;
         }
         if (poll_rc == 1) {
             fprintf(stderr, "spotic: Soloist exited unexpectedly (exit code %d). See %s.\n",
-                    exit_code, paths.log);
+                    exit_code, sup.paths.log);
             result = (exit_code == SOLOIST_EXIT_BUILD_EXPIRED) ? SPOTIC_EXIT_EXPIRED
                                                                : SPOTIC_EXIT_PROTOCOL;
             break;
@@ -605,11 +652,7 @@ int soloist_cmd_run(const char *spotic_dir, const char *data_dir, uint32_t timeo
         platform_sleep_ms(SOLOIST_RUN_POLL_INTERVAL_MS);
     }
 
-finish:
-    /* No-op for a child that already exited; always releases the Windows job handle. */
-    platform_child_terminate_and_close(&child, SOLOIST_STOP_GRACE_MS);
-    g_supervised_child = NULL;
-    soloist_remove_runtime_files(&paths);
+    soloist_supervisor_stop(&sup);
     platform_stop_signals_done();
     if (result == SPOTIC_EXIT_OK) {
         fputs("Soloist stopped.\n", stdout);

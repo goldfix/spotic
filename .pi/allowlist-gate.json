@@ -16,7 +16,13 @@
     "shell:find *",
     "shell:cd *",
     "shell:head *",
-    "shell:sed -n *"
+    "shell:sed -n *",
+    "edit:tmp/p_mem2.py",
+    "edit:tmp/*",
+    "shell:python -B tmp/*",
+    "shell:sed *",
+    "edit:tests/*",
+    "shell:rm -rf tmp/*"
   ],
   "deny": []
 }

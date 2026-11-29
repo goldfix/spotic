@@ -1,0 +1,160 @@
+#ifndef SPOTIC_TUI_APP_H
+#define SPOTIC_TUI_APP_H
+
+/**
+ * @file tui_app.h
+ * @brief State machine and main loop of the TUI (Iteration 4.2).
+ *
+ * tui_app_t holds everything the UI shows besides what Soloist reports: active section, focus, Help
+ * popup and a toast. tui_app_handle_key() is a pure function of (state, key): it never touches the
+ * terminal or the network and returns at most one playback command for the caller to queue, so the
+ * whole key map is testable without a terminal. tui_app_run() is the thin loop around it.
+ *
+ * Key map (letters are case-insensitive):
+ *   Space play/pause, Left/Right previous/next track, S shuffle, T repeat (off > context > track),
+ *   A P C R F or / choose a section, Tab moves the focus, H or F1 toggles Help, Esc closes Help
+ *   (it never quits), Q or Ctrl+C quits. While Help is open it is modal: Up/Down/PgUp/PgDn/Home/End
+ *   scroll it, Esc/H/F1 close it, Q quits and every other key is ignored.
+ */
+
+#include "platform_tui.h"
+#include "soloist_proc.h"
+#include "tui_soloist.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/** Sections of the left-hand menu. Their content arrives with the Web API views (Iteration 4.3). */
+typedef enum {
+    TUI_SECTION_FIND = 0,
+    TUI_SECTION_ARTISTS,
+    TUI_SECTION_PLAYLISTS,
+    TUI_SECTION_PODCASTS,
+    TUI_SECTION_RADIO
+} tui_section_t;
+
+/** Which panel has the keyboard focus. The menu is not part of the Tab cycle. */
+typedef enum {
+    TUI_FOCUS_LEFT = 0,
+    TUI_FOCUS_RIGHT
+} tui_focus_t;
+
+/** How long a toast stays visible. */
+#define TUI_TOAST_MS 4000U
+
+/** UI state. Initialise with tui_app_init(). */
+typedef struct {
+    tui_section_t section;
+    tui_focus_t focus;
+    unsigned level;        /**< Navigation depth inside the section (1 = top; always 1 until Iteration 4.3). */
+    bool help_open;
+    unsigned help_scroll;  /**< First visible Help line. */
+    bool should_quit;
+    unsigned cols;         /**< Terminal size, kept up to date by the caller (Help geometry depends on it). */
+    unsigned rows;
+    bool ascii;            /**< ASCII-only glyphs and borders. */
+    tui_soloist_snapshot_t snap; /**< Last state copied from the worker. */
+    char toast[TUI_SOLOIST_ERROR_CAP];
+    uint64_t toast_until_ms;     /**< 0 when there is no toast. */
+    uint64_t seen_error_seq;
+    bool dirty;            /**< The next frame must be drawn. */
+    uint32_t drawn_second; /**< Elapsed second shown by the last frame. */
+    bool drawn_toast;      /**< The last frame showed a toast. */
+} tui_app_t;
+
+/** Dependencies of tui_app_run(). */
+typedef struct {
+    tui_soloist_t *worker;              /**< Started worker (the caller stops it afterwards). */
+    soloist_supervisor_t *supervisor;   /**< Soloist owned by spotic, or NULL when it is somebody else's. */
+} tui_app_env_t;
+
+/** @brief Resets `app` to the start screen: section Artists, focus left, Help closed. */
+void tui_app_init(tui_app_t *app, unsigned cols, unsigned rows, bool ascii);
+
+/** @brief Records a new terminal size (Help geometry follows it; a scrolled Help is clamped). */
+void tui_app_resize(tui_app_t *app, unsigned cols, unsigned rows);
+
+/**
+ * @brief Applies one key to the state.
+ *
+ * @param app State, updated in place (`dirty` is set when the screen changes).
+ * @param ev Input event.
+ * @param out_cmd Receives the command to send when true is returned.
+ * @return true when `*out_cmd` holds a command for the worker.
+ */
+bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t *out_cmd);
+
+/**
+ * @brief Copies a new worker snapshot into the state when its version changed (or on the first call).
+ *
+ * A new `error_seq` raises a toast with the error text. Marks the state dirty when anything changed.
+ *
+ * @return true when the state changed.
+ */
+bool tui_app_sync(tui_app_t *app, const tui_soloist_snapshot_t *snap, uint64_t now_ms);
+
+/** @brief Shows `text` (sanitised at draw time) for TUI_TOAST_MS. */
+void tui_app_set_toast(tui_app_t *app, const char *text, uint64_t now_ms);
+
+/**
+ * @brief Marks the state dirty when time alone changes the picture: the elapsed second advanced
+ *        while playing, or a toast expired.
+ */
+void tui_app_tick(tui_app_t *app, uint64_t now_ms);
+
+/** @brief Records what the frame just drawn showed, and clears `dirty`. */
+void tui_app_mark_drawn(tui_app_t *app, uint64_t now_ms);
+
+/** @brief True while a toast is visible at `now_ms`. */
+bool tui_app_toast_active(const tui_app_t *app, uint64_t now_ms);
+
+/** @brief Elapsed playback time in whole seconds at `now_ms` (0 without a position). */
+uint32_t tui_app_elapsed_second(const tui_app_t *app, uint64_t now_ms);
+
+/** @name Help popup content and geometry */
+/**@{*/
+/** @brief Number of lines of the Help text. */
+unsigned tui_help_line_count(void);
+/** @brief Help line `index` (UTF-8, NULL when out of range). Every line fits 50 columns. */
+const char *tui_help_line(unsigned index);
+/**
+ * @brief Popup rectangle for a terminal of `cols` x `rows`: min(cols - 4, 84) x min(rows - 4, 24),
+ *        centred. `*content_rows` receives the lines of text it can show (height minus the borders
+ *        and the indicator row).
+ */
+void tui_help_geometry(unsigned cols, unsigned rows, unsigned *x, unsigned *y, unsigned *w, unsigned *h,
+                       unsigned *content_rows);
+/** @brief Largest valid `help_scroll` for the current terminal size. */
+unsigned tui_app_help_max_scroll(const tui_app_t *app);
+/**@}*/
+
+/**
+ * @brief Decides whether the UI must use ASCII glyphs and borders (pure; see tui_ascii_wanted()).
+ *
+ * `spotic_ascii` ("1" forces ASCII, "0" forces UTF-8) wins; then TERM "linux" or "dumb"; then, on
+ * POSIX only, the first set variable of LC_ALL, LC_CTYPE, LANG must name UTF-8 (a "C"/"POSIX" locale
+ * means ASCII; with none set UTF-8 is assumed, as in Termux). Windows is always UTF-8 (the console
+ * code page is switched on entry). Any argument may be NULL.
+ */
+bool tui_ascii_mode(const char *spotic_ascii, const char *term, const char *lc_all, const char *lc_ctype,
+                    const char *lang, bool windows);
+
+/** @brief tui_ascii_mode() applied to the real environment and platform. */
+bool tui_ascii_wanted(void);
+
+/**
+ * @brief Runs the interactive loop until the user quits, a termination request arrives or the
+ *        supervised Soloist dies.
+ *
+ * Enters the terminal (alternate screen, raw input), polls keys every 100 ms, redraws when something
+ * changed (including the elapsed-seconds counter) and always leaves the terminal before returning.
+ * Messages for the user are printed on stderr only after the terminal was restored.
+ *
+ * @return 0 on a normal exit (`Q`, Ctrl+C, termination signal); 3 when the supervised Soloist exited,
+ *         the terminal failed or the screen could not be allocated (4 for an expired Soloist build);
+ *         1 when the terminal could not be taken over.
+ */
+int tui_app_run(const tui_app_env_t *env);
+
+#endif /* SPOTIC_TUI_APP_H */

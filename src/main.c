@@ -12,6 +12,9 @@
 #include "spotify_api.h"
 #include "spotify_auth.h"
 #include "spotify_browse.h"
+#include "tui_app.h"
+#include "tui_preflight.h"
+#include "tui_soloist.h"
 #include "uri_parser.h"
 
 #include <stdbool.h>
@@ -92,7 +95,12 @@ typedef struct {
 static void spotic_print_usage(FILE *stream)
 {
     fprintf(stream,
-            "Usage: spotic [OPTIONS] <COMMAND> [ARG]\n"
+            "Usage: spotic [OPTIONS] [COMMAND] [ARG]\n"
+            "\n"
+            "Without a command spotic opens the interactive terminal UI. It needs a terminal, the Soloist\n"
+            "binary, a Web API login (auth-login) and a paired Soloist; it starts Soloist itself when no\n"
+            "daemon is running and stops it on exit. Press H inside for the keys, Q to quit. Only the\n"
+            "global options --spotic-dir, --data-dir, --timeout, --addr and --port apply to it.\n"
             "\n"
             "Playback commands (need a running Soloist):\n"
             "  play [URI]          Play a canonical Spotify URI (track, album, playlist,\n"
@@ -126,7 +134,9 @@ static void spotic_print_usage(FILE *stream)
             "  artist-albums <ID|URI>    Releases of an artist.\n"
             "  show-episodes <ID|URI>    Episodes of a podcast show.\n"
             "  search \"<QUERY>\"  Search the catalog: tracks, albums, artists, playlists, shows, episodes.\n"
-            "\n"
+            "\n");
+    /* Two calls: one literal would exceed the 4095 bytes that ISO C compilers must accept. */
+    fprintf(stream,
             "Command options:\n"
             "  --force             (soloist-download) Re-download even if already installed.\n"
             "  --stdin             (soloist-key, auth-login) Read the key / client id from stdin.\n"
@@ -144,9 +154,9 @@ static void spotic_print_usage(FILE *stream)
             "Global options:\n"
             "  --spotic-dir <DIR>  Base directory for binary, data, cache and log\n"
             "                      (default: $SPOTIC_HOME or ~/.spotic)\n"
-            "  --addr <IP>         (play, stop, next, prev, shuffle, repeat) Soloist WebSocket address\n"
+            "  --addr <IP>         (play, stop, next, prev, shuffle, repeat, TUI) Soloist WebSocket address\n"
             "                      (default: 127.0.0.1)\n"
-            "  --port <PORT>       (play, stop, next, prev, shuffle, repeat) Soloist WebSocket port\n"
+            "  --port <PORT>       (play, stop, next, prev, shuffle, repeat, TUI) Soloist WebSocket port\n"
             "                      (default: 9090)\n"
             "  --data-dir <DIR>    Soloist data directory (default: <spotic-dir>/data)\n"
             "  --timeout <MS>      Network/startup timeout in milliseconds (default: 3000;\n"
@@ -610,9 +620,9 @@ static int spotic_check_option_scope(const spotic_cli_options_t *options)
         fputs("spotic: missing repeat mode (expected off, context or track)\n", stderr);
         return -1;
     }
-    if ((options->addr != NULL || options->port != NULL) &&
-        !spotic_is_playback_command(options->command)) {
-        fputs("spotic: --addr and --port are only valid with play, stop, next, prev, shuffle and repeat\n",
+    if ((options->addr != NULL || options->port != NULL) && !spotic_is_playback_command(options->command) &&
+        options->command != SPOTIC_CLI_NONE) {
+        fputs("spotic: --addr and --port are only valid with play, stop, next, prev, shuffle, repeat and the TUI\n",
               stderr);
         return -1;
     }
@@ -908,6 +918,101 @@ static int spotic_resolve_web_options(const spotic_cli_options_t *options, spoti
     return 0;
 }
 
+/* --------------------------------------------------------------------- TUI */
+
+/** Test hook: run the preflight of the TUI, print its outcome and exit without opening the terminal. */
+#define SPOTIC_ENV_PREFLIGHT_ONLY "SPOTIC_TUI_PREFLIGHT_ONLY"
+
+static bool spotic_env_flag(const char *name)
+{
+    const char *value = getenv(name);
+
+    return value != NULL && value[0] != '\0' && strcmp(value, "0") != 0;
+}
+
+/** True when the user chose where Soloist is: --addr / --port or SPOTIC_WS_ADDR / SPOTIC_WS_PORT. */
+static bool spotic_endpoint_given(const spotic_cli_options_t *options)
+{
+    const char *addr = getenv("SPOTIC_WS_ADDR");
+    const char *port = getenv("SPOTIC_WS_PORT");
+
+    return options->addr != NULL || options->port != NULL || (addr != NULL && addr[0] != '\0') ||
+           (port != NULL && port[0] != '\0');
+}
+
+/** `spotic` without a command: checks, then the interactive UI. Returns the process exit code. */
+static int spotic_run_tui(const spotic_cli_options_t *options, const spotic_dirs_t *dirs, bool have_root,
+                          bool have_data)
+{
+    const bool preflight_only = spotic_env_flag(SPOTIC_ENV_PREFLIGHT_ONLY);
+    const bool explicit_endpoint = spotic_endpoint_given(options);
+    tui_preflight_config_t config;
+    tui_preflight_result_t result;
+    tui_soloist_config_t worker_config;
+    tui_soloist_t worker;
+    tui_app_env_t env;
+    int exit_code;
+
+    if (!preflight_only && !platform_tui_is_tty()) {
+        fputs("spotic: interactive terminal required for TUI (run 'spotic --help' for CLI commands)\n", stderr);
+        return SPOTIC_EXIT_USAGE;
+    }
+    if (!have_data || (!explicit_endpoint && !have_root)) {
+        fputs("spotic: cannot determine the spotic directory: set HOME, SPOTIC_HOME or --spotic-dir\n", stderr);
+        return SPOTIC_EXIT_USAGE;
+    }
+
+    memset(&config, 0, sizeof(config));
+    config.spotic_dir = dirs->root;
+    config.data_dir = dirs->data;
+    config.have_endpoint = explicit_endpoint;
+    config.soloist_timeout_ms = options->timeout_given ? options->timeout_ms : (uint32_t)SPOTIC_STARTUP_TIMEOUT_MS;
+    config.web_timeout_ms = options->timeout_given ? options->timeout_ms : (uint32_t)SPOTIC_WEB_TIMEOUT_MS;
+    if (explicit_endpoint && spotic_resolve_endpoint(options, dirs->data, &config.endpoint) != 0) {
+        return SPOTIC_EXIT_USAGE;
+    }
+
+    if (platform_net_init() != 0) {
+        fputs("spotic: failed to initialize networking\n", stderr);
+        return SPOTIC_EXIT_NETWORK;
+    }
+    if (http_client_global_init() != 0) {
+        fputs("spotic: cannot initialize the HTTPS client\n", stderr);
+        platform_net_cleanup();
+        return SPOTIC_EXIT_NETWORK;
+    }
+
+    exit_code = tui_preflight_run(&config, &result);
+    if (exit_code == SPOTIC_EXIT_OK && !result.interrupted) {
+        if (preflight_only) {
+            printf("preflight ok: Soloist at ws://%s:%u (%s)\n", result.endpoint.addr, (unsigned)result.endpoint.port,
+                   result.owns_soloist ? "started by spotic" : "already running");
+            (void)fflush(stdout);
+        } else {
+            memset(&worker_config, 0, sizeof(worker_config));
+            worker_config.endpoint = result.endpoint;
+            worker_config.timeout_ms = config.soloist_timeout_ms;
+            if (!explicit_endpoint) {
+                (void)snprintf(worker_config.data_dir, sizeof(worker_config.data_dir), "%s", dirs->data);
+            }
+            if (tui_soloist_start(&worker, &worker_config) != 0) {
+                fputs("spotic: cannot start the Soloist session thread\n", stderr);
+                exit_code = SPOTIC_EXIT_PROTOCOL;
+            } else {
+                env.worker = &worker;
+                env.supervisor = result.owns_soloist ? &result.supervisor : NULL;
+                exit_code = tui_app_run(&env);
+                tui_soloist_stop(&worker);
+            }
+        }
+        tui_preflight_release(&result);
+    }
+    platform_stop_signals_done(); /* Windows waits for this when the console window is closed */
+    http_client_global_cleanup();
+    platform_net_cleanup();
+    return exit_code;
+}
+
 /* -------------------------------------------------------------------- main */
 
 int main(int argc, char **argv)
@@ -937,11 +1042,6 @@ int main(int argc, char **argv)
     if (options.show_version) {
         printf("spotic %s\n", SPOTIC_VERSION);
         return SPOTIC_EXIT_OK;
-    }
-    if (options.command == SPOTIC_CLI_NONE) {
-        fputs("spotic: missing command\n", stderr);
-        spotic_print_usage(stderr);
-        return SPOTIC_EXIT_USAGE;
     }
     if (spotic_check_option_scope(&options) != 0) {
         return SPOTIC_EXIT_USAGE;
@@ -973,6 +1073,9 @@ int main(int argc, char **argv)
     }
     if (spotic_resolve_dirs(&options, &dirs, &have_root, &have_data) != 0) {
         return SPOTIC_EXIT_USAGE;
+    }
+    if (options.command == SPOTIC_CLI_NONE) {
+        return spotic_run_tui(&options, &dirs, have_root, have_data);
     }
 
     timeout_ms = options.timeout_ms;

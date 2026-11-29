@@ -54,8 +54,20 @@ Spotify URI.
 - `spotic_build_station_uri()` (`uri_parser.h`) derives a station URI from an artist or track id, ready
   for a future TUI or command; there is no `radio` command yet.
 
-Not yet implemented (roadmap): web URL parsing, TUI, response cache, artist biography,
-`seek`/`volume`, queue handling and library changes (save, follow).
+**Iteration 4.1 - TUI foundations** (no user-visible change): live Soloist events merged into a playback
+state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
+
+**Iteration 4.2 - the TUI shell**
+
+- `spotic` without a command opens a full-screen terminal UI wired to Soloist in real time: now playing
+  line (title, elapsed and total time, play/pause icon, shuffle and repeat), play/pause, previous/next
+  track, shuffle and repeat, a scrollable Help popup, resize handling. See [Terminal UI](#terminal-ui).
+- Checks before the screen opens (binary, Web API login, Soloist, pairing) report on stderr with the usual
+  exit codes; a Soloist that `spotic` starts for the UI is stopped when it ends.
+- The two panels are placeholders: library browsing and search inside the UI arrive with Iteration 4.3.
+
+Not yet implemented (roadmap): browsing and search inside the TUI (4.3), web URL parsing, response cache,
+artist biography, `seek`/`volume`, queue handling and library changes (save, follow).
 
 ## Quick start
 
@@ -72,6 +84,8 @@ spotic soloist-stop
 ```
 
 Or keep Soloist tied to a terminal: `spotic run` (Ctrl+C stops Soloist and `spotic`).
+
+Or open the interactive UI: `spotic` (needs `auth-login` once; it starts and stops Soloist by itself).
 
 Browse your library and play what you find (needs your own Spotify application, see
 [Spotify Web API commands](#spotify-web-api-commands-auth--and-library-browsing)):
@@ -174,7 +188,12 @@ machine).
 ## Usage
 
 ```text
-Usage: spotic [OPTIONS] <COMMAND> [ARG]
+Usage: spotic [OPTIONS] [COMMAND] [ARG]
+
+Without a command spotic opens the interactive terminal UI. It needs a terminal, the Soloist
+binary, a Web API login (auth-login) and a paired Soloist; it starts Soloist itself when no
+daemon is running and stops it on exit. Press H inside for the keys, Q to quit. Only the
+global options --spotic-dir, --data-dir, --timeout, --addr and --port apply to it.
 
 Playback commands (need a running Soloist):
   play [URI]          Play a canonical Spotify URI (spotify:<type>:<id>),
@@ -225,9 +244,9 @@ Command options:
 Global options:
   --spotic-dir <DIR>  Base directory for binary, data, cache and log
                       (default: $SPOTIC_HOME or ~/.spotic)
-  --addr <IP>         (play, stop, next, prev, shuffle, repeat) Soloist WebSocket address
+  --addr <IP>         (play, stop, next, prev, shuffle, repeat, TUI) Soloist WebSocket address
                       (default: 127.0.0.1)
-  --port <PORT>       (play, stop, next, prev, shuffle, repeat) Soloist WebSocket port
+  --port <PORT>       (play, stop, next, prev, shuffle, repeat, TUI) Soloist WebSocket port
                       (default: 9090)
   --data-dir <DIR>    Soloist data directory (default: <spotic-dir>/data)
   --timeout <MS>      Network/startup timeout in milliseconds (default: 3000;
@@ -242,7 +261,7 @@ Exit codes: 0 ok, 1 usage, 2 network/provisioning, 3 protocol/state, 4 Soloist b
 Options that make no sense for the chosen command are rejected (exit `1`) instead of being silently
 ignored: `--force` only with `soloist-download`, `--stdin` only with `soloist-key` and `auth-login`,
 `--addr` / `--port` only with the Soloist playback commands (`play`, `stop`, `next`, `prev`, `shuffle`,
-`repeat`), `--client-id` / `--redirect-port` only with `auth-login`, `--limit` / `--offset` / `--after` /
+`repeat`) and the TUI, `--client-id` / `--redirect-port` only with `auth-login`, `--limit` / `--offset` / `--after` /
 `--json` only with the Web API lists and `search` (`--offset` not with `artists`, `--after` only with
 `artists`, `--json` also with `auth-status`), `--type` only with `search`.
 
@@ -387,6 +406,59 @@ $ spotic play spotify:track:0DiWol3AO6WpXZgp0goxAV
 Environment overrides meant for the test suite: `SPOTIC_WEB_API_URL` and `SPOTIC_ACCOUNTS_URL` replace
 the two Spotify origins. Only `https://api.spotify.com`, `https://accounts.spotify.com` and plain-HTTP
 `http://127.0.0.1:<port>` / `http://localhost:<port>` origins are accepted (exit `1` otherwise).
+
+### Terminal UI
+
+```text
+spotic [--spotic-dir DIR] [--data-dir DIR] [--timeout MS] [--addr IP --port PORT]
+```
+
+Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xterm, Termux, ...; at least
+60 x 16 cells). Without a terminal (a pipe, a redirect) it prints
+`interactive terminal required for TUI` and exits `1`.
+
+```text
+╭───────────────────────┬──────────────────────────────────────────────╮
+│ (F)ind / Search:      │ Artists                                      │
+│ (A)rtist - (P)laylist │     01:12 | Title | 02:54 | ▶ | SHF:OFF | RPT:OFF
+│ Pod(C)ast - (R)adio   │                                              │
+├───────────────────────┼──────────────────────────────────────────────┤
+│ Artists               │ Content                                      │
+│ (left list)           │ (right panel)                                │
+├───────────────────────┴──────────────────────────────────────────────┤
+│ footer shortcuts, shorter on narrow terminals                        │
+╰──────────────────────────────────────────────────────────────────────╯
+```
+
+| Key | Action |
+| :--- | :--- |
+| `Space` | Play / Pause (there is no Stop) |
+| `Left` / `Right` | Previous / next track |
+| `S` | Shuffle on / off |
+| `T` | Repeat: off, then context, then track, then off again |
+| `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel) |
+| `F` or `/` | Search section (not available yet) |
+| `Tab` | Move the focus between the two panels |
+| `Up` `Down` `PgUp` `PgDn` `Enter` | List navigation (they arrive with the library views in 4.3) |
+| `H` or `F1` | Open or close the Help popup (it scrolls with `Up` `Down` `PgUp` `PgDn`; while it is open nothing else reacts) |
+| `Esc` | Close Help; otherwise it does nothing (it never quits) |
+| `Q` or `Ctrl+C` | Quit |
+
+Before the screen opens, `spotic` checks, in this order, and stops with a message and an exit code if
+anything is wrong (the terminal is not touched): the Soloist binary (exit `2` missing, `4` expired, `3`
+unusable; skipped when you pass `--addr`/`--port` or set `SPOTIC_WS_ADDR`/`SPOTIC_WS_PORT`), the Web API
+login (`3`, or `2` when the refresh cannot reach Spotify: run `spotic auth-login`), a Soloist to talk to
+and its pairing (`3` with the pairing steps). The Soloist it talks to is the explicit endpoint, or the
+daemon already running in the data directory, or a new child that `spotic` starts and stops when the UI
+ends (also when the terminal window is closed or Soloist dies, which ends the UI with exit `3`). An
+endpoint you chose and a daemon you started yourself are never stopped. If the connection drops while
+the UI is open it says so and reconnects by itself; errors Soloist reports appear for a few seconds in
+the third header row.
+
+Environment: `SPOTIC_ASCII=1` forces ASCII borders and icons (`>` and `||`), `SPOTIC_ASCII=0` forces UTF-8;
+without it ASCII is used when `TERM` is `linux` or `dumb`, or on POSIX when `LC_ALL`/`LC_CTYPE`/`LANG`
+names a non-UTF-8 locale. `NO_COLOR` removes colours. `SPOTIC_TUI_PREFLIGHT_ONLY=1` runs the checks, prints
+`preflight ok: ...` and exits without opening the screen (used by the tests).
 
 ### Directory layout
 
@@ -551,7 +623,8 @@ uv run ruff format --check tests/
 
 `SPOTIC_BIN=/path/to/spotic` overrides the binary under test (the mock launcher is taken from the
 same directory); otherwise the first `tmp/build-*/spotic(.exe)` in alphabetical order is used.
-The playback tests run with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`), the lifecycle tests
+The interactive UI is tested for real inside a Windows pseudo console (`tests/test_tui_pty.py`; skipped
+on Linux/macOS, where it needs a manual check). The playback tests run with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`), the lifecycle tests
 with one directory per test under `tmp/lifecycle` and the Web API tests under `tmp/webapi`: your real
 `~/.spotic` and any Soloist you run are never touched.
 
@@ -620,6 +693,10 @@ src/
   platform_thread.h/.c  threads, mutexes, condition variables (Win32 / pthreads)
   platform_tui.h/.c   terminal layer for the TUI: raw mode, alternate screen, key decoder, size, output
   tui_screen.h/.c     double-buffered cell renderer: Unicode widths, boxes, word wrap, ANSI diff
+  tui_soloist.h/.c    worker thread that owns the Soloist WebSocket for the TUI (queue, snapshot, reconnection)
+  tui_render.h/.c     draws the TUI skeleton (menu, Now Playing line, panels, footer, Help popup)
+  tui_app.h/.c        TUI key map and state, Help text, main loop
+  tui_preflight.h/.c  checks run before the terminal is taken over
   endpoint.h/.c       ws.addr / ws.port parsing and validation
   uri_parser.h/.c     canonical Spotify URI validation (Base62)
   ws_client.h/.c      RFC 6455 client: SHA-1, Base64, handshake, framing, masking
@@ -642,6 +719,9 @@ tests/
   test_soloist_lifecycle.py download, key, daemon and run commands
   mock_web_api.py     mock Spotify accounts service and Web API (HTTP, with quirks)
   test_web_api_integration.py  auth-login/refresh flows, library views, search, quirks, CLI validation
+  test_tui_preflight.py  the checks `spotic` (no command) runs before the UI opens
+  pty_harness.py      Windows pseudo-console session and virtual screen for driving the TUI
+  test_tui_pty.py     the interactive TUI inside a pseudo console (Windows only)
 CHANGELOG.md          release notes (one `## [x.y.z]` section per version)
 scripts/
   build.sh            configure + build into tmp/build-{debug,release}

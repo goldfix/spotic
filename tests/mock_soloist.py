@@ -153,6 +153,8 @@ class MockSoloist:
     handshake_request: dict[str, str] = field(default_factory=dict)
     pongs: list[bytes] = field(default_factory=list)
     close_received: asyncio.Event = field(default_factory=asyncio.Event)
+    item: dict[str, Any] | None = None  # the entity reported as the current track (playback_state / get_state)
+    writers: list[asyncio.StreamWriter] = field(default_factory=list)  # connected, handshaken clients
     _server: asyncio.AbstractServer | None = None
 
     async def __aenter__(self) -> MockSoloist:
@@ -201,15 +203,24 @@ class MockSoloist:
                 return
             if self.quirk != QUIRK_SILENT:
                 await self._send_greeting(writer)
+            self.writers.append(writer)
             await self._serve_frames(reader, writer)
         except (ConnectionError, asyncio.IncompleteReadError):
             pass
         except MockProtocolError as exc:
             self.protocol_errors.append(str(exc))
         finally:
+            if writer in self.writers:
+                self.writers.remove(writer)
             writer.close()
             with contextlib.suppress(ConnectionError):
                 await writer.wait_closed()
+
+    async def broadcast(self, event: dict[str, Any]) -> None:
+        """Push an asynchronous event to every connected client (what Soloist does when playback changes)."""
+        for writer in list(self.writers):
+            with contextlib.suppress(ConnectionError):
+                await self._send_event(writer, event)
 
     async def _handshake(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> bool:
         """Perform the server handshake. Returns False when the connection must end."""
@@ -269,7 +280,10 @@ class MockSoloist:
         elif self.quirk == QUIRK_OVERSIZED_FRAME:
             await self._send_raw_text(writer, padded_event("playback_state", MAX_FRAME_BYTES + 1))
         else:
-            await self._send_event(writer, {"type": "playback_state", "status": self.playback_status, "is_active": True})
+            snapshot = {"type": "playback_state", "status": self.playback_status, "is_active": True}
+            if self.item is not None:
+                snapshot["item"] = self.item
+            await self._send_event(writer, snapshot)
 
     async def _serve_frames(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         while True:
@@ -388,6 +402,8 @@ class MockSoloist:
         if command == "get_state":  # query command: answered by playback_state, no command_result
             options = {"shuffle": self.shuffle, "repeat": self.repeat_mode}
             snapshot = {"type": "playback_state", "status": self.playback_status, "is_active": True, "options": options}
+            if self.item is not None:
+                snapshot["item"] = self.item
             await self._send_event(writer, snapshot)
             return
         if command in TOGGLE_COMMANDS:
@@ -410,7 +426,10 @@ class MockSoloist:
 
         # Asynchronous state events precede the acknowledgement: the client must
         # ignore them while waiting for command_result.
-        await self._send_event(writer, {"type": "playback_changed", "status": "playing", "is_active": True})
+        await self._send_event(writer, {"type": "playback_changed", "status": self.playback_status, "is_active": True})
+        if command in TOGGLE_COMMANDS:
+            options = {"shuffle": self.shuffle, "repeat": self.repeat_mode}
+            await self._send_event(writer, {"type": "options_changed", "options": options})
         await self._send_event(writer, {"type": "position_sync", "position": {"position_ms": 0}})
         if self.quirk == QUIRK_NO_RESULT:
             return

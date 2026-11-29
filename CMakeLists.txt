@@ -33,6 +33,10 @@ set(SPOTIC_CORE_SOURCES
     src/platform_thread.c
     src/platform_tui.c
     src/tui_screen.c
+    src/tui_soloist.c
+    src/tui_render.c
+    src/tui_app.c
+    src/tui_preflight.c
     src/crypto_util.c
     src/http_client.c
     src/spotify_common.c
