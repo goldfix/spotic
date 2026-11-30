@@ -205,21 +205,6 @@ const tui_nav_t *tui_views_nav(const tui_views_t *v, tui_section_t section)
     return tui_nav_mut((tui_views_t *)(uintptr_t)v, section);
 }
 
-unsigned tui_views_max_level(tui_section_t section)
-{
-    switch (section) {
-    case TUI_SECTION_ARTISTS:
-        return 3U;
-    case TUI_SECTION_PLAYLISTS:
-    case TUI_SECTION_PODCASTS:
-        return 2U;
-    case TUI_SECTION_RADIO:
-    case TUI_SECTION_FIND:
-    default:
-        return 1U;
-    }
-}
-
 static tui_web_kind_t tui_root_kind(tui_section_t section)
 {
     switch (section) {
@@ -463,7 +448,8 @@ static void tui_fix_scroll(tui_views_t *v, tui_section_t section, tui_focus_t pa
     if (!tui_geometry(v, &desc, panel, &g) || g.lines == 0U) {
         return;
     }
-    if (cur->selected < first) { /* "Play all" is selected: the table keeps its place */
+    if (cur->selected < first) { /* "Play all" sits above the table: show the table from its top */
+        cur->scroll_top = 0U;
         return;
     }
     idx = cur->selected - first;
@@ -611,7 +597,7 @@ bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web
     }
     ds->inflight_id = 0U;
     ds->loading_more = false;
-    if (res->status == SPOTIFY_OK && tui_web_result_page(res, &info, &items)) {
+    if (tui_web_result_page(res, &info, &items)) { /* false for every failure */
         const bool first_page = (ds->state != TUI_DS_READY);
 
         if (info->count > 0U && items != NULL && tui_dataset_append(ds, items, info->count) != 0) {
@@ -641,8 +627,6 @@ bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web
         } else {
             ds->state = TUI_DS_ERROR;
             (void)snprintf(ds->error, sizeof(ds->error), "%s", res->error);
-            ds->error_http = res->http_status;
-            ds->error_retry_after_s = res->retry_after_s;
         }
         return true;
     }
@@ -683,9 +667,8 @@ void tui_views_free(tui_views_t *v)
     v->outbox_count = 0U;
 }
 
-void tui_views_resize(tui_views_t *v, tui_section_t section, unsigned cols, unsigned rows, uint64_t now_ms)
+void tui_views_resize(tui_views_t *v, tui_section_t section, unsigned cols, unsigned rows)
 {
-    (void)now_ms;
     v->cols = cols;
     v->rows = rows;
     tui_fix_scroll(v, section, TUI_FOCUS_LEFT);
@@ -708,7 +691,7 @@ bool tui_views_select_section(tui_views_t *v, tui_section_t section, uint64_t no
     return true;
 }
 
-bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tui_move_t move, uint64_t now_ms)
+bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tui_move_t move)
 {
     tui_nav_t *nav = tui_nav_mut(v, section);
     tui_panel_desc_t desc;
@@ -716,20 +699,14 @@ bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tu
     tui_geom_t g;
     tui_cursor_t *cur;
     tui_cursor_t before;
-    size_t rows;
+    const size_t rows = tui_views_rows(v, section, focus);
     size_t sel;
     size_t page = 1U;
-    bool changed;
 
-    (void)now_ms;
-    if (nav == NULL || !tui_views_panel(v, section, focus, &desc)) {
+    if (nav == NULL || rows == 0U || !tui_views_panel(v, section, focus, &desc)) {
         return false;
     }
     ds = tui_cache_peek(&v->cache, desc.kind, desc.id);
-    rows = ((ds != NULL) ? ds->count : 0U) + (desc.play_all && focus == TUI_FOCUS_RIGHT ? 1U : 0U);
-    if (rows == 0U) {
-        return false;
-    }
     cur = &nav->cur[nav->level - 1U][focus];
     before = *cur;
     sel = (cur->selected >= rows) ? rows - 1U : cur->selected;
@@ -752,14 +729,13 @@ bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tu
         break;
     }
     cur->selected = sel;
-    if (nav->level == 1U) { /* both panels show the same list: one selection */
+    if (nav->level == 1U) { /* both panels show the same list: one selection (so one test below is enough) */
         nav->cur[0][1 - (int)focus].selected = sel;
         tui_fix_scroll(v, section, (tui_focus_t)(1 - (int)focus));
     }
     tui_fix_scroll(v, section, focus);
     tui_pump(v, section);
-    changed = (cur->selected != before.selected || cur->scroll_top != before.scroll_top);
-    return changed || nav->level == 1U;
+    return cur->selected != before.selected || cur->scroll_top != before.scroll_top;
 }
 
 static void tui_copy_entity(tui_nav_t *nav, unsigned slot, const char *id, const char *name, size_t index)
@@ -812,7 +788,9 @@ bool tui_views_enter(tui_views_t *v, tui_section_t section, tui_focus_t *focus, 
         return false;
     }
     cur = &nav->cur[nav->level - 1U][*focus];
-    ds = tui_cache_peek(&v->cache, desc.kind, desc.id);
+    /* get, not peek: the list stays on screen (the left panel of level 3), so the list opened from it
+     * must never push it out of the cache as the least recently used one. */
+    ds = tui_cache_get(&v->cache, desc.kind, desc.id);
     first = (*focus == TUI_FOCUS_RIGHT && desc.play_all) ? 1U : 0U;
 
     /* "Play all" needs no data at all. */
@@ -936,6 +914,7 @@ bool tui_views_back(tui_views_t *v, tui_section_t section, tui_focus_t *focus)
     if (nav->level == 3U) { /* the left panel goes back from the albums to the artists */
         nav->level = 2U;
         nav->cur[1][TUI_FOCUS_LEFT].selected = nav->open_idx[0];
+        nav->cur[1][TUI_FOCUS_RIGHT].selected = nav->open_idx[1] + 1U; /* row 0 is "Play all" */
         *focus = TUI_FOCUS_RIGHT;
     } else {
         nav->level = 1U;

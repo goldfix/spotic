@@ -23,7 +23,8 @@
  * detail lists are kept (the least recently used is evicted first) plus the three root lists, each valid
  * for TUI_CACHE_TTL_MS. The TTL is checked only when a view is (re)opened, so a list that expires
  * while it is on screen stays visible. Views refer to datasets by key, never by pointer, so an eviction
- * can never leave a dangling reference (the panel just shows "Loading..." and asks again).
+ * can never leave a dangling reference. A list on screen is never the least recently used one: Enter
+ * marks the list it was pressed on as used before it creates the next one.
  *
  * Stale answers: every request has a unique `request_id` recorded in its dataset; an answer whose id does
  * not match (dataset reset, evicted, requested again) is dropped.
@@ -92,8 +93,6 @@ typedef struct {
     uint64_t loaded_at_ms;    /**< When the first page arrived (TTL). */
     uint64_t last_used;       /**< LRU stamp. */
     char error[TUI_WEB_ERROR_CAP];
-    long error_http;
-    uint32_t error_retry_after_s;
 } tui_dataset_t;
 
 /** All cached lists. Slots are filled in no particular order. */
@@ -110,7 +109,7 @@ typedef struct {
 
 /** Navigation state of one section. */
 typedef struct {
-    unsigned level;                           /**< 1..tui_views_max_level(). */
+    unsigned level;                           /**< 1..3 (Artists), 1..2 (Playlists, Podcasts), 1 (Radio). */
     tui_cursor_t cur[TUI_MAX_LEVELS][2];      /**< [level - 1][panel]. */
     size_t open_idx[2];                       /**< Index (in the list of that level) of the opened entity. */
     char open_id[2][SPOTIFY_ID_CAP];
@@ -183,10 +182,7 @@ void tui_views_init(tui_views_t *v, unsigned cols, unsigned rows, uint64_t now_m
 void tui_views_free(tui_views_t *v);
 
 /** @brief New terminal size: scrolling is recomputed and missing pages are requested. */
-void tui_views_resize(tui_views_t *v, tui_section_t section, unsigned cols, unsigned rows, uint64_t now_ms);
-
-/** @brief Deepest level of `section` (1 for Radio and Search). */
-unsigned tui_views_max_level(tui_section_t section);
+void tui_views_resize(tui_views_t *v, tui_section_t section, unsigned cols, unsigned rows);
 
 /** @brief Navigation state of `section` (NULL for the Search section). */
 const tui_nav_t *tui_views_nav(const tui_views_t *v, tui_section_t section);
@@ -212,9 +208,9 @@ bool tui_views_select_section(tui_views_t *v, tui_section_t section, uint64_t no
 /**
  * @brief Moves the cursor of the focused panel and requests the next page when it gets close to the end
  *        of what is loaded (never plays anything, never goes to the network by itself otherwise).
- * @return true when the cursor or the scroll position changed.
+ * @return true when the cursor or the scroll position changed (at level 1 both panels move together).
  */
-bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tui_move_t move, uint64_t now_ms);
+bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tui_move_t move);
 
 /**
  * @brief Enter on the cursor of the focused panel: opens the next level, retries a failed list, or asks for
@@ -228,7 +224,10 @@ bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tu
 bool tui_views_enter(tui_views_t *v, tui_section_t section, tui_focus_t *focus, uint64_t now_ms, char *out_uri,
                      size_t uri_cap);
 
-/** @brief Esc: goes up one level (restoring the cursors). Returns false at level 1. */
+/**
+ * @brief Esc: goes up one level. The cursors return to what was open (the artist on the left, at level 2 also
+ *        the album on the right). Returns false at level 1.
+ */
 bool tui_views_back(tui_views_t *v, tui_section_t section, tui_focus_t *focus);
 
 /** @brief Pops the oldest request waiting to be sent to the Web API worker. */

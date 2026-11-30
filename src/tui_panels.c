@@ -38,6 +38,7 @@ void tui_panels_columns(tui_web_kind_t kind, unsigned content_w, unsigned widths
     *count = 2U;
     switch (kind) {
     case TUI_WEB_ARTISTS:
+    case TUI_WEB_SHOWS:
         widths[0] = content_w * 2U / 5U;
         if (widths[0] < 10U) {
             widths[0] = 10U;
@@ -57,16 +58,6 @@ void tui_panels_columns(tui_web_kind_t kind, unsigned content_w, unsigned widths
         break;
     case TUI_WEB_PLAYLISTS:
         widths[0] = content_w * 3U / 5U;
-        widths[1] = tui_floor_sub(content_w, widths[0] + g);
-        break;
-    case TUI_WEB_SHOWS:
-        widths[0] = content_w * 2U / 5U;
-        if (widths[0] < 10U) {
-            widths[0] = 10U;
-        }
-        if (widths[0] + g + 4U > content_w) {
-            widths[0] = tui_floor_sub(content_w, g + 4U);
-        }
         widths[1] = tui_floor_sub(content_w, widths[0] + g);
         break;
     case TUI_WEB_PLAYLIST_ITEMS: {
@@ -358,6 +349,18 @@ static bool tui_is_radio_active(const tui_app_t *app, const tui_dataset_t *ds, s
     return strcmp(a->id, app->views.radio_id) == 0;
 }
 
+/** The two-column gutter of the Radio lists: a play mark on the artist being listened to. */
+static void tui_draw_gutter(const tui_app_t *app, tui_screen_t *scr, unsigned x, unsigned y, bool radio_active,
+                            tui_style_t style)
+{
+    const char *mark = "  ";
+
+    if (radio_active) {
+        mark = app->ascii ? "> " : TUI_GLYPH_PLAY " ";
+    }
+    (void)tui_screen_put_text(scr, x, y, 2U, mark, style, false);
+}
+
 static void tui_draw_left(const tui_app_t *app, tui_screen_t *scr, const tui_layout_t *lay)
 {
     const tui_views_t *v = &app->views;
@@ -402,8 +405,7 @@ static void tui_draw_left(const tui_app_t *app, tui_screen_t *scr, const tui_lay
             tui_fill(scr, area.x, y, area.w, style);
         }
         if (gutter > 0U) {
-            (void)tui_screen_put_text(scr, area.x, y, gutter, radio_active ? (app->ascii ? "> " : TUI_GLYPH_PLAY " ") : "  ",
-                                      style, false);
+            tui_draw_gutter(app, scr, area.x, y, radio_active, style);
         }
         (void)tui_screen_put_text(scr, area.x + gutter, y, area.w - gutter, tui_panels_item_name(ds->kind, tui_item(ds, i)),
                                   style, true);
@@ -413,17 +415,17 @@ static void tui_draw_left(const tui_app_t *app, tui_screen_t *scr, const tui_lay
     }
 }
 
-/** One table row of one line per cell, or the wrapped description of a show. Returns the lines used. */
-static unsigned tui_draw_row(const tui_app_t *app, tui_screen_t *scr, const tui_rect_t *area, unsigned y,
-                             const tui_dataset_t *ds, size_t index, tui_style_t style, unsigned gutter,
-                             bool radio_active)
+/** One table row of one line per cell, or the wrapped description of a show (`height` lines, from
+ *  tui_panels_row_height()). */
+static void tui_draw_row(const tui_app_t *app, tui_screen_t *scr, const tui_rect_t *area, unsigned y,
+                         const tui_dataset_t *ds, size_t index, unsigned height, tui_style_t style, unsigned gutter,
+                         bool radio_active)
 {
     unsigned widths[3];
     unsigned count;
     unsigned col;
     unsigned x = area->x + gutter;
     char text[TUI_PANELS_TEXT_CAP];
-    unsigned height = tui_panels_row_height(ds->kind, tui_item(ds, index), area->w - gutter, app->rows);
     const unsigned body_lines = (height > 1U) ? height - 1U : 1U;
     unsigned line;
 
@@ -434,8 +436,7 @@ static unsigned tui_draw_row(const tui_app_t *app, tui_screen_t *scr, const tui_
         }
     }
     if (gutter > 0U) {
-        (void)tui_screen_put_text(scr, area->x, y, gutter, radio_active ? (app->ascii ? "> " : TUI_GLYPH_PLAY " ") : "  ",
-                                  style, false);
+        tui_draw_gutter(app, scr, area->x, y, radio_active, style);
     }
     if (ds->kind == TUI_WEB_SHOWS) {
         char lines[3][TUI_PANELS_WRAP_CAP];
@@ -448,14 +449,13 @@ static unsigned tui_draw_row(const tui_app_t *app, tui_screen_t *scr, const tui_
         for (line = 0U; line < n; ++line) {
             (void)tui_screen_put_text(scr, x + widths[0] + TUI_TABLE_GAP, y + line, widths[1], lines[line], style, true);
         }
-        return height;
+        return;
     }
     for (col = 0U; col < count; ++col) {
         tui_panels_cell(ds->kind, tui_item(ds, index), col, widths[col], text, sizeof(text));
         (void)tui_screen_put_text(scr, x, y, widths[col], text, style, true);
         x += widths[col] + TUI_TABLE_GAP;
     }
-    return height;
 }
 
 static void tui_draw_restricted_notice(tui_screen_t *scr, const tui_rect_t *area)
@@ -556,7 +556,8 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
         } else if ((nav->level == 1U && row_index == cur.selected) || radio_active) {
             style = k_focus;
         }
-        y += tui_draw_row(app, scr, &area, y, ds, i, style, gutter, radio_active);
+        tui_draw_row(app, scr, &area, y, ds, i, height, style, gutter, radio_active);
+        y += height;
     }
     if (ds->loading_more && y < end) {
         (void)tui_screen_put_text(scr, area.x, y, area.w, "Loading...", k_dim, true);

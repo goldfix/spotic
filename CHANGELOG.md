@@ -101,6 +101,11 @@ prima di lanciare la skill `release-packager`.
 - Il messaggio per `--addr`/`--port` fuori contesto elenca i sei comandi Soloist che li accettano.
 
 ### Corretto
+- TUI (revisione 4.3): al livello 3 degli artisti, aprire piu' di 32 album dal pannello sinistro espelleva dalla
+  cache proprio la lista degli album sullo schermo, che restava su "Loading..." senza richiesta. `Enter` ora marca
+  come usata la lista su cui e' premuto prima di crearne un'altra.
+- TUI: `Esc` dal livello 3 riporta il cursore destro sull'album aperto (prima tornava dove era stato lasciato al
+  livello 2); con `Play all` selezionato la tabella si mostra dall'inizio (prima, dopo `PgUp`, poteva restare a meta').
 - Test: il Soloist finto dei test del worker leggeva i flag di rifiuto prima di attendere il comando e poteva
   rispondere con un valore vecchio (1 esecuzione su 6 in Debug). Ora li rilegge quando il comando e' arrivato.
 

@@ -208,7 +208,7 @@ void tui_app_resize(tui_app_t *app, unsigned cols, unsigned rows)
 
     app->cols = cols;
     app->rows = rows;
-    tui_views_resize(&app->views, app->section, cols, rows, app->now_ms);
+    tui_views_resize(&app->views, app->section, cols, rows);
     max_scroll = tui_app_help_max_scroll(app);
     if (app->help_scroll > max_scroll) {
         app->help_scroll = max_scroll;
@@ -380,7 +380,7 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
                                 : (ev->kind == TUI_KEY_PGUP) ? TUI_MOVE_PAGE_UP
                                                              : TUI_MOVE_PAGE_DOWN;
 
-        if (tui_views_move(&app->views, app->section, app->focus, move, app->now_ms)) {
+        if (tui_views_move(&app->views, app->section, app->focus, move)) {
             app->dirty = true;
         }
         return false;

@@ -244,7 +244,6 @@ static void tui_web_thread(void *arg)
                            "Spotify rate limit reached: waiting %us before the next request.", wait_s);
         } else {
             if (!have_creds || !spotify_credentials_token_valid(&creds, (int64_t)time(NULL))) {
-                res.error[0] = '\0';
                 have_creds = (spotify_auth_ensure_valid_token(&w->config, &creds, res.error, sizeof(res.error)) ==
                               SPOTIFY_OK);
                 if (!have_creds) {

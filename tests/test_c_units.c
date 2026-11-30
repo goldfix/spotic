@@ -7065,6 +7065,59 @@ static void test_v43_artists_drill_down(void)
     tui_app_free(&app);
 }
 
+/* ------------------------------------------------------------- review: eviction and Esc from level 3 */
+
+/** Level 3 of Artists: opening many albums from the left must never evict the albums list on screen. */
+static void test_v43_visible_lists_survive_eviction(void)
+{
+    tui_app_t app;
+    const tui_nav_t *nav;
+    char a0[SPOTIFY_ID_CAP];
+    char al[SPOTIFY_ID_CAP];
+    unsigned i;
+
+    tui_app_init(&app, 80U, 24U, false);
+    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+    v43_id(TUI_WEB_ARTISTS, 0U, a0, sizeof(a0));
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
+    CHECK(v43_enter_none(&app)); /* level 2: albums of artist 0 */
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, a0, 0U, 40U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app)); /* level 3: album 0 */
+    v43_id(TUI_WEB_ARTIST_ALBUMS, 0U, al, sizeof(al));
+    CHECK(nav->level == 3U && v43_feed(&app, TUI_WEB_ALBUM_TRACKS, al, 0U, 2U, false));
+    for (i = 1U; i < 38U; ++i) { /* more albums than TUI_CACHE_DETAIL_CAP, all chosen on the left */
+        v43_tap(&app, TUI_KEY_TAB);
+        v43_tap(&app, TUI_KEY_DOWN);
+        CHECK(v43_enter_none(&app));
+        v43_id(TUI_WEB_ARTIST_ALBUMS, i, al, sizeof(al));
+        CHECK(nav->level == 3U && strcmp(nav->open_id[1], al) == 0);
+        CHECK(v43_feed(&app, TUI_WEB_ALBUM_TRACKS, al, 0U, 2U, false));
+        CHECK(tui_cache_peek(&app.views.cache, TUI_WEB_ARTIST_ALBUMS, a0) != NULL);
+    }
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 40U);
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 3U);
+
+    /* Esc to level 2 puts the right cursor on the album that was open (row 0 is "Play all"). */
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(nav->level == 2U && nav->cur[1][TUI_FOCUS_RIGHT].selected == 38U);
+    CHECK(nav->cur[1][TUI_FOCUS_RIGHT].scroll_top <= 37U &&
+          37U - nav->cur[1][TUI_FOCUS_RIGHT].scroll_top < tui_views_viewport_lines(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT));
+
+    /* A move redraws only when something moved: at the top of the list Up changes nothing. */
+    app.dirty = false;
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(app.dirty && nav->cur[1][TUI_FOCUS_RIGHT].selected == 39U);
+    for (i = 0U; i < 10U; ++i) {
+        v43_tap(&app, TUI_KEY_PGUP);
+    }
+    CHECK(nav->cur[1][TUI_FOCUS_RIGHT].selected == 0U && nav->cur[1][TUI_FOCUS_RIGHT].scroll_top == 0U);
+    app.dirty = false;
+    v43_tap(&app, TUI_KEY_UP);
+    CHECK(!app.dirty);
+    tui_app_free(&app);
+}
+
 /* ------------------------------------------------------------------------ cursor and paging */
 
 static void test_v43_cursor_and_paging(void)
@@ -7214,7 +7267,7 @@ static void test_v43_stale_expiry_and_errors(void)
     first_id = app.views.outbox[0].request_id;
     CHECK(v43_fail(&app, TUI_WEB_ARTISTS, "", SPOTIFY_ERR_PROTOCOL, 429L, 7U, "Spotify Web API rate limit exceeded (HTTP 429). Retry after 7s."));
     ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
-    CHECK(ds->state == TUI_DS_ERROR && strstr(ds->error, "Retry after 7s") != NULL && ds->error_http == 429L && ds->error_retry_after_s == 7U);
+    CHECK(ds->state == TUI_DS_ERROR && strstr(ds->error, "Retry after 7s") != NULL);
     CHECK(app.views.outbox_count == 0U); /* a failure never re-requests by itself */
     CHECK(v43_enter_none(&app));
     at = v43_find(&app.views, TUI_WEB_ARTISTS, "");
@@ -7963,6 +8016,7 @@ static void run_iteration_4_3_tests(void)
 {
     test_v43_cache();
     test_v43_artists_drill_down();
+    test_v43_visible_lists_survive_eviction();
     test_v43_cursor_and_paging();
     test_v43_stale_expiry_and_errors();
     test_v43_playlists();
