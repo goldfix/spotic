@@ -64,9 +64,17 @@ state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
   track, shuffle and repeat, a scrollable Help popup, resize handling. See [Terminal UI](#terminal-ui).
 - Checks before the screen opens (binary, Web API login, Soloist, pairing) report on stderr with the usual
   exit codes; a Soloist that `spotic` starts for the UI is stopped when it ends.
-- The two panels are placeholders: library browsing and search inside the UI arrive with Iteration 4.3.
 
-Not yet implemented (roadmap): browsing and search inside the TUI (4.3), web URL parsing, response cache,
+**Iteration 4.3 - the library inside the TUI**
+
+- The panels show your library, fetched from the Web API without ever blocking the UI: followed artists (and their
+  albums and tracks), playlists, podcasts (and their episodes) and a Radio list. `Enter` opens the next level or plays,
+  `Esc` goes back; every list loads more pages as you scroll, and what was already loaded is kept for five minutes so
+  coming back is instant. See [Terminal UI](#terminal-ui).
+- `spotic` keeps one Web API thread: slow answers never freeze the screen or the playback keys, an HTTP 429 shows its
+  `Retry-After` and is not retried before it has passed, and quitting does not wait for a request in flight.
+
+Not yet implemented (roadmap): search inside the TUI (4.4), web URL parsing, a response cache on disk,
 artist biography, `seek`/`volume`, queue handling and library changes (save, follow).
 
 ## Quick start
@@ -423,8 +431,10 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 │ (A)rtist - (P)laylist │     01:12 | Title | 02:54 | ▶ | SHF:OFF | RPT:OFF
 │ Pod(C)ast - (R)adio   │                                              │
 ├───────────────────────┼──────────────────────────────────────────────┤
-│ Artists               │ Content                                      │
-│ (left list)           │ (right panel)                                │
+│ Artists               │ Artist                      Genre            │
+│                       │ ──────────────────────────────────────────── │
+│ Artist 0              │ Artist 0                    Rock / Pop       │
+│ Artist 1              │ Artist 1                    n/a              │
 ├───────────────────────┴──────────────────────────────────────────────┤
 │ footer shortcuts, shorter on narrow terminals                        │
 ╰──────────────────────────────────────────────────────────────────────╯
@@ -439,10 +449,28 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 | `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel) |
 | `F` or `/` | Search section (not available yet) |
 | `Tab` | Move the focus between the two panels |
-| `Up` `Down` `PgUp` `PgDn` `Enter` | List navigation (they arrive with the library views in 4.3) |
+| `Up` `Down` | Move the cursor of the focused panel by one row (nothing is played or fetched, except the next page near the end of what is loaded) |
+| `PgUp` `PgDn` | Move it by one visible page |
+| `Enter` | Open the next level, play (`Play all`, a track, an episode, a radio), or retry a list that failed |
 | `H` or `F1` | Open or close the Help popup (it scrolls with `Up` `Down` `PgUp` `PgDn`; while it is open nothing else reacts) |
-| `Esc` | Close Help; otherwise it does nothing (it never quits) |
+| `Esc` | Close Help; go back one level; at level 1 it does nothing (it never quits) |
 | `Q` or `Ctrl+C` | Quit |
+
+What the panels show (every text is English):
+
+| Section | Levels |
+| :--- | :--- |
+| Artists | artists (name, genres or `n/a`) > albums of the artist (`Play all`, title, year) > tracks of the album (`Play all`, title, duration); at level 3 the left panel lists the albums, and choosing another one there loads its tracks |
+| Playlists | playlists (owner, `[play only]` when Spotify hides the items) > items (`Play all`, title, artist, duration; a local file is shown as `(local)` and cannot be played) |
+| Podcasts | shows (title and description over two or three lines) > episodes (title with `[played]`, release date, duration; there is no `Play all`: a show is not playable) |
+| Radio | the same artists as Artists; `Enter` starts that artist's radio (`spotify:station:artist:<id>`), stays on the list and marks the artist being listened to in both panels |
+
+At level 1 both panels show the same list and share one cursor (`Tab` only changes which one the keys act on). From
+level 2, the right panel starts with a `Play all` row that is selected first: `Enter` plays the whole artist, album or
+playlist even before its list has loaded. A playlist of somebody else does not list its tracks (Spotify Development
+Mode): the panel says so and `Play all` still plays it. `Enter` on a track plays that track only (Soloist cannot start
+inside a context). When a request fails the panel shows Spotify's message and `Enter` retries; with an HTTP 429 the retry
+is refused locally until `Retry-After` has passed. The search section (`F`, `/`) arrives with Iteration 4.4.
 
 Before the screen opens, `spotic` checks, in this order, and stops with a message and an exit code if
 anything is wrong (the terminal is not touched): the Soloist binary (exit `2` missing, `4` expired, `3`
@@ -623,8 +651,8 @@ uv run ruff format --check tests/
 
 `SPOTIC_BIN=/path/to/spotic` overrides the binary under test (the mock launcher is taken from the
 same directory); otherwise the first `tmp/build-*/spotic(.exe)` in alphabetical order is used.
-The interactive UI is tested for real inside a Windows pseudo console (`tests/test_tui_pty.py`; skipped
-on Linux/macOS, where it needs a manual check). The playback tests run with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`), the lifecycle tests
+The interactive UI is tested for real inside a Windows pseudo console (`tests/test_tui_pty.py`, against the mock Web API
+and the mock Soloist; skipped on Linux/macOS, where it needs a manual check). The playback tests run with an isolated `HOME`/`USERPROFILE` (`tmp/test-home`), the lifecycle tests
 with one directory per test under `tmp/lifecycle` and the Web API tests under `tmp/webapi`: your real
 `~/.spotic` and any Soloist you run are never touched.
 
@@ -694,7 +722,10 @@ src/
   platform_tui.h/.c   terminal layer for the TUI: raw mode, alternate screen, key decoder, size, output
   tui_screen.h/.c     double-buffered cell renderer: Unicode widths, boxes, word wrap, ANSI diff
   tui_soloist.h/.c    worker thread that owns the Soloist WebSocket for the TUI (queue, snapshot, reconnection)
-  tui_render.h/.c     draws the TUI skeleton (menu, Now Playing line, panels, footer, Help popup)
+  tui_web.h/.c        the TUI's Web API worker thread (the only one that calls the Web API once the UI is open)
+  tui_views.h/.c      in-memory cache of the lists and the navigation state machine of the four sections
+  tui_panels.h/.c     draws the two panels of the current section (tables, status texts, markers)
+  tui_render.h/.c     draws the TUI skeleton (menu, Now Playing line, footer, Help popup)
   tui_app.h/.c        TUI key map and state, Help text, main loop
   tui_preflight.h/.c  checks run before the terminal is taken over
   endpoint.h/.c       ws.addr / ws.port parsing and validation

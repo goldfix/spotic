@@ -4,6 +4,8 @@
 
 #include "tui_render.h"
 
+#include "tui_panels.h"
+
 #include "platform_tui.h"
 #include "soloist_proto.h"
 #include "spotify_browse.h"
@@ -156,23 +158,6 @@ const char *tui_footer_text(unsigned cols)
     return "(Space)Play|(\xE2\x86\x90/\xE2\x86\x92)Trk|(S)hf|(T)Rpt|(H)elp|(Q)uit";
 }
 
-const char *tui_section_name(tui_section_t section)
-{
-    switch (section) {
-    case TUI_SECTION_FIND:
-        return "Search";
-    case TUI_SECTION_PLAYLISTS:
-        return "Playlists";
-    case TUI_SECTION_PODCASTS:
-        return "Podcasts";
-    case TUI_SECTION_RADIO:
-        return "Radio";
-    case TUI_SECTION_ARTISTS:
-    default:
-        return "Artists";
-    }
-}
-
 unsigned tui_format_now_playing(const tui_app_t *app, uint64_t now_ms, unsigned width, char *out, size_t cap)
 {
     const soloist_playback_t *pb = &app->snap.playback;
@@ -263,6 +248,7 @@ static void tui_draw_header(const tui_app_t *app, tui_screen_t *scr, const tui_l
     const unsigned rx = lay->right_x + 1U;
     const unsigned rw = (lay->right_w > 1U) ? lay->right_w - 1U : 1U;
     char line[TUI_LINE_CAP];
+    char title[SPOTIFY_NAME_CAP * 3U];
     unsigned used;
 
     tui_menu_entry(scr, lx, 1U, lw, "(F)ind / Search:", 0U, 16U, app->section == TUI_SECTION_FIND);
@@ -275,8 +261,8 @@ static void tui_draw_header(const tui_app_t *app, tui_screen_t *scr, const tui_l
         tui_menu_entry(scr, lx, 3U, lw, "Pod(C)ast - (R)adio", 12U, 7U, true);
     }
 
-    (void)tui_screen_put_text(scr, rx, 1U, rw, (app->section == TUI_SECTION_FIND) ? "Search:" : tui_section_name(app->section),
-                              k_bold, true);
+    tui_views_title(&app->views, app->section, title, sizeof(title));
+    (void)tui_screen_put_text(scr, rx, 1U, rw, title, k_bold, true);
 
     used = tui_format_now_playing(app, now_ms, rw, line, sizeof(line));
     (void)tui_screen_put_text(scr, rx + ((rw > used) ? (rw - used) / 2U : 0U), 2U, rw, line, k_plain, true);
@@ -287,33 +273,6 @@ static void tui_draw_header(const tui_app_t *app, tui_screen_t *scr, const tui_l
         (void)tui_screen_put_text(scr, rx, 3U, rw, "Soloist disconnected - reconnecting...", k_notice, true);
     } else if (!app->snap.logged_in) {
         (void)tui_screen_put_text(scr, rx, 3U, rw, "Soloist is not logged in", k_notice, true);
-    }
-}
-
-static void tui_draw_panels(const tui_app_t *app, tui_screen_t *scr, const tui_layout_t *lay)
-{
-    const bool left_focus = (app->focus == TUI_FOCUS_LEFT);
-    const char *left_text = (app->section == TUI_SECTION_FIND) ? "Search is not available yet."
-                                                               : "Nothing to show yet.";
-    char wrapped[4][64];
-    unsigned lines;
-    unsigned i;
-
-    (void)tui_screen_put_text(scr, 2U, lay->body_y, lay->left_w - 1U, tui_section_name(app->section),
-                              left_focus ? k_focus : k_dim, true);
-    lines = tui_word_wrap(left_text, lay->left_w - 1U, 4U, &wrapped[0][0], sizeof(wrapped[0]));
-    for (i = 0U; i < lines; ++i) {
-        (void)tui_screen_put_text(scr, 2U, lay->body_y + 2U + i, lay->left_w - 1U, wrapped[i], k_dim, true);
-    }
-
-    (void)tui_screen_put_text(scr, lay->right_x + 1U, lay->body_y, lay->right_w - 1U,
-                              (app->section == TUI_SECTION_FIND) ? "Results" : "Content",
-                              left_focus ? k_dim : k_focus, true);
-    lines = tui_word_wrap("The content of the selected item will appear here.", lay->right_w - 2U, 4U,
-                          &wrapped[0][0], sizeof(wrapped[0]));
-    for (i = 0U; i < lines; ++i) {
-        (void)tui_screen_put_text(scr, lay->right_x + 1U, lay->body_y + 2U + i, lay->right_w - 1U, wrapped[i], k_dim,
-                                  true);
     }
 }
 
@@ -379,7 +338,7 @@ void tui_render(const tui_app_t *app, tui_screen_t *scr, uint64_t now_ms)
     }
     tui_draw_frame(scr, &lay);
     tui_draw_header(app, scr, &lay, now_ms);
-    tui_draw_panels(app, scr, &lay);
+    tui_panels_draw(app, scr, &lay);
     tui_draw_footer(app, scr, &lay);
     if (app->help_open) {
         tui_draw_help(app, scr);

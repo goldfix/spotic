@@ -155,11 +155,51 @@ void tui_app_init(tui_app_t *app, unsigned cols, unsigned rows, bool ascii)
     memset(app, 0, sizeof(*app));
     app->section = TUI_SECTION_ARTISTS;
     app->focus = TUI_FOCUS_LEFT;
-    app->level = 1U;
     app->cols = cols;
     app->rows = rows;
     app->ascii = ascii;
     app->dirty = true;
+    tui_views_init(&app->views, cols, rows, 0U);
+}
+
+void tui_app_free(tui_app_t *app)
+{
+    tui_views_free(&app->views);
+}
+
+/** Shows what the views want the user to know (a local file that cannot be played, a failed page, ...). */
+static void tui_app_take_notice(tui_app_t *app)
+{
+    char text[TUI_VIEWS_NOTICE_CAP];
+
+    if (tui_views_take_notice(&app->views, text, sizeof(text))) {
+        tui_app_set_toast(app, text, app->now_ms);
+    }
+}
+
+bool tui_app_pump_web(tui_app_t *app, tui_web_t *web)
+{
+    tui_web_result_t res;
+    tui_web_request_t req;
+    bool changed = false;
+
+    while (tui_web_take_result(web, &res)) {
+        if (tui_views_apply_result(&app->views, app->section, &res, app->now_ms)) {
+            changed = true;
+        }
+        tui_web_result_free(&res);
+    }
+    while (tui_views_take_request(&app->views, &req)) {
+        if (tui_web_post(web, &req) != 0) {
+            tui_views_request_failed(&app->views, &req);
+            changed = true;
+        }
+    }
+    tui_app_take_notice(app);
+    if (changed) {
+        app->dirty = true;
+    }
+    return changed;
 }
 
 void tui_app_resize(tui_app_t *app, unsigned cols, unsigned rows)
@@ -168,6 +208,7 @@ void tui_app_resize(tui_app_t *app, unsigned cols, unsigned rows)
 
     app->cols = cols;
     app->rows = rows;
+    tui_views_resize(&app->views, app->section, cols, rows, app->now_ms);
     max_scroll = tui_app_help_max_scroll(app);
     if (app->help_scroll > max_scroll) {
         app->help_scroll = max_scroll;
@@ -235,9 +276,9 @@ static char tui_key_letter(const tui_input_event_t *ev)
 static void tui_app_select(tui_app_t *app, tui_section_t section)
 {
     app->section = section;
-    app->level = 1U;
     app->focus = TUI_FOCUS_LEFT;
     app->dirty = true;
+    (void)tui_views_select_section(&app->views, section, app->now_ms);
 }
 
 static void tui_app_scroll_help(tui_app_t *app, const tui_input_event_t *ev)
@@ -330,8 +371,33 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
         app->focus = (app->focus == TUI_FOCUS_LEFT) ? TUI_FOCUS_RIGHT : TUI_FOCUS_LEFT;
         app->dirty = true;
         return false;
-    case TUI_KEY_ESC:
-        return false; /* level 1: nothing to go back to, and Esc never quits */
+    case TUI_KEY_UP:
+    case TUI_KEY_DOWN:
+    case TUI_KEY_PGUP:
+    case TUI_KEY_PGDN: {
+        const tui_move_t move = (ev->kind == TUI_KEY_UP)     ? TUI_MOVE_UP
+                                : (ev->kind == TUI_KEY_DOWN) ? TUI_MOVE_DOWN
+                                : (ev->kind == TUI_KEY_PGUP) ? TUI_MOVE_PAGE_UP
+                                                             : TUI_MOVE_PAGE_DOWN;
+
+        if (tui_views_move(&app->views, app->section, app->focus, move, app->now_ms)) {
+            app->dirty = true;
+        }
+        return false;
+    }
+    case TUI_KEY_ENTER:
+        app->dirty = true;
+        if (tui_views_enter(&app->views, app->section, &app->focus, app->now_ms, out_cmd->uri, sizeof(out_cmd->uri))) {
+            out_cmd->kind = TUI_SCMD_PLAY_URI;
+            return true;
+        }
+        tui_app_take_notice(app);
+        return false;
+    case TUI_KEY_ESC: /* level 1: nothing to go back to, and Esc never quits */
+        if (tui_views_back(&app->views, app->section, &app->focus)) {
+            app->dirty = true;
+        }
+        return false;
     default:
         break;
     }
@@ -405,6 +471,7 @@ int tui_app_run(const tui_app_env_t *env)
     tui_app_init(&app, cols, rows, tui_ascii_wanted());
     if (tui_screen_init(&screen, cols, rows) != 0) {
         platform_tui_leave();
+        tui_app_free(&app);
         fputs("spotic: cannot allocate the screen (out of memory)\n", stderr);
         return SPOTIC_EXIT_PROTOCOL;
     }
@@ -413,6 +480,11 @@ int tui_app_run(const tui_app_env_t *env)
     while (!app.should_quit && !platform_stop_requested()) {
         const uint64_t now = platform_now_ms();
         int poll_rc;
+
+        app.now_ms = now;
+        if (env->web != NULL) {
+            (void)tui_app_pump_web(&app, env->web);
+        }
 
         if (env->supervisor != NULL) {
             int exit_code = 0;
@@ -467,6 +539,7 @@ int tui_app_run(const tui_app_env_t *env)
 
     platform_tui_leave();
     tui_screen_free(&screen);
+    tui_app_free(&app);
     if (message[0] != '\0') {
         fprintf(stderr, "%s\n", message);
     }

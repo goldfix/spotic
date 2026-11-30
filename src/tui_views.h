@@ -1,0 +1,258 @@
+#ifndef SPOTIC_TUI_VIEWS_H
+#define SPOTIC_TUI_VIEWS_H
+
+/**
+ * @file tui_views.h
+ * @brief What the two panels show and how the user moves through it (Iteration 4.3): the in-memory
+ *        cache of Web API lists and the navigation state machine of the four sections.
+ *
+ * Everything here is pure and single-threaded (the UI thread): no terminal, no network. The module
+ * asks for data by queueing tui_web_request_t entries in an outbox that the main loop forwards to the
+ * Web API worker (tui_web.h), and it consumes the worker's answers through tui_views_apply_result().
+ *
+ * Sections and levels:
+ *  - Artists: 1 artists | 2 albums of the artist | 3 tracks of the album (the left panel then lists the
+ *    albums of the artist).
+ *  - Playlists: 1 playlists | 2 items of the playlist.
+ *  - Podcasts: 1 shows | 2 episodes of the show.
+ *  - Radio: 1 artists (Enter starts the artist's radio and stays on the list).
+ * At level 1 both panels show the same list and share one cursor. From level 2 on the right panel starts
+ * with a "Play all" row (index 0) where the section has one.
+ *
+ * Cache: datasets keyed by (kind, id), every page appended as it arrives. At most TUI_CACHE_DETAIL_CAP
+ * detail lists are kept (the least recently used is evicted first) plus the three root lists, each valid
+ * for TUI_CACHE_TTL_MS. The TTL is checked only when a view is (re)opened, so a list that expires
+ * while it is on screen stays visible. Views refer to datasets by key, never by pointer, so an eviction
+ * can never leave a dangling reference (the panel just shows "Loading..." and asks again).
+ *
+ * Stale answers: every request has a unique `request_id` recorded in its dataset; an answer whose id does
+ * not match (dataset reset, evicted, requested again) is dropped.
+ */
+
+#include "spotify_api.h"
+#include "tui_web.h"
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/** Sections of the left-hand menu. */
+typedef enum {
+    TUI_SECTION_FIND = 0,
+    TUI_SECTION_ARTISTS,
+    TUI_SECTION_PLAYLISTS,
+    TUI_SECTION_PODCASTS,
+    TUI_SECTION_RADIO
+} tui_section_t;
+
+/** Which panel has the keyboard focus. The menu is not part of the Tab cycle. Also names a panel. */
+typedef enum {
+    TUI_FOCUS_LEFT = 0,
+    TUI_FOCUS_RIGHT
+} tui_focus_t;
+
+/** Cursor moves. */
+typedef enum {
+    TUI_MOVE_UP = 0,
+    TUI_MOVE_DOWN,
+    TUI_MOVE_PAGE_UP,
+    TUI_MOVE_PAGE_DOWN
+} tui_move_t;
+
+#define TUI_CACHE_DETAIL_CAP 32U       /**< Album/track/item/episode lists kept in memory. */
+#define TUI_CACHE_ROOT_CAP 3U          /**< The artists, playlists and shows lists (never evicted). */
+#define TUI_CACHE_TTL_MS 300000U       /**< Five minutes. */
+#define TUI_LIST_MAX_ITEMS 2000U       /**< A list never grows beyond this many items. */
+#define TUI_PRELOAD_MARGIN 3U          /**< Next page is requested when the cursor is this close to the end. */
+#define TUI_VIEWS_OUTBOX_CAP 8U
+#define TUI_VIEWS_NOTICE_CAP 160U
+#define TUI_MAX_LEVELS 3U
+
+/** Where a dataset stands. */
+typedef enum {
+    TUI_DS_LOADING = 0, /**< First page requested. */
+    TUI_DS_READY,       /**< At least the first page arrived (more may be on the way). */
+    TUI_DS_ERROR        /**< The first page failed: `error` says why; Enter retries. */
+} tui_ds_state_t;
+
+/** One cached list. `items` holds `count` elements of tui_web_item_size(kind) bytes. */
+typedef struct {
+    tui_web_kind_t kind;
+    char id[SPOTIFY_ID_CAP];
+    tui_ds_state_t state;
+    unsigned char *items;
+    size_t count;
+    size_t capacity;
+    bool has_next;
+    uint32_t next_offset;
+    char next_after[SPOTIFY_ID_CAP];
+    bool restricted_403;      /**< The items of a playlist are not readable (HTTP 403): play-only. */
+    bool loading_more;        /**< A page after the first one is in flight. */
+    uint64_t inflight_id;     /**< request_id awaited, 0 when none. */
+    uint64_t loaded_at_ms;    /**< When the first page arrived (TTL). */
+    uint64_t last_used;       /**< LRU stamp. */
+    char error[TUI_WEB_ERROR_CAP];
+    long error_http;
+    uint32_t error_retry_after_s;
+} tui_dataset_t;
+
+/** All cached lists. Slots are filled in no particular order. */
+typedef struct {
+    tui_dataset_t *slots[TUI_CACHE_DETAIL_CAP + TUI_CACHE_ROOT_CAP];
+    uint64_t tick;
+} tui_cache_t;
+
+/** Cursor of one panel. `selected` counts the "Play all" row when the panel has one. */
+typedef struct {
+    size_t selected;
+    size_t scroll_top; /**< First visible item (an item index, not counting "Play all"). */
+} tui_cursor_t;
+
+/** Navigation state of one section. */
+typedef struct {
+    unsigned level;                           /**< 1..tui_views_max_level(). */
+    tui_cursor_t cur[TUI_MAX_LEVELS][2];      /**< [level - 1][panel]. */
+    size_t open_idx[2];                       /**< Index (in the list of that level) of the opened entity. */
+    char open_id[2][SPOTIFY_ID_CAP];
+    char open_name[2][SPOTIFY_NAME_CAP];
+    bool open_restricted;                     /**< The opened playlist reports its items as not readable. */
+} tui_nav_t;
+
+/** What a panel shows at the current level. */
+typedef struct {
+    bool valid;               /**< false for the Search section. */
+    tui_web_kind_t kind;      /**< Dataset shown. */
+    char id[SPOTIFY_ID_CAP];  /**< Its entity id (empty for the root lists). */
+    bool play_all;            /**< Row 0 is "Play all". */
+    const char *play_type;    /**< "artist", "album" or "playlist" when `play_all`. */
+    char play_id[SPOTIFY_ID_CAP];
+    const char *title;        /**< Title of a left panel ("Artists", "Albums", ...). */
+} tui_panel_desc_t;
+
+/** The views. Treat the members as read-only outside tui_views.c (the renderer reads them). */
+typedef struct {
+    tui_cache_t cache;
+    tui_nav_t nav[4];                         /**< Artists, Playlists, Podcasts, Radio. */
+    char radio_id[SPOTIFY_ID_CAP];            /**< Artist whose radio was started from the Radio section. */
+    char radio_name[SPOTIFY_NAME_CAP];
+    unsigned cols;
+    unsigned rows;
+    uint64_t next_request_id;
+    tui_web_request_t outbox[TUI_VIEWS_OUTBOX_CAP];
+    unsigned outbox_count;
+    char notice[TUI_VIEWS_NOTICE_CAP];        /**< A short message for the user (taken with tui_views_take_notice()). */
+} tui_views_t;
+
+/* ------------------------------------------------------------------- cache */
+
+/** @brief Finds a dataset without touching its LRU stamp or checking its age (NULL when absent). */
+tui_dataset_t *tui_cache_peek(const tui_cache_t *cache, tui_web_kind_t kind, const char *id);
+
+/** @brief Like tui_cache_peek() but marks the dataset as used now. */
+tui_dataset_t *tui_cache_get(tui_cache_t *cache, tui_web_kind_t kind, const char *id);
+
+/**
+ * @brief Creates an empty LOADING dataset, replacing any with the same key and evicting the least
+ *        recently used detail list when TUI_CACHE_DETAIL_CAP is reached.
+ * @return The dataset (owned by the cache), or NULL when out of memory.
+ */
+tui_dataset_t *tui_cache_create(tui_cache_t *cache, tui_web_kind_t kind, const char *id, uint64_t now_ms);
+
+/** @brief True when `ds` may be shown again without a new request: LOADING, or READY and younger than the TTL. */
+bool tui_cache_fresh(const tui_dataset_t *ds, uint64_t now_ms);
+
+/**
+ * @brief Appends `n` items (elements of tui_web_item_size(ds->kind) bytes), never growing a list past
+ *        TUI_LIST_MAX_ITEMS (the excess is dropped and `has_next` cleared by the caller's page logic).
+ * @return 0 on success, -1 when out of memory (nothing appended).
+ */
+int tui_dataset_append(tui_dataset_t *ds, const void *items, size_t n);
+
+/** @brief Frees every dataset. */
+void tui_cache_free(tui_cache_t *cache);
+
+/** @brief Number of datasets currently stored. */
+size_t tui_cache_count(const tui_cache_t *cache);
+
+/* ------------------------------------------------------------------- views */
+
+/** @brief Resets `v` for a terminal of `cols` x `rows` and queues the request of the Artists list. */
+void tui_views_init(tui_views_t *v, unsigned cols, unsigned rows, uint64_t now_ms);
+
+/** @brief Frees the cache. */
+void tui_views_free(tui_views_t *v);
+
+/** @brief New terminal size: scrolling is recomputed and missing pages are requested. */
+void tui_views_resize(tui_views_t *v, tui_section_t section, unsigned cols, unsigned rows, uint64_t now_ms);
+
+/** @brief Deepest level of `section` (1 for Radio and Search). */
+unsigned tui_views_max_level(tui_section_t section);
+
+/** @brief Navigation state of `section` (NULL for the Search section). */
+const tui_nav_t *tui_views_nav(const tui_views_t *v, tui_section_t section);
+
+/** @brief Describes what `panel` shows at the current level of `section`. */
+bool tui_views_panel(const tui_views_t *v, tui_section_t section, tui_focus_t panel, tui_panel_desc_t *out);
+
+/** @brief Number of selectable rows of `panel` (items plus "Play all"). */
+size_t tui_views_rows(const tui_views_t *v, tui_section_t section, tui_focus_t panel);
+
+/**
+ * @brief Text of the first header line: "Artists", "<Artist> / Albums", "Radio / <Name>", ...
+ */
+void tui_views_title(const tui_views_t *v, tui_section_t section, char *out, size_t cap);
+
+/**
+ * @brief Switches to level 1 of `section` (cursors of level 1 are kept) and requests its root list when
+ *        it is not cached or too old.
+ * @return true when the picture changed.
+ */
+bool tui_views_select_section(tui_views_t *v, tui_section_t section, uint64_t now_ms);
+
+/**
+ * @brief Moves the cursor of the focused panel and requests the next page when it gets close to the end
+ *        of what is loaded (never plays anything, never goes to the network by itself otherwise).
+ * @return true when the cursor or the scroll position changed.
+ */
+bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tui_move_t move, uint64_t now_ms);
+
+/**
+ * @brief Enter on the cursor of the focused panel: opens the next level, retries a failed list, or asks for
+ *        playback.
+ *
+ * @param focus In/out: the panel that gets the focus afterwards.
+ * @param out_uri Receives the Spotify URI to play when true is returned.
+ * @param uri_cap Capacity of `out_uri`.
+ * @return true when `out_uri` holds a URI to send to Soloist.
+ */
+bool tui_views_enter(tui_views_t *v, tui_section_t section, tui_focus_t *focus, uint64_t now_ms, char *out_uri,
+                     size_t uri_cap);
+
+/** @brief Esc: goes up one level (restoring the cursors). Returns false at level 1. */
+bool tui_views_back(tui_views_t *v, tui_section_t section, tui_focus_t *focus);
+
+/** @brief Pops the oldest request waiting to be sent to the Web API worker. */
+bool tui_views_take_request(tui_views_t *v, tui_web_request_t *out);
+
+/** @brief The worker could not take `req` (queue full): the dataset shows an error instead of loading forever. */
+void tui_views_request_failed(tui_views_t *v, const tui_web_request_t *req);
+
+/**
+ * @brief Merges an answer of the Web API worker into the cache.
+ *
+ * The caller still owns `res` (and frees it). An answer that does not match the request its dataset is
+ * waiting for is ignored. May queue the next page when the viewport is not full yet.
+ *
+ * @return true when the picture may have changed.
+ */
+bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web_result_t *res, uint64_t now_ms);
+
+/** @brief Copies (and clears) the pending notice; returns false when there was none. */
+bool tui_views_take_notice(tui_views_t *v, char *out, size_t cap);
+
+/**
+ * @brief Lines available to the items of `panel` (the viewport), 0 when the terminal is too small.
+ */
+unsigned tui_views_viewport_lines(const tui_views_t *v, tui_section_t section, tui_focus_t panel);
+
+#endif /* SPOTIC_TUI_VIEWS_H */

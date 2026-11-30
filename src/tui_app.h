@@ -12,33 +12,25 @@
  *
  * Key map (letters are case-insensitive):
  *   Space play/pause, Left/Right previous/next track, S shuffle, T repeat (off > context > track),
- *   A P C R F or / choose a section, Tab moves the focus, H or F1 toggles Help, Esc closes Help
- *   (it never quits), Q or Ctrl+C quits. While Help is open it is modal: Up/Down/PgUp/PgDn/Home/End
- *   scroll it, Esc/H/F1 close it, Q quits and every other key is ignored.
+ *   A P C R F or / choose a section, Tab moves the focus, Up/Down/PgUp/PgDn move the cursor of the
+ *   focused panel, Enter opens / plays / retries, Esc goes back one level (at level 1 it does nothing and
+ *   it never quits), H or F1 toggles Help, Q or Ctrl+C quits. While Help is open it is modal:
+ *   Up/Down/PgUp/PgDn/Home/End scroll it, Esc/H/F1 close it, Q quits and every other key is ignored.
+ *
+ * What the panels show (Iteration 4.3) lives in tui_views_t: tui_app_handle_key() moves its cursors and
+ * queues Web API requests in its outbox; tui_app_pump_web() forwards them to the worker and merges the
+ * answers. Nothing here blocks.
  */
 
 #include "platform_tui.h"
 #include "soloist_proc.h"
 #include "tui_soloist.h"
+#include "tui_views.h"
+#include "tui_web.h"
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-
-/** Sections of the left-hand menu. Their content arrives with the Web API views (Iteration 4.3). */
-typedef enum {
-    TUI_SECTION_FIND = 0,
-    TUI_SECTION_ARTISTS,
-    TUI_SECTION_PLAYLISTS,
-    TUI_SECTION_PODCASTS,
-    TUI_SECTION_RADIO
-} tui_section_t;
-
-/** Which panel has the keyboard focus. The menu is not part of the Tab cycle. */
-typedef enum {
-    TUI_FOCUS_LEFT = 0,
-    TUI_FOCUS_RIGHT
-} tui_focus_t;
 
 /** How long a toast stays visible. */
 #define TUI_TOAST_MS 4000U
@@ -47,7 +39,8 @@ typedef enum {
 typedef struct {
     tui_section_t section;
     tui_focus_t focus;
-    unsigned level;        /**< Navigation depth inside the section (1 = top; always 1 until Iteration 4.3). */
+    tui_views_t views;     /**< Cache and navigation of the four sections. */
+    uint64_t now_ms;       /**< Clock of the loop, refreshed before every key (the views age their cache by it). */
     bool help_open;
     unsigned help_scroll;  /**< First visible Help line. */
     bool should_quit;
@@ -66,11 +59,25 @@ typedef struct {
 /** Dependencies of tui_app_run(). */
 typedef struct {
     tui_soloist_t *worker;              /**< Started worker (the caller stops it afterwards). */
+    tui_web_t *web;                     /**< Started Web API worker (the caller stops it afterwards). */
     soloist_supervisor_t *supervisor;   /**< Soloist owned by spotic, or NULL when it is somebody else's. */
 } tui_app_env_t;
 
-/** @brief Resets `app` to the start screen: section Artists, focus left, Help closed. */
+/**
+ * @brief Resets `app` to the start screen: section Artists, focus left, Help closed. The Artists list is
+ *        requested (pending in the views' outbox). Release with tui_app_free().
+ */
 void tui_app_init(tui_app_t *app, unsigned cols, unsigned rows, bool ascii);
+
+/** @brief Frees what tui_app_init() allocated (the cache of the views). Idempotent. */
+void tui_app_free(tui_app_t *app);
+
+/**
+ * @brief Moves Web API traffic between the views and the worker: merges every finished answer and sends
+ *        every pending request. A request the worker cannot take shows as an error in its panel.
+ * @return true when the picture may have changed.
+ */
+bool tui_app_pump_web(tui_app_t *app, tui_web_t *web);
 
 /** @brief Records a new terminal size (Help geometry follows it; a scrolled Help is clamped). */
 void tui_app_resize(tui_app_t *app, unsigned cols, unsigned rows);

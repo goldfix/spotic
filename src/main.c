@@ -950,6 +950,9 @@ static int spotic_run_tui(const spotic_cli_options_t *options, const spotic_dirs
     tui_preflight_result_t result;
     tui_soloist_config_t worker_config;
     tui_soloist_t worker;
+    tui_web_t web;
+    spotify_config_t web_config;
+    char web_err[SPOTIFY_ERR_CAP];
     tui_app_env_t env;
     int exit_code;
 
@@ -995,14 +998,25 @@ static int spotic_run_tui(const spotic_cli_options_t *options, const spotic_dirs
             if (!explicit_endpoint) {
                 (void)snprintf(worker_config.data_dir, sizeof(worker_config.data_dir), "%s", dirs->data);
             }
-            if (tui_soloist_start(&worker, &worker_config) != 0) {
+            web_err[0] = '\0';
+            if (spotify_config_init(&web_config, dirs->data, config.web_timeout_ms, web_err, sizeof(web_err)) !=
+                SPOTIFY_OK) {
+                fprintf(stderr, "spotic: %s\n", web_err);
+                exit_code = SPOTIC_EXIT_USAGE;
+            } else if (tui_soloist_start(&worker, &worker_config) != 0) {
                 fputs("spotic: cannot start the Soloist session thread\n", stderr);
+                exit_code = SPOTIC_EXIT_PROTOCOL;
+            } else if (tui_web_start(&web, &web_config) != 0) {
+                fputs("spotic: cannot start the Web API thread\n", stderr);
+                tui_soloist_stop(&worker);
                 exit_code = SPOTIC_EXIT_PROTOCOL;
             } else {
                 env.worker = &worker;
+                env.web = &web;
                 env.supervisor = result.owns_soloist ? &result.supervisor : NULL;
                 exit_code = tui_app_run(&env);
                 tui_soloist_stop(&worker);
+                tui_web_stop(&web); /* aborts a request in flight; the credentials are wiped by the thread */
             }
         }
         tui_preflight_release(&result);

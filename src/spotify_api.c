@@ -794,6 +794,9 @@ static spotify_status_t spotify_api_get(const spotify_config_t *cfg, spotify_cre
     if (http_status != NULL) {
         *http_status = 0L;
     }
+    if (cfg->error_info != NULL) {
+        memset(cfg->error_info, 0, sizeof(*cfg->error_info));
+    }
     for (;;) {
         http_request_t req;
         char url[SPOTIFY_URL_CAP + 1024U]; /* origin + the longest path (a percent-encoded search query) */
@@ -829,6 +832,10 @@ static spotify_status_t spotify_api_get(const spotify_config_t *cfg, spotify_cre
             continue;
         }
         status = spotify_api_http_error(resp, http_status, err, err_cap);
+        if (cfg->error_info != NULL) {
+            cfg->error_info->http_status = resp->status_code;
+            cfg->error_info->retry_after_s = resp->retry_after_s;
+        }
         http_response_free(resp);
         return status;
     }

@@ -26,6 +26,15 @@ typedef enum {
     SPOTIFY_ERR_PROTOCOL  /**< Not logged in, denied, 4xx/429, malformed JSON (exit 3). */
 } spotify_status_t;
 
+/**
+ * Details of the latest failed request, for callers (the TUI) that must tell a 403 from a 429 without
+ * parsing the message. Filled through spotify_config_t::error_info.
+ */
+typedef struct {
+    long http_status;       /**< HTTP status of the failed answer; 0 when nothing was received. */
+    uint32_t retry_after_s; /**< `Retry-After` seconds of a 429 (0 when absent). */
+} spotify_error_info_t;
+
 /** Deepest JSON nesting accepted by spotify_json_parse(). Spotify's payloads need about 6. */
 #define SPOTIFY_JSON_MAX_DEPTH 32U
 

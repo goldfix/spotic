@@ -40,7 +40,7 @@ static int tui_preflight_web(const tui_preflight_config_t *cfg)
     if (status == SPOTIFY_OK) {
         status = spotify_auth_ensure_valid_token(&web, &creds, err, sizeof(err));
     }
-    spotify_credentials_wipe(&creds); /* the TUI does not use the Web API yet */
+    spotify_credentials_wipe(&creds); /* the Web API worker reloads them from web_auth.json when the UI starts */
     if (status != SPOTIFY_OK) {
         fprintf(stderr, "spotic: %s\n", (err[0] != '\0') ? err : "the Web API login is not usable");
         return tui_preflight_web_status_exit(status);

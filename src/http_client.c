@@ -24,6 +24,8 @@
  * (the future TUI issues many small requests). It is reset before every transfer. */
 static bool g_curl_ready = false;
 static CURL *g_handle = NULL;
+static http_abort_fn g_abort_fn = NULL; /* touched only by the thread that performs requests */
+static void *g_abort_ctx = NULL;
 
 typedef struct {
     char *data;
@@ -368,6 +370,24 @@ static void http_headers_wipe_and_free(struct curl_slist *headers)
         }                                                                   \
     } while (0)
 
+void http_client_set_abort_check(http_abort_fn fn, void *ctx)
+{
+    g_abort_fn = fn;
+    g_abort_ctx = (fn != NULL) ? ctx : NULL;
+}
+
+/* Returning non-zero makes libcurl stop the transfer with CURLE_ABORTED_BY_CALLBACK. */
+static int http_progress_cb(void *clientp, curl_off_t dltotal, curl_off_t dlnow, curl_off_t ultotal,
+                            curl_off_t ulnow)
+{
+    (void)clientp;
+    (void)dltotal;
+    (void)dlnow;
+    (void)ultotal;
+    (void)ulnow;
+    return (g_abort_fn != NULL && g_abort_fn(g_abort_ctx)) ? 1 : 0;
+}
+
 int http_client_perform(const http_request_t *req, http_response_t *out_resp, char *err_buf,
                         size_t err_cap)
 {
@@ -481,6 +501,11 @@ int http_client_perform(const http_request_t *req, http_response_t *out_resp, ch
         platform_secure_zero(auth_line, sizeof(auth_line));
     }
     HTTP_SETOPT(CURLOPT_HTTPHEADER, headers);
+    if (g_abort_fn != NULL) {
+        HTTP_SETOPT(CURLOPT_NOPROGRESS, 0L);
+        HTTP_SETOPT(CURLOPT_XFERINFOFUNCTION, http_progress_cb);
+        HTTP_SETOPT(CURLOPT_XFERINFODATA, NULL);
+    }
 
     result = curl_easy_perform(handle);
     if (body.too_large) {
@@ -490,6 +515,8 @@ int http_client_perform(const http_request_t *req, http_response_t *out_resp, ch
     if (result != CURLE_OK) {
         if (body.out_of_memory) {
             http_set_error(err_buf, err_cap, "out of memory");
+        } else if (result == CURLE_ABORTED_BY_CALLBACK) {
+            http_set_error(err_buf, err_cap, "the request was cancelled");
         } else if (err_buf != NULL && err_cap > 0U) {
             (void)snprintf(err_buf, err_cap, "%s",
                            (curl_error[0] != '\0') ? curl_error : curl_easy_strerror(result));

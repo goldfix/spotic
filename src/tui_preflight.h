@@ -12,7 +12,7 @@
  * Steps, in order:
  *  1. the Soloist binary is usable (skipped with an explicit endpoint: Soloist may be elsewhere);
  *  2. the Web API login in `<data_dir>/web_auth.json` is valid, refreshing the token when needed
- *     (the credentials are wiped right away: the Web API views arrive with Iteration 4.3);
+ *     (the credentials are wiped right away: the Web API worker of the TUI loads its own copy later);
  *  3. a Soloist is reachable: the explicit endpoint, a daemon already running in `data_dir`
  *     (neither is ever stopped by spotic), or a new supervised child that spotic owns and stops;
  *  4. that Soloist has a logged-in session (pairing help otherwise).

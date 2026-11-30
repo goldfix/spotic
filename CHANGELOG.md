@@ -70,12 +70,39 @@ prima di lanciare la skill `release-packager`.
 - `soloist_supervisor_start/poll/stop` (`soloist_proc.h`) condivisi da `run` e dalla TUI.
 - Variabile per i test: `SPOTIC_TUI_PREFLIGHT_ONLY=1` esegue i controlli e esce senza aprire il terminale.
 
+### Aggiunto (Iterazione 4.3: la libreria nella TUI)
+- I pannelli della TUI mostrano la libreria dalla Web API senza mai bloccare lo schermo ne' i tasti di riproduzione:
+  artisti seguiti (poi album e brani), playlist (poi brani), podcast (poi episodi) e la lista Radio. `Up`/`Down`/`PgUp`/`PgDn`
+  spostano il cursore del pannello con il focus (nessuna chiamata e nessuna riproduzione, tranne la pagina successiva
+  vicino alla fine), `Enter` apre il livello successivo, riproduce o riprova una lista fallita, `Esc` torna indietro di
+  un livello (al livello 1 non fa nulla). Le pagine si caricano da sole scorrendo e finche' il pannello non e' pieno.
+- Dal livello 2 il pannello destro inizia con `Play all` (artista, album o playlist, anche prima che la lista sia
+  arrivata); nei podcast non c'e' (uno show non e' riproducibile). Le playlist di altri utenti (`items_restricted` o HTTP 403)
+  mostrano un messaggio di cortesia e restano riproducibili con `Play all`; un file locale non si riproduce (avviso).
+  Colonne: artista/genere (`n/a` se manca), titolo/anno, titolo/durata `MM:SS` (`H:MM:SS` da un'ora), playlist/proprietario con
+  `[play only]`, titolo/artista/durata, show con descrizione su 2 righe (3 da 30 righe di terminale), episodio con
+  `[played]`/data/durata. Radio: `Enter` avvia `spotify:station:artist:<id>`, resta sulla lista e marca l'artista in
+  ascolto nei due pannelli; il titolo diventa `Radio / <artista>`.
+- `tui_web.{h,c}`: un unico thread Web API (possiede l'handle libcurl): coda con `request_id`, credenziali caricate e
+  azzerate dentro il thread, attesa locale dopo un HTTP 429 (`Retry-After`, al massimo 300 s) e interruzione della
+  richiesta in corso all'uscita (`http_client_set_abort_check()`), cosi' `Q` non aspetta una risposta lenta.
+- `tui_views.{h,c}`: cache in RAM (32 liste di dettaglio LRU + le 3 radice, TTL 5 minuti controllato solo quando una
+  vista viene riaperta, al massimo 2000 elementi per lista) e macchina a stati pura della navigazione; le risposte
+  con un `request_id` diverso da quello atteso vengono scartate.
+- `tui_panels.{h,c}`: disegno dei pannelli (tabelle allineate senza `|`, intestazione e filetto, stato `Loading...`,
+  errore con "Press Enter to retry", elenco vuoto).
+- `spotify_config_t::error_info` (opzionale, NULL per la CLI): stato HTTP e `Retry-After` dell'ultima richiesta fallita.
+
 ### Modificato
 - `spotic` senza argomenti non stampa piu' "missing command": avvia la TUI (senza terminale esce con codice 1 e
   `interactive terminal required for TUI`). `--addr`/`--port` sono ammessi anche con la TUI.
 - Il messaggio di `play` per un URI non valido elenca anche `artist` e le forme radio.
 - Gli elementi `--json` delle tracce contengono anche `album` (stringa vuota fuori dai risultati di ricerca).
 - Il messaggio per `--addr`/`--port` fuori contesto elenca i sei comandi Soloist che li accettano.
+
+### Corretto
+- Test: il Soloist finto dei test del worker leggeva i flag di rifiuto prima di attendere il comando e poteva
+  rispondere con un valore vecchio (1 esecuzione su 6 in Debug). Ora li rilegge quando il comando e' arrivato.
 
 ### Note
 - I piani Web API e Soloist sono indipendenti: `play`/`stop` non richiedono il login Web API e i comandi Web API

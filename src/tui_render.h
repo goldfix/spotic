@@ -11,8 +11,8 @@
  * │ (A)rtist - (P)laylist │    01:12 | Title | 02:54 | ▶ | SHF:OFF | RPT:OFF
  * │ Pod(C)ast - (R)adio   │                                           │
  * ├───────────────────────┼───────────────────────────────────────────┤
- * │ Artists               │ Content                                   │
- * │ (left list)           │ (right panel)                             │
+ * │ Artists               │ Artist                  Genre             │
+ * │ Artist 0              │ Artist 0                Rock / Pop        │
  * ├───────────────────────┴───────────────────────────────────────────┤
  * │ footer shortcuts                                                  │
  * ╰───────────────────────────────────────────────────────────────────╯
@@ -84,9 +84,6 @@ unsigned tui_format_now_playing(const tui_app_t *app, uint64_t now_ms, unsigned 
  * @return Static string.
  */
 const char *tui_footer_text(unsigned cols);
-
-/** @brief Name of a section as shown in the panel titles. */
-const char *tui_section_name(tui_section_t section);
 
 /**
  * @brief Draws the whole frame into `scr->back` (the caller presents it).

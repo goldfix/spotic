@@ -8,7 +8,10 @@ controlled) or the mock ``soloist`` executable (supervised start, attach to a da
 Windows only for now: there is no POSIX pseudo-terminal back end in the harness yet, so on Linux/macOS
 the module is skipped and the interactive layer is only covered by the unit tests and a manual check.
 
-Coverage map (spec 4.2 sections 2.3, 2.4, 2.5, 3 and 4.3):
+Since Iteration 4.3 the panels are filled from the Web API: every test runs against the in-process
+``MockWebApi`` (``SPOTIC_WEB_API_URL``), so nothing here ever reaches the real Spotify.
+
+Coverage map (spec 4.2 sections 2.3, 2.4, 2.5, 3 and 4.3; spec 4.3 sections 2 and 4):
 
 * layout, menu, header, footer, quit with Q / Ctrl+C, terminal restored      test_start_*, test_quit_*
 * playback keys -> exact Soloist commands and the live badges               test_playback_keys_*
@@ -18,6 +21,11 @@ Coverage map (spec 4.2 sections 2.3, 2.4, 2.5, 3 and 4.3):
 * pushed events, timer, error toast                                          test_live_*, test_error_toast_*
 * supervised Soloist: started, stopped on Q / terminal close, crash handling test_supervised_*
 * attached daemon survives Q                                                 test_attached_daemon_*
+* Artists: lists, three levels, pagination, play commands, cache, Esc          test_artists_*
+* Radio: station URI, stays on the list, marks the artist                    test_radio_*
+* Playlists: owner column, restricted notice, 403 courtesy, local files      test_playlists_*
+* Podcasts: descriptions, episodes, markers                                  test_podcasts_*
+* Web API trouble: 429 message and local back-off, 500, quit while waiting    test_web_api_*
 """
 
 from __future__ import annotations
@@ -33,6 +41,16 @@ from pathlib import Path
 import pytest
 import pytest_asyncio
 from mock_soloist import MockSoloist
+from mock_web_api import (
+    INITIAL_ACCESS_TOKEN,
+    QUIRK_HANG,
+    QUIRK_PLAYLIST_FORBIDDEN,
+    QUIRK_RATE_LIMITED,
+    QUIRK_SERVER_ERROR,
+    MockWebApi,
+    make_id,
+    make_uri,
+)
 from pty_harness import (
     KEY_CTRL_C,
     KEY_DOWN,
@@ -89,7 +107,16 @@ def sdir(request: pytest.FixtureRequest) -> Iterator[Path]:
     shutil.rmtree(path, ignore_errors=True)
     (path / "data").mkdir(parents=True)
     (path / "data" / "web_auth.json").write_text(
-        json.dumps({"version": 1, "client_id": "test", "access_token": "AT", "refresh_token": "RT", "expires_at": int(time.time()) + 3600, "scope": "s"}),
+        json.dumps(
+            {
+                "version": 1,
+                "client_id": "test",
+                "access_token": INITIAL_ACCESS_TOKEN,
+                "refresh_token": "RT",
+                "expires_at": int(time.time()) + 3600,
+                "scope": "s",
+            }
+        ),
         encoding="utf-8",
     )
     yield path
@@ -97,6 +124,23 @@ def sdir(request: pytest.FixtureRequest) -> Iterator[Path]:
     if record.exists():
         kill_pid(int(record.read_text(encoding="utf-8").strip()))
     shutil.rmtree(path, ignore_errors=True)
+
+
+WEB_API: list[MockWebApi] = []
+
+
+@pytest.fixture(autouse=True)
+def webapi() -> Iterator[MockWebApi]:
+    """The mock Spotify the TUI talks to (accounts and Web API on one loopback port)."""
+    with MockWebApi() as api:
+        WEB_API.append(api)
+        yield api
+    WEB_API.clear()
+
+
+def web_env(api: MockWebApi | None = None) -> dict[str, str]:
+    server = api if api is not None else WEB_API[-1]
+    return {"SPOTIC_WEB_API_URL": server.base_url, "SPOTIC_ACCOUNTS_URL": server.base_url}
 
 
 @pytest.fixture
@@ -131,7 +175,7 @@ def launch(
     rows: int = 30,
 ) -> PtySession:
     command = [str(SPOTIC_BIN.resolve()), "--spotic-dir", str(sdir.resolve()), *args]
-    session = PtySession(command, {**clean_env(), **mock_soloist_env(), **(env or {})}, cols=cols, rows=rows)
+    session = PtySession(command, {**clean_env(), **mock_soloist_env(), **web_env(), **(env or {})}, cols=cols, rows=rows)
     sessions.append(session)
     return session
 
@@ -179,7 +223,8 @@ async def test_start_shows_the_skeleton_and_quit_restores_the_terminal(sdir: Pat
     assert "Artists" in lines[1].split("\u2502")[2]  # the section title opens the header on the right
     assert re.search(r"00:00 \| Mock Song \| 03:30 \| \u23f8 \| SHF:OFF \| RPT:OFF", lines[2])
     assert "(Space)Play/Pause" in lines[28] or "Play/Pause(Space)" in lines[28]
-    assert "Nothing to show yet" in text and "Content" in text
+    assert await until(session, "Artist 14")  # the followed artists arrive from the Web API
+    assert "Loading..." not in session.snapshot()
     assert session.screen.alt_screen_entered and not session.screen.alt_screen_left and session.screen.cursor_hidden
 
     session.send(b"q")
@@ -484,3 +529,242 @@ async def test_unpaired_soloist_exits_before_the_ui_opens(installed: Path, sessi
     assert "Soloist is not logged in" in session.raw_text()
     # ConPTY may drop the tail of what a program printed just before exiting: the pairing steps are
     # checked in test_tui_preflight.py through pipes, here only the start of the message.
+
+
+# ======================================================== Web API views (Iteration 4.3)
+
+PLAYLIST_RESTRICTED = 2  # the mock hides the items of every third playlist (Development Mode)
+
+
+async def played(server: MockSoloist, uri: str, seconds: float = 8.0) -> bool:
+    """True once the mock Soloist received `play` with exactly this URI."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if any(m.get("command") == "play" and m.get("uri") == uri for m in server.received):
+            return True
+        await asyncio.sleep(0.03)
+    return False
+
+
+def plays(server: MockSoloist) -> list[str]:
+    return [str(m["uri"]) for m in server.received if m.get("command") == "play" and "uri" in m]
+
+
+async def test_artists_drill_down_paginates_and_plays(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+
+    # Level 1: both panels list the followed artists; a missing genre reads n/a.
+    assert await until(session, "Artist 14")
+    text = session.snapshot()
+    assert "Genre" in text and "indie rock / indie folk" in text and "n/a" in text
+    assert "Artists" in row(session, 1) and "Loading..." not in text
+    followed = webapi.requests_to("/v1/me/following")
+    assert len(followed) == 1 and followed[0].query["limit"] == ["50"] and followed[0].headers["authorization"] == f"Bearer {INITIAL_ACCESS_TOKEN}"
+    assert INITIAL_ACCESS_TOKEN not in session.raw_text()  # a token never reaches the screen
+
+    # Level 2: Enter opens the albums; the second page (10 per page) fills the panel by itself.
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Artist 1 / Albums")
+    assert await until(session, "Album 14")
+    text = session.snapshot()
+    assert "Play all \u25b6" in text and "Year" in text and "Title" in text
+    albums = webapi.requests_to(f"/v1/artists/{make_id('artist', 1)}/albums")
+    assert [r.query["offset"][0] for r in albums] == ["0", "10"] and all(r.query["limit"] == ["10"] for r in albums)
+    session.send(b"\r")  # the cursor starts on "Play all"
+    assert await played(soloist, make_uri("artist", 1))
+
+    # Level 3: tracks (a track of an hour or more reads H:MM:SS), albums listed on the left.
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Artist 1 / Album 0 / Tracks")
+    assert await until(session, "Track 12")
+    text = session.snapshot()
+    assert "03:20" in text and "1:03:32" in text and "Duration" in text
+    assert "Albums" in row(session, 5) and "Album 0" in row(session, 7)
+    session.send(b"\r")
+    assert await played(soloist, make_uri("album", 0))
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await played(soloist, make_uri("track", 0))
+    assert plays(soloist) == [make_uri("artist", 1), make_uri("album", 0), make_uri("track", 0)]
+
+    # Esc climbs back one level at a time, restoring the left panel; at level 1 it does nothing.
+    session.send(KEY_ESC)
+    assert await until(session, lambda t: "Artist 1 / Albums" in t and "Artists" in t.split("\n")[5])
+    session.send(KEY_ESC)
+    assert await until(session, lambda t: "Artist 1 /" not in t and "Artist 14" in t)
+    session.send(KEY_ESC)
+    await asyncio.sleep(0.3)
+    assert await exit_code(session, 0.2) is None
+
+    # Going down again uses the cache: no new request for the albums.
+    session.send(b"\r")
+    assert await until(session, "Artist 1 / Albums")
+    assert await until(session, "Album 14")
+    assert len(webapi.requests_to(f"/v1/artists/{make_id('artist', 1)}/albums")) == 2
+    assert INITIAL_ACCESS_TOKEN not in session.raw_text()
+
+
+async def test_artists_other_entries_and_left_panel_choices(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    assert await until(session, "Artist 14")
+
+    # Tab moves the focus; Enter on the right panel works like Enter on the left one.
+    session.send(KEY_TAB)
+    session.send(KEY_DOWN)
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Artist 2 / Albums")
+    # Back on the left, another artist: its albums replace the current ones at the same level.
+    session.send(KEY_TAB)
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Artist 3 / Albums")
+    assert await until(session, "Album 14")
+    assert len(webapi.requests_to(f"/v1/artists/{make_id('artist', 3)}/albums")) == 2
+    # Switching the section drops the levels: coming back shows the artists again.
+    session.send(b"p")
+    assert await until(session, "Playlists")
+    session.send(b"a")
+    assert await until(session, lambda t: "Artist 3 /" not in t and "Artist 14" in t)
+    assert len(webapi.requests_to("/v1/me/following")) == 1  # the list came from the cache
+
+
+async def test_radio_starts_the_station_and_marks_the_artist(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    assert await until(session, "Artist 14")
+
+    session.send(b"r")
+    assert await until(session, "Radio Artists")
+    assert len(webapi.requests_to("/v1/me/following")) == 1  # the artists list is shared with Artists
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await played(soloist, f"spotify:station:artist:{make_id('artist', 1)}")
+    assert await until(session, "Radio / Artist 1")
+    text = session.snapshot()
+    assert text.count("\u25b6 Artist 1") == 2  # the listening artist is marked in both panels
+    assert "Albums" not in text  # no drill-down
+    assert "\u25b6 Artist 0" not in text
+
+    # Esc does nothing here; a second Enter from the right panel starts another radio.
+    session.send(KEY_ESC)
+    session.send(KEY_TAB)
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await played(soloist, f"spotify:station:artist:{make_id('artist', 2)}")
+    assert await until(session, lambda t: "Radio / Artist 2" in t and t.count("\u25b6 Artist 2") == 2 and "\u25b6 Artist 1" not in t)
+    assert await exit_code(session, 0.2) is None
+
+
+async def test_playlists_restricted_notice_and_local_choices(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    assert await until(session, "Artist 14")
+    session.send(b"P")
+    assert await until(session, "Playlist 11")
+    text = session.snapshot()
+    assert "Owner / Notes" in text and "Me" in text and "Spotify [play only]" in text
+
+    # A playlist of somebody else: no items are requested, "Play all" still plays it.
+    restricted = make_id("playlist", PLAYLIST_RESTRICTED)
+    for _ in range(PLAYLIST_RESTRICTED):
+        session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Playlist 2 / Tracks")
+    assert await until(session, "Track list not available for other users")
+    assert 'Select "Play all" and press Enter' in session.snapshot()
+    session.send(b"\r")
+    assert await played(soloist, make_uri("playlist", PLAYLIST_RESTRICTED))
+    assert webapi.requests_to(f"/v1/playlists/{restricted}/items") == []
+
+    # One of mine: the tracks are listed (title, artist, duration) and playable one by one.
+    session.send(KEY_ESC)
+    session.send(KEY_UP)
+    session.send(KEY_UP)
+    session.send(b"\r")
+    assert await until(session, "Playlist 0 / Tracks")
+    assert await until(session, "Track 6")
+    text = session.snapshot()
+    assert "Artist" in text and "03:20" in text and "Track list not available" not in text
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await played(soloist, make_uri("track", 0))
+
+
+async def test_playlist_items_forbidden_shows_the_courtesy_notice(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi(quirk=QUIRK_PLAYLIST_FORBIDDEN) as forbidden:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(forbidden))
+        assert await until(session, "Artist 14")
+        session.send(b"p")
+        assert await until(session, "Playlist 11")
+        session.send(b"\r")  # playlist 0 is readable according to the list, but Spotify answers 403
+        assert await until(session, "Track list not available for other users")
+        assert "(HTTP 403)" not in session.snapshot()  # a courtesy text, not an error
+        session.send(b"\r")
+        assert await played(soloist, make_uri("playlist", 0))
+
+
+async def test_podcasts_descriptions_and_episodes(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    assert await until(session, "Artist 14")
+    session.send(b"c")
+    assert await until(session, "Description of show 4")
+    text = session.snapshot()
+    assert "Podcasts" in row(session, 1) and "Description" in text and "Show 0" in text
+    session.send(b"\r")
+    assert await until(session, "Show 0 / Episodes")
+    assert await until(session, "Episode 9")  # 30 episodes, one page; the panel shows what fits
+    text = session.snapshot()
+    assert "Play all" not in text  # a show is not playable
+    assert "Episode 0 [played]" in text and "Episode 1" in text and "Episode 1 [played]" not in text
+    assert "2026-04-01" in text and "30:00" in text
+    session.send(b"\r")  # no "Play all" row: the cursor starts on the first episode
+    assert await played(soloist, make_uri("episode", 0))
+    session.send(KEY_ESC)
+    assert await until(session, lambda t: "Show 0 / Episodes" not in t and "Description of show 4" in t)
+
+
+# ------------------------------------------------------------------------- Web API trouble
+
+
+async def test_web_api_rate_limit_is_reported_and_enter_retries_locally(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi(quirk=QUIRK_RATE_LIMITED) as limited:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(limited))
+        assert await until(session, "Mock Song")
+        assert await until(session, "Press Enter to retry")
+        assert "rate limit exceeded" in session.snapshot() and "Retry after 17s" in session.snapshot()
+        assert len(limited.requests_to("/v1/me/following")) == 1
+
+        # The playback keys are not affected by a failing Web API.
+        session.send(b" ")
+        assert await commands(soloist, 1) == ["play"]
+
+        # Retrying inside the Retry-After window is refused locally, without a request to Spotify.
+        session.send(b"\r")
+        assert await until(session, "waiting")
+        await asyncio.sleep(0.3)
+        assert len(limited.requests_to("/v1/me/following")) == 1
+        assert await exit_code(session, 0.2) is None
+
+
+async def test_web_api_server_error_is_shown_without_closing_the_ui(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi(quirk=QUIRK_SERVER_ERROR) as broken:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(broken))
+        assert await until(session, "Press Enter to retry")
+        assert "unavailable (HTTP 500)" in session.snapshot()
+        session.send(b"s")
+        assert await until(session, "SHF:ON")
+        session.send(b"q")
+        assert await exit_code(session) == 0
+
+
+async def test_web_api_quit_does_not_wait_for_a_slow_request(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi(quirk=QUIRK_HANG) as slow:  # every answer takes 4 s
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(slow))
+        assert await until(session, "Mock Song")
+        assert await until(session, "Loading...")
+        started = time.monotonic()
+        session.send(b"q")
+        assert await exit_code(session, 3.5) == 0
+        assert time.monotonic() - started < 3.0, "quitting must abort the request in flight"
+        assert session.screen.alt_screen_left

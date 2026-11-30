@@ -96,6 +96,22 @@ int http_validate_url(const char *url, bool allow_loopback_http);
 int http_client_perform(const http_request_t *req, http_response_t *out_resp, char *err_buf,
                         size_t err_cap);
 
+/** Polled by libcurl while a transfer runs (about once a second when idle): true aborts it. */
+typedef bool (*http_abort_fn)(void *ctx);
+
+/**
+ * @brief Installs (or, with NULL, removes) a check that can abort a transfer in progress.
+ *
+ * The TUI's Web API worker uses it so that quitting does not have to wait for a slow answer: an
+ * aborted http_client_perform() fails with the message "the request was cancelled". The check runs
+ * on the thread that performs the request; set it from that same thread (the handle is shared and
+ * not thread-safe, so exactly one thread may perform requests while a check is installed).
+ *
+ * @param fn Check, or NULL to remove it.
+ * @param ctx Passed to `fn`.
+ */
+void http_client_set_abort_check(http_abort_fn fn, void *ctx);
+
 /** @brief Frees the body of `resp` and zeroes the structure (NULL-safe, idempotent). */
 void http_response_free(http_response_t *resp);
 

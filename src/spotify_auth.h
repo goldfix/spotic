@@ -52,6 +52,9 @@ typedef struct {
     char api_url[SPOTIFY_URL_CAP];      /**< Origin of the Web API, no trailing slash. */
     bool allow_loopback_http;           /**< True when a test override points at http://127.0.0.1. */
     uint32_t timeout_ms;                /**< Timeout of every HTTP request. */
+    /** Optional out-parameter owned by the caller (NULL by default): every spotify_api_get_* resets it and,
+     *  when the request fails with an HTTP answer, stores the status and the Retry-After there. */
+    spotify_error_info_t *error_info;
 } spotify_config_t;
 
 /** Stored Web API session. Wipe it with spotify_credentials_wipe() when done. */

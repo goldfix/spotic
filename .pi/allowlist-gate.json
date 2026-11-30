@@ -22,7 +22,10 @@
     "shell:python -B tmp/*",
     "shell:sed *",
     "edit:tests/*",
-    "shell:rm -rf tmp/*"
+    "shell:rm -rf tmp/*",
+    "shell:grep -n *",
+    "shell:cut *",
+    "edit:src/*"
   ],
   "deny": []
 }
