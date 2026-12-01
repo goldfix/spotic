@@ -5,6 +5,7 @@
 #include "tui_panels.h"
 
 #include "spotify_browse.h"
+#include "tui_search_panel.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -368,10 +369,10 @@ static void tui_draw_left(const tui_app_t *app, tui_screen_t *scr, const tui_lay
     tui_panel_desc_t desc;
     const tui_dataset_t *ds;
     tui_rect_t area;
-    const bool focused = (app->focus == TUI_FOCUS_LEFT);
+    const bool focused = (app->focus == TUI_FOCUS_LEFT) && !tui_search_active(&app->search);
     const unsigned gutter = (app->section == TUI_SECTION_RADIO) ? 2U : 0U;
     size_t i;
-    size_t opened = (size_t)-1;
+    size_t opened = TUI_IDX_NONE;
     tui_cursor_t cur;
 
     if (nav == NULL || !tui_views_panel(v, app->section, TUI_FOCUS_LEFT, &desc)) {
@@ -566,13 +567,10 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
 
 void tui_panels_draw(const tui_app_t *app, tui_screen_t *scr, const tui_layout_t *lay)
 {
-    const bool left_focus = (app->focus == TUI_FOCUS_LEFT);
-
-    if (app->section == TUI_SECTION_FIND) {
-        (void)tui_screen_put_text(scr, 2U, lay->body_y, lay->left_w - 1U, "Search", left_focus ? k_focus : k_dim, true);
-        (void)tui_screen_put_text(scr, 2U, lay->body_y + 2U, lay->left_w - 1U, "Coming soon.", k_dim, true);
+    tui_draw_left(app, scr, lay);
+    if (tui_search_active(&app->search)) { /* the results take the place of the right panel */
+        tui_search_draw_results(app, scr, lay);
         return;
     }
-    tui_draw_left(app, scr, lay);
     tui_draw_right(app, scr, lay);
 }

@@ -86,6 +86,12 @@ unsigned tui_format_now_playing(const tui_app_t *app, uint64_t now_ms, unsigned 
 const char *tui_footer_text(unsigned cols);
 
 /**
+ * @brief Footer shown while the `Search:` box has the focus (every letter is text then, so the usual
+ *        footer, which names Q, S, T and H, would be wrong). Fits `cols - 4` columns from 60 columns up.
+ */
+const char *tui_search_footer_text(unsigned cols);
+
+/**
  * @brief Draws the whole frame into `scr->back` (the caller presents it).
  *
  * Draws the "Terminal too small (min 60x16)" notice when the grid is below the minimum. Nothing is

@@ -5315,10 +5315,14 @@ static void test_tui_key_map(void)
         CHECK(press_none(&app, key_char(sections[i])));
         CHECK(app.section == expected[i] && app.focus == TUI_FOCUS_LEFT && tui_views_nav(&app.views, expected[i])->level == 1U && app.dirty);
     }
-    CHECK(press_none(&app, key_char('f')) && app.section == TUI_SECTION_FIND);
+    /* F and / (either case) open the search on top of the section, which does not change. */
+    CHECK(press_none(&app, key_char('f')) && app.search.mode == TUI_SEARCH_INPUT && app.section == expected[7]);
+    tui_search_close(&app.search);
+    CHECK(press_none(&app, key_char('/')) && app.search.mode == TUI_SEARCH_INPUT && app.section == expected[7]);
+    tui_search_close(&app.search);
+    CHECK(press_none(&app, key_char('F')) && app.search.mode == TUI_SEARCH_INPUT && app.section == expected[7]);
+    tui_search_close(&app.search);
     CHECK(press_none(&app, key_char('r')) && app.section == TUI_SECTION_RADIO);
-    CHECK(press_none(&app, key_char('/')) && app.section == TUI_SECTION_FIND);
-    CHECK(press_none(&app, key_char('F')) && app.section == TUI_SECTION_FIND);
 
     /* Keys without a meaning change nothing. */
     app.section = TUI_SECTION_PLAYLISTS;
@@ -5455,7 +5459,14 @@ static void test_tui_help_popup(void)
               press_none(&app, key_of(TUI_KEY_DOWN)) && app.help_scroll == 3U);
         CHECK(press_none(&app, key_of(TUI_KEY_UP)) && app.help_scroll == 2U);
         CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && app.help_scroll == 10U);
-        CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && app.help_scroll == max_scroll);
+        {
+            unsigned pages;
+
+            for (pages = 0U; pages < 8U && app.help_scroll < max_scroll; ++pages) { /* the text is several pages long */
+                CHECK(press_none(&app, key_of(TUI_KEY_PGDN)));
+            }
+            CHECK(app.help_scroll == max_scroll);
+        }
         CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && press_none(&app, key_of(TUI_KEY_DOWN)) && app.help_scroll == max_scroll);
         CHECK(press_none(&app, key_of(TUI_KEY_PGUP)) && app.help_scroll == max_scroll - 8U);
         CHECK(press_none(&app, key_of(TUI_KEY_HOME)) && app.help_scroll == 0U);
@@ -5790,11 +5801,14 @@ static void test_tui_render(void)
     app.section = TUI_SECTION_RADIO;
     tui_render(&app, &scr, 1000U);
     CHECK(cell_at(&scr, 14U, 3U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 2U, 3U)->style.attr == TUI_ATTR_NONE);
-    app.section = TUI_SECTION_FIND;
+    /* An open search highlights "(F)ind / Search:" and only that entry of the menu. */
+    tui_search_open(&app.search);
     tui_render(&app, &scr, 1000U);
     CHECK(cell_at(&scr, 2U, 1U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 17U, 1U)->style.attr == TUI_ATTR_REVERSE);
     CHECK(cell_at(&scr, 18U, 1U)->style.attr == TUI_ATTR_NONE);
-    CHECK(row_has(&scr, 1U, "Search:") && row_has(&scr, 5U, "Search") && row_has(&scr, 7U, "Coming soon."));
+    CHECK(cell_at(&scr, 14U, 3U)->style.attr == TUI_ATTR_NONE && cell_at(&scr, 2U, 2U)->style.attr == TUI_ATTR_NONE);
+    CHECK(row_has(&scr, 1U, "Search: [") && row_has(&scr, 5U, "Type a search and press Enter"));
+    tui_search_close(&app.search);
 
     /* The panel that has the focus has the green title. */
     app.section = TUI_SECTION_ARTISTS;
@@ -7135,7 +7149,7 @@ static void test_v43_cursor_and_paging(void)
     lines = tui_views_viewport_lines(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT);
     CHECK(lines == 14U); /* 16 body rows minus the title and the blank line */
     CHECK(tui_views_viewport_lines(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 14U);
-    CHECK(tui_views_viewport_lines(&app.views, TUI_SECTION_FIND, TUI_FOCUS_LEFT) == 0U);
+    CHECK(tui_views_viewport_lines(&app.views, (tui_section_t)99, TUI_FOCUS_LEFT) == 0U); /* not a section */
     v43_tap(&app, TUI_KEY_UP);
     v43_tap(&app, TUI_KEY_DOWN);
     v43_tap(&app, TUI_KEY_PGUP);
@@ -8005,6 +8019,9 @@ static void test_v43_web_worker(void)
     CHECK(hs_hits(&srv, 0U) == 1); /* only the request of the first worker */
     tui_web_result_free(&res);
     tui_web_stop(&worker);
+    (void)platform_remove_dir_recursive(dir);
+    make_path(dir, sizeof(dir), root, "tui-web");
+    (void)platform_remove_dir_recursive(dir);
 
     hs_stop(&srv);
     set_env_var("SPOTIC_WEB_API_URL", NULL);
@@ -8027,6 +8044,1344 @@ static void run_iteration_4_3_tests(void)
     test_v43_web_worker();
 }
 
+/* ================================================================== Iteration 4.4: search */
+
+/** Types `text` (UTF-8; a blank is the Space key) through the key map, as the user would. */
+static void v44_type(tui_app_t *app, const char *text)
+{
+    size_t i = 0U;
+
+    while (text[i] != '\0') {
+        tui_input_event_t ev;
+        tui_scmd_t cmd;
+        const unsigned char lead = (unsigned char)text[i];
+        size_t n = 1U;
+
+        if (text[i] == ' ') {
+            ev = key_of(TUI_KEY_SPACE);
+        } else {
+            if (lead >= 0xF0U) {
+                n = 4U;
+            } else if (lead >= 0xE0U) {
+                n = 3U;
+            } else if (lead >= 0xC0U) {
+                n = 2U;
+            }
+            ev = key_of(TUI_KEY_CHAR);
+            memcpy(ev.utf8, text + i, n);
+            ev.utf8_len = (uint8_t)n;
+        }
+        (void)tui_app_handle_key(app, &ev, &cmd);
+        i += n;
+    }
+}
+
+static tui_input_event_t v44_utf8(const char *bytes)
+{
+    tui_input_event_t ev = key_of(TUI_KEY_CHAR);
+
+    ev.utf8_len = (uint8_t)strlen(bytes);
+    memcpy(ev.utf8, bytes, ev.utf8_len);
+    return ev;
+}
+
+/** The search page of `counts[type]` items from index `first` on, built like the 4.3 lists (+ the search-only ids). */
+static bool v44_feed_search(tui_app_t *app, const unsigned counts[TUI_SEARCH_TYPES], unsigned first, bool has_next)
+{
+    tui_web_request_t req;
+    tui_web_result_t res;
+    spotify_search_result_t *r = &res.page.search;
+    unsigned i;
+    bool applied;
+
+    if (!v43_take(&app->views, TUI_WEB_SEARCH, "", &req)) {
+        return false;
+    }
+    memset(&res, 0, sizeof(res));
+    res.request_id = req.request_id;
+    res.kind = TUI_WEB_SEARCH;
+    res.status = SPOTIFY_OK;
+    r->tracks.items = (spotify_track_t *)calloc(counts[TUI_SR_TRACKS] + 1U, sizeof(spotify_track_t));
+    r->artists.items = (spotify_artist_t *)calloc(counts[TUI_SR_ARTISTS] + 1U, sizeof(spotify_artist_t));
+    r->albums.items = (spotify_album_t *)calloc(counts[TUI_SR_ALBUMS] + 1U, sizeof(spotify_album_t));
+    r->playlists.items = (spotify_playlist_t *)calloc(counts[TUI_SR_PLAYLISTS] + 1U, sizeof(spotify_playlist_t));
+    r->shows.items = (spotify_show_t *)calloc(counts[TUI_SR_SHOWS] + 1U, sizeof(spotify_show_t));
+    r->episodes.items = (spotify_episode_t *)calloc(counts[TUI_SR_EPISODES] + 1U, sizeof(spotify_episode_t));
+    if (r->tracks.items == NULL || r->artists.items == NULL || r->albums.items == NULL || r->playlists.items == NULL ||
+        r->shows.items == NULL || r->episodes.items == NULL) {
+        tui_web_result_free(&res);
+        return false;
+    }
+    for (i = 0U; i < counts[TUI_SR_TRACKS]; ++i) {
+        spotify_track_t *t = &r->tracks.items[i];
+
+        v43_item(TUI_WEB_ALBUM_TRACKS, t, first + i);
+        v43_id(TUI_WEB_ARTIST_ALBUMS, first + i, t->album_id, sizeof(t->album_id));
+        v43_id(TUI_WEB_ARTISTS, first + i, t->artist_id, sizeof(t->artist_id));
+        (void)snprintf(t->album, sizeof(t->album), "Album %u", first + i);
+        (void)snprintf(t->artist_name, sizeof(t->artist_name), "Artist %u", first + i);
+        (void)snprintf(t->artists, sizeof(t->artists), "Artist %u, Guest", first + i);
+    }
+    for (i = 0U; i < counts[TUI_SR_ARTISTS]; ++i) {
+        v43_item(TUI_WEB_ARTISTS, &r->artists.items[i], first + i);
+    }
+    for (i = 0U; i < counts[TUI_SR_ALBUMS]; ++i) {
+        spotify_album_t *a = &r->albums.items[i];
+
+        v43_item(TUI_WEB_ARTIST_ALBUMS, a, first + i);
+        v43_id(TUI_WEB_ARTISTS, first + i, a->artist_id, sizeof(a->artist_id));
+        (void)snprintf(a->artist_name, sizeof(a->artist_name), "Artist %u", first + i);
+        (void)snprintf(a->artists, sizeof(a->artists), "Artist %u", first + i);
+    }
+    for (i = 0U; i < counts[TUI_SR_PLAYLISTS]; ++i) {
+        v43_item(TUI_WEB_PLAYLISTS, &r->playlists.items[i], first + i);
+    }
+    for (i = 0U; i < counts[TUI_SR_SHOWS]; ++i) {
+        v43_item(TUI_WEB_SHOWS, &r->shows.items[i], first + i);
+    }
+    for (i = 0U; i < counts[TUI_SR_EPISODES]; ++i) {
+        v43_item(TUI_WEB_SHOW_EPISODES, &r->episodes.items[i], first + i);
+    }
+    r->tracks.info.count = counts[TUI_SR_TRACKS];
+    r->artists.info.count = counts[TUI_SR_ARTISTS];
+    r->albums.info.count = counts[TUI_SR_ALBUMS];
+    r->playlists.info.count = counts[TUI_SR_PLAYLISTS];
+    r->shows.info.count = counts[TUI_SR_SHOWS];
+    r->episodes.info.count = counts[TUI_SR_EPISODES];
+    r->has_next = has_next;
+    r->next_offset = first + 5U;
+    applied = tui_search_apply_result(&app->search, &res);
+    tui_web_result_free(&res);
+    return applied;
+}
+
+/** Opens the box, types `query` and presses Enter. The request stays in the outbox. */
+static void v44_search(tui_app_t *app, const char *query)
+{
+    tui_web_request_t stale;
+
+    while (v43_take(&app->views, TUI_WEB_SEARCH, "", &stale)) { /* an earlier search nobody answered */
+    }
+    v43_ch(app, 'f');
+    v44_type(app, query);
+    v43_tap(app, TUI_KEY_ENTER);
+}
+
+static const unsigned k_v44_five[TUI_SEARCH_TYPES] = {5U, 5U, 5U, 5U, 5U, 5U};
+static const unsigned k_v44_two[TUI_SEARCH_TYPES] = {2U, 2U, 2U, 2U, 2U, 2U};
+
+/** Line number of the selected row of `s` (the item or "Load more" line that carries it). */
+static bool v44_selected_line(const tui_search_t *s, size_t *line)
+{
+    size_t i;
+    tui_search_line_t ln;
+
+    for (i = 0U; tui_search_line(s, i, &ln); ++i) {
+        if ((ln.kind == TUI_SL_ITEM || ln.kind == TUI_SL_MORE) && ln.row == s->selected) {
+            *line = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ------------------------------------------------------------------------------- editing */
+
+static void test_v44_editing(void)
+{
+    tui_search_t s;
+    tui_input_event_t ev;
+    size_t i;
+
+    tui_search_init(&s);
+    CHECK(!tui_search_active(&s) && s.mode == TUI_SEARCH_OFF);
+    tui_search_open(&s);
+    CHECK(s.mode == TUI_SEARCH_INPUT && s.text[0] == '\0' && s.cursor == 0U);
+
+    /* ASCII, 2-byte, 3-byte and 4-byte characters go in at the cursor. */
+    ev = key_char('a');
+    CHECK(tui_search_edit(&s, &ev));
+    ev = key_of(TUI_KEY_SPACE);
+    CHECK(tui_search_edit(&s, &ev));
+    ev = v44_utf8("\xC3\xA9");
+    CHECK(tui_search_edit(&s, &ev));
+    ev = v44_utf8("\xE3\x82\xB5");
+    CHECK(tui_search_edit(&s, &ev));
+    ev = v44_utf8("\xF0\x9F\x98\x80");
+    CHECK(tui_search_edit(&s, &ev));
+    CHECK_STR(s.text, "a \xC3\xA9\xE3\x82\xB5\xF0\x9F\x98\x80");
+    CHECK(s.cursor == strlen(s.text) && s.cursor == 11U);
+
+    /* Backspace removes one whole character, whatever its width: the text is always valid UTF-8. */
+    ev = key_of(TUI_KEY_BACKSPACE);
+    CHECK(tui_search_edit(&s, &ev));
+    CHECK_STR(s.text, "a \xC3\xA9\xE3\x82\xB5");
+    CHECK(tui_search_edit(&s, &ev));
+    CHECK_STR(s.text, "a \xC3\xA9"); /* the 3-byte character left in one go, no orphan byte */
+    CHECK(tui_search_edit(&s, &ev));
+    CHECK_STR(s.text, "a ");
+    CHECK(tui_search_edit(&s, &ev) && tui_search_edit(&s, &ev));
+    CHECK(s.text[0] == '\0' && s.cursor == 0U && !tui_search_edit(&s, &ev));
+
+    /* Left and Right walk character boundaries, Home and End the ends; nothing changes at an end. */
+    (void)snprintf(s.text, sizeof(s.text), "%s", "a\xC3\xA9\xE3\x82\xB5\xF0\x9F\x98\x80z");
+    s.cursor = strlen(s.text);
+    ev = key_of(TUI_KEY_LEFT);
+    CHECK(tui_search_edit(&s, &ev) && s.cursor == 10U); /* before z */
+    CHECK(tui_search_edit(&s, &ev) && s.cursor == 6U);  /* before the emoji */
+    CHECK(tui_search_edit(&s, &ev) && s.cursor == 3U);  /* before the 3-byte character */
+    CHECK(tui_search_edit(&s, &ev) && s.cursor == 1U);  /* before the 2-byte one */
+    CHECK(tui_search_edit(&s, &ev) && s.cursor == 0U && !tui_search_edit(&s, &ev));
+    ev = key_of(TUI_KEY_RIGHT);
+    CHECK(tui_search_edit(&s, &ev) && s.cursor == 1U && tui_search_edit(&s, &ev) && s.cursor == 3U);
+    ev = key_of(TUI_KEY_END);
+    CHECK(tui_search_edit(&s, &ev) && s.cursor == 11U && !tui_search_edit(&s, &ev));
+    ev = key_of(TUI_KEY_RIGHT);
+    CHECK(!tui_search_edit(&s, &ev));
+    ev = key_of(TUI_KEY_HOME);
+    CHECK(tui_search_edit(&s, &ev) && s.cursor == 0U && !tui_search_edit(&s, &ev));
+
+    /* Delete removes the character under the cursor, again whole; Backspace works in the middle too. */
+    ev = key_of(TUI_KEY_DELETE);
+    CHECK(tui_search_edit(&s, &ev));
+    CHECK_STR(s.text, "\xC3\xA9\xE3\x82\xB5\xF0\x9F\x98\x80z");
+    CHECK(tui_search_edit(&s, &ev));
+    CHECK_STR(s.text, "\xE3\x82\xB5\xF0\x9F\x98\x80z");
+    s.cursor = 3U;
+    ev = key_of(TUI_KEY_BACKSPACE);
+    CHECK(tui_search_edit(&s, &ev));
+    CHECK_STR(s.text, "\xF0\x9F\x98\x80z");
+    ev = key_char('X');
+    CHECK(tui_search_edit(&s, &ev)); /* inserted at the cursor (0), not appended */
+    CHECK_STR(s.text, "X\xF0\x9F\x98\x80z");
+    s.cursor = strlen(s.text);
+    ev = key_of(TUI_KEY_DELETE);
+    CHECK(!tui_search_edit(&s, &ev));
+
+    /* Keys that are not editing keys are ignored; so is a character that is not printable. */
+    ev = key_of(TUI_KEY_UP);
+    CHECK(!tui_search_edit(&s, &ev));
+    ev = key_of(TUI_KEY_TAB);
+    CHECK(!tui_search_edit(&s, &ev));
+    ev = key_of(TUI_KEY_CHAR);
+    CHECK(!tui_search_edit(&s, &ev)); /* an empty character */
+    ev = key_char('\x01');
+    CHECK(!tui_search_edit(&s, &ev));
+
+    /* The limit is in bytes; a character that does not fit is refused whole, never cut. */
+    s.text[0] = '\0';
+    s.cursor = 0U;
+    ev = key_char('a');
+    for (i = 0U; i < SPOTIFY_SEARCH_QUERY_MAX - 1U; ++i) {
+        CHECK(tui_search_edit(&s, &ev));
+    }
+    CHECK(strlen(s.text) == SPOTIFY_SEARCH_QUERY_MAX - 1U);
+    ev = v44_utf8("\xC3\xA9");
+    CHECK(!tui_search_edit(&s, &ev) && strlen(s.text) == SPOTIFY_SEARCH_QUERY_MAX - 1U);
+    ev = key_char('b');
+    CHECK(tui_search_edit(&s, &ev) && strlen(s.text) == SPOTIFY_SEARCH_QUERY_MAX);
+    ev = key_char('c');
+    CHECK(!tui_search_edit(&s, &ev) && strlen(s.text) == SPOTIFY_SEARCH_QUERY_MAX);
+    ev = key_of(TUI_KEY_SPACE);
+    CHECK(!tui_search_edit(&s, &ev));
+    CHECK(spotify_search_query_valid(s.text)); /* what fits is always a query the API accepts */
+    s.text[0] = '\0';
+    s.cursor = 0U;
+    ev = key_char('a');
+    for (i = 0U; i < SPOTIFY_SEARCH_QUERY_MAX - 2U; ++i) {
+        CHECK(tui_search_edit(&s, &ev));
+    }
+    ev = v44_utf8("\xC3\xA9");
+    CHECK(tui_search_edit(&s, &ev) && strlen(s.text) == SPOTIFY_SEARCH_QUERY_MAX);
+    ev = v44_utf8("\xE3\x82\xB5");
+    CHECK(!tui_search_edit(&s, &ev) && strlen(s.text) == SPOTIFY_SEARCH_QUERY_MAX);
+    tui_search_free(&s);
+
+    /* The length of a character never runs past the terminator, even for a cut sequence. */
+    CHECK(tui_search_char_len("", 0U) == 0U && tui_search_char_len("a", 1U) == 0U);
+    CHECK(tui_search_char_len("a\xC3\xA9", 1U) == 2U && tui_search_char_len("\xF0\x9F\x98\x80", 0U) == 4U);
+    CHECK(tui_search_char_len("a\xE3\x82", 1U) == 2U && tui_search_char_len("\xF0", 0U) == 1U);
+}
+
+/* ------------------------------------------------------------- the keyboard while typing */
+
+static void test_v44_typing_keys(void)
+{
+    tui_app_t app;
+    tui_scmd_t cmd;
+    tui_input_event_t ev;
+    const char *letters = "apqstrhfcQSTH/";
+    size_t i;
+
+    tui_app_init(&app, 80U, 24U, false);
+    app.views.outbox_count = 0U; /* the request of the start list is not part of this test */
+    app.section = TUI_SECTION_PLAYLISTS;
+    app_set_state(&app, "playing", false, SOLOIST_REPEAT_OFF);
+    CHECK(press_none(&app, key_char('f')) && app.search.mode == TUI_SEARCH_INPUT && app.section == TUI_SECTION_PLAYLISTS);
+
+    /* Every shortcut is text now: no command, no quit, no section change. */
+    for (i = 0U; letters[i] != '\0'; ++i) {
+        CHECK(press_none(&app, key_char(letters[i])) && !app.should_quit);
+    }
+    CHECK(press_none(&app, key_of(TUI_KEY_SPACE)) && !app.should_quit);
+    CHECK_STR(app.search.text, "apqstrhfcQSTH/ ");
+    CHECK(app.section == TUI_SECTION_PLAYLISTS && app.search.mode == TUI_SEARCH_INPUT && !app.help_open);
+
+    /* Left and Right edit the text, they do not skip tracks. */
+    ev = key_of(TUI_KEY_LEFT);
+    CHECK(!press(&app, ev, &cmd) && cmd.kind != TUI_SCMD_SKIP_PREV && app.search.cursor == strlen(app.search.text) - 1U);
+    ev = key_of(TUI_KEY_RIGHT);
+    CHECK(!press(&app, ev, &cmd) && cmd.kind != TUI_SCMD_SKIP_NEXT && app.search.cursor == strlen(app.search.text));
+
+    /* Navigation keys do nothing at all: neither the focus nor the cursors move, the text is untouched. */
+    app.focus = TUI_FOCUS_LEFT;
+    CHECK(press_none(&app, key_of(TUI_KEY_TAB)) && app.focus == TUI_FOCUS_LEFT);
+    CHECK(press_none(&app, key_of(TUI_KEY_UP)) && press_none(&app, key_of(TUI_KEY_DOWN)) &&
+          press_none(&app, key_of(TUI_KEY_PGUP)) && press_none(&app, key_of(TUI_KEY_PGDN)));
+    CHECK_STR(app.search.text, "apqstrhfcQSTH/ ");
+    CHECK(tui_views_nav(&app.views, TUI_SECTION_PLAYLISTS)->cur[0][TUI_FOCUS_LEFT].selected == 0U);
+
+    /* Ctrl+C always quits; Help opens with F1 and gives the box back untouched. */
+    CHECK(press_none(&app, key_of(TUI_KEY_F1)) && app.help_open);
+    CHECK(press_none(&app, key_char('h')) && !app.help_open && app.search.mode == TUI_SEARCH_INPUT);
+    CHECK_STR(app.search.text, "apqstrhfcQSTH/ ");
+    CHECK(press_none(&app, key_of(TUI_KEY_F1)) && press_none(&app, key_of(TUI_KEY_ESC)) && !app.help_open &&
+          app.search.mode == TUI_SEARCH_INPUT);
+    CHECK(press_none(&app, key_of(TUI_KEY_CTRL_C)) && app.should_quit);
+    app.should_quit = false;
+
+    /* Enter on a text that is not a query asks for one and sends nothing. */
+    app.search.text[0] = '\0';
+    app.search.cursor = 0U;
+    app.toast_until_ms = 0U;
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && app.search.mode == TUI_SEARCH_INPUT && app.views.outbox_count == 0U);
+    CHECK(tui_app_toast_active(&app, app.now_ms) && strstr(app.toast, "Type something") != NULL);
+    v44_type(&app, "   ");
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && app.search.mode == TUI_SEARCH_INPUT && app.views.outbox_count == 0U);
+    CHECK(app.search.state == TUI_SEARCH_IDLE && app.search.inflight_id == 0U);
+
+    /* Esc closes the search, forgets the text and leaves the focus on the left panel. */
+    app.focus = TUI_FOCUS_RIGHT;
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && app.search.mode == TUI_SEARCH_OFF && app.focus == TUI_FOCUS_LEFT);
+    CHECK(app.search.text[0] == '\0' && app.section == TUI_SECTION_PLAYLISTS && !app.should_quit);
+    CHECK(press_none(&app, key_char('q')) && app.should_quit); /* outside the box Q quits again */
+    tui_app_free(&app);
+}
+
+/* ---------------------------------------------------------------------- the results list */
+
+static void test_v44_results_navigation(void)
+{
+    tui_app_t app;
+    tui_web_request_t req;
+    tui_search_t *s;
+    size_t line;
+    size_t last_row;
+    uint64_t old_id;
+    unsigned step;
+
+    tui_app_init(&app, 80U, 24U, false);
+    s = &app.search;
+    CHECK(v43_take(&app.views, TUI_WEB_ARTISTS, "", &req)); /* the start list is not what this test is about */
+    v44_search(&app, "daft punk");
+    CHECK(s->mode == TUI_SEARCH_RESULTS && s->state == TUI_SEARCH_LOADING && s->inflight_id != 0U);
+    CHECK(v43_find(&app.views, TUI_WEB_SEARCH, "") == 0);
+    CHECK(app.views.outbox[0].kind == TUI_WEB_SEARCH && app.views.outbox[0].offset == 0U &&
+          strcmp(app.views.outbox[0].query, "daft punk") == 0 && app.views.outbox[0].request_id == s->inflight_id);
+
+    /* While the first page loads there is nothing to select and Enter does nothing. */
+    CHECK(tui_search_rows(s) == 0U && tui_search_enter(s).kind == TUI_SA_NONE);
+    CHECK(press_none(&app, key_of(TUI_KEY_DOWN)) && press_none(&app, key_of(TUI_KEY_ENTER)) && app.views.outbox_count == 1U);
+    old_id = s->inflight_id;
+
+    CHECK(v44_feed_search(&app, k_v44_five, 0U, true));
+    CHECK(s->state == TUI_SEARCH_READY && s->has_next && s->next_offset == 5U);
+    last_row = tui_search_rows(s) - 1U;
+    CHECK(tui_search_rows(s) == 31U && last_row == 30U && tui_search_line_count(s) == 6U * 7U + 1U);
+    CHECK(s->viewport == 16U);
+
+    /* A line is a heading, five items and a blank, six times; the "Load more" row comes last. */
+    {
+        tui_search_line_t ln;
+
+        CHECK(tui_search_line(s, 0U, &ln) && ln.kind == TUI_SL_HEADING && ln.type == TUI_SR_TRACKS);
+        CHECK(tui_search_line(s, 1U, &ln) && ln.kind == TUI_SL_ITEM && ln.type == TUI_SR_TRACKS && ln.index == 0U && ln.row == 0U);
+        CHECK(tui_search_line(s, 5U, &ln) && ln.kind == TUI_SL_ITEM && ln.index == 4U && ln.row == 4U);
+        CHECK(tui_search_line(s, 6U, &ln) && ln.kind == TUI_SL_BLANK);
+        CHECK(tui_search_line(s, 7U, &ln) && ln.kind == TUI_SL_HEADING && ln.type == TUI_SR_ARTISTS);
+        CHECK(tui_search_line(s, 8U, &ln) && ln.kind == TUI_SL_ITEM && ln.type == TUI_SR_ARTISTS && ln.row == 5U);
+        CHECK(tui_search_line(s, 42U, &ln) && ln.kind == TUI_SL_MORE && ln.row == 30U);
+        CHECK(!tui_search_line(s, 43U, &ln));
+    }
+
+    /* Down walks every selectable row, never lands on a heading or a blank, and keeps the row (and the heading of
+     * its section) in view. */
+    CHECK(s->selected == 0U && v44_selected_line(s, &line) && line == 1U && s->scroll_top == 0U);
+    for (step = 1U; step <= last_row; ++step) {
+        tui_search_line_t ln;
+
+        CHECK(press_none(&app, key_of(TUI_KEY_DOWN)) && s->selected == step);
+        CHECK(v44_selected_line(s, &line));
+        CHECK(tui_search_line(s, line, &ln) && (ln.kind == TUI_SL_ITEM || ln.kind == TUI_SL_MORE));
+        CHECK(line >= s->scroll_top && line < s->scroll_top + s->viewport);
+        if (ln.kind == TUI_SL_ITEM && ln.index == 0U) {
+            CHECK(line - 1U >= s->scroll_top); /* the first result of a section keeps its heading visible */
+        }
+    }
+    CHECK(press_none(&app, key_of(TUI_KEY_DOWN)) && s->selected == last_row);
+    CHECK(s->scroll_top + s->viewport == tui_search_line_count(s)); /* no blank space under the last line */
+    for (step = (unsigned)last_row; step > 0U; --step) {
+        CHECK(press_none(&app, key_of(TUI_KEY_UP)) && s->selected == step - 1U);
+        CHECK(v44_selected_line(s, &line) && line >= s->scroll_top && line < s->scroll_top + s->viewport);
+    }
+    CHECK(s->selected == 0U && s->scroll_top == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_UP)) && s->selected == 0U);
+
+    /* PgDn and PgUp move by a page of rows (viewport - 1) and stop at the ends. */
+    CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && s->selected == 15U);
+    CHECK(v44_selected_line(s, &line) && line >= s->scroll_top && line < s->scroll_top + s->viewport);
+    CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && press_none(&app, key_of(TUI_KEY_PGDN)) && s->selected == last_row);
+    CHECK(press_none(&app, key_of(TUI_KEY_PGUP)) && s->selected == last_row - 15U);
+    CHECK(press_none(&app, key_of(TUI_KEY_PGUP)) && press_none(&app, key_of(TUI_KEY_PGUP)) && s->selected == 0U);
+
+    /* Tab has nowhere to go; Enter on "Load more" asks for the next page and Down/Up still work while it loads. */
+    app.focus = TUI_FOCUS_LEFT;
+    CHECK(press_none(&app, key_of(TUI_KEY_TAB)) && app.focus == TUI_FOCUS_LEFT && s->mode == TUI_SEARCH_RESULTS);
+    s->selected = last_row;
+    tui_search_resize(s, 80U, 24U);
+    CHECK(tui_search_enter(s).kind == TUI_SA_MORE);
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && s->loading_more && s->inflight_id != 0U);
+    CHECK(v43_find(&app.views, TUI_WEB_SEARCH, "") == 0 && app.views.outbox[0].offset == 5U &&
+          strcmp(app.views.outbox[0].query, "daft punk") == 0);
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && app.views.outbox_count == 1U); /* not asked twice */
+    CHECK(press_none(&app, key_of(TUI_KEY_UP)) && s->selected == last_row - 1U);
+
+    /* The next page is appended to every type; the old answer (a stale request id) is ignored. */
+    CHECK(v44_feed_search(&app, k_v44_five, 5U, false));
+    CHECK(s->count[TUI_SR_TRACKS] == 10U && s->count[TUI_SR_EPISODES] == 10U && !s->has_next && !s->loading_more);
+    CHECK(tui_search_rows(s) == 60U && tui_search_line_count(s) == 6U * 12U);
+    CHECK(((const spotify_track_t *)tui_search_item(s, TUI_SR_TRACKS, 7U))->name[6] == '7');
+    {
+        tui_web_result_t stale;
+
+        memset(&stale, 0, sizeof(stale));
+        stale.kind = TUI_WEB_SEARCH;
+        stale.request_id = old_id;
+        CHECK(!tui_search_apply_result(s, &stale));
+    }
+
+    /* F and / go back to the box with the text, keeping what was found; Enter sends the query afresh. */
+    v43_ch(&app, 'f');
+    CHECK(s->mode == TUI_SEARCH_INPUT && strcmp(s->text, "daft punk") == 0 && s->cursor == 9U && s->count[TUI_SR_TRACKS] == 10U);
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(s->mode == TUI_SEARCH_OFF && s->count[TUI_SR_TRACKS] == 0U && s->text[0] == '\0' && app.focus == TUI_FOCUS_LEFT);
+    v44_search(&app, "again");
+    CHECK(v44_feed_search(&app, k_v44_two, 0U, false));
+    v43_ch(&app, '/');
+    CHECK(s->mode == TUI_SEARCH_INPUT && strcmp(s->text, "again") == 0);
+    v43_tap(&app, TUI_KEY_BACKSPACE);
+    v44_type(&app, "!");
+    v43_tap(&app, TUI_KEY_ENTER);
+    CHECK(s->mode == TUI_SEARCH_RESULTS && s->state == TUI_SEARCH_LOADING && tui_search_rows(s) == 0U);
+    CHECK(v43_find(&app.views, TUI_WEB_SEARCH, "") == 0 && strcmp(app.views.outbox[0].query, "agai!") == 0);
+
+    /* The answer of the query before is dropped while the new one is awaited. */
+    {
+        tui_web_result_t stale;
+
+        memset(&stale, 0, sizeof(stale));
+        stale.kind = TUI_WEB_SEARCH;
+        stale.request_id = s->inflight_id - 1U;
+        stale.status = SPOTIFY_OK;
+        CHECK(!tui_search_apply_result(s, &stale) && s->state == TUI_SEARCH_LOADING);
+    }
+
+    /* Esc while loading drops the answer that was on its way. */
+    old_id = s->inflight_id;
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(s->mode == TUI_SEARCH_OFF && s->inflight_id == 0U);
+    {
+        tui_web_result_t late;
+
+        memset(&late, 0, sizeof(late));
+        late.kind = TUI_WEB_SEARCH;
+        late.request_id = old_id;
+        late.status = SPOTIFY_OK;
+        CHECK(!tui_search_apply_result(s, &late));
+    }
+
+    /* A, P, C and R close the search and choose their section, the focus on the left panel. */
+    app.focus = TUI_FOCUS_RIGHT;
+    v43_ch(&app, 'p');
+    CHECK(s->mode == TUI_SEARCH_OFF && s->count[TUI_SR_TRACKS] == 0U && app.section == TUI_SECTION_PLAYLISTS && app.focus == TUI_FOCUS_LEFT);
+    v44_search(&app, "daft punk");
+    CHECK(v44_feed_search(&app, k_v44_five, 0U, false));
+    v43_ch(&app, 'c');
+    CHECK(s->mode == TUI_SEARCH_OFF && app.section == TUI_SECTION_PODCASTS);
+    v44_search(&app, "daft punk");
+    CHECK(v44_feed_search(&app, k_v44_five, 0U, false));
+    v43_ch(&app, 'A');
+    CHECK(s->mode == TUI_SEARCH_OFF && app.section == TUI_SECTION_ARTISTS);
+    v44_search(&app, "daft punk");
+    CHECK(v44_feed_search(&app, k_v44_five, 0U, false));
+    v43_ch(&app, 'r');
+    CHECK(s->mode == TUI_SEARCH_OFF && app.section == TUI_SECTION_RADIO);
+    v43_ch(&app, 'a');
+    CHECK(s->mode == TUI_SEARCH_OFF && app.section == TUI_SECTION_ARTISTS);
+    v44_search(&app, "daft punk");
+    CHECK(v44_feed_search(&app, k_v44_five, 0U, true));
+    tui_app_free(&app);
+}
+
+/* ---------------------------------------------------------------------- what Enter does */
+
+static void test_v44_enter_actions(void)
+{
+    tui_search_t s;
+    tui_app_t app;
+    tui_search_action_t act;
+    char id[SPOTIFY_ID_CAP];
+    char other[SPOTIFY_ID_CAP];
+    spotify_track_t *track;
+    spotify_album_t *album;
+
+    tui_app_init(&app, 80U, 24U, false);
+    v44_search(&app, "q");
+    CHECK(v44_feed_search(&app, k_v44_two, 0U, true));
+    s = app.search; /* a copy: tui_search_enter() only reads (the lists are shared, nothing is freed here) */
+
+    /* Track: open its album under its artist with the cursor on the track. */
+    s.selected = 1U;
+    act = tui_search_enter(&s);
+    v43_id(TUI_WEB_ARTIST_ALBUMS, 1U, id, sizeof(id));
+    v43_id(TUI_WEB_ARTISTS, 1U, other, sizeof(other));
+    CHECK(act.kind == TUI_SA_OPEN && act.target.kind == TUI_OPEN_ALBUM && strcmp(act.target.id, id) == 0 &&
+          strcmp(act.target.artist_id, other) == 0 && strcmp(act.target.name, "Album 1") == 0 &&
+          strcmp(act.target.artist_name, "Artist 1") == 0);
+    v43_id(TUI_WEB_ALBUM_TRACKS, 1U, id, sizeof(id));
+    CHECK(strcmp(act.target.want_id, id) == 0);
+    /* Artist: its albums. */
+    s.selected = 2U;
+    act = tui_search_enter(&s);
+    v43_id(TUI_WEB_ARTISTS, 0U, id, sizeof(id));
+    CHECK(act.kind == TUI_SA_OPEN && act.target.kind == TUI_OPEN_ARTIST && strcmp(act.target.id, id) == 0 &&
+          strcmp(act.target.name, "Artist 0") == 0 && act.target.want_id[0] == '\0');
+    /* Album: the album under its artist, no cursor request. */
+    s.selected = 4U;
+    act = tui_search_enter(&s);
+    CHECK(act.kind == TUI_SA_OPEN && act.target.kind == TUI_OPEN_ALBUM && strcmp(act.target.name, "Album 0") == 0 &&
+          strcmp(act.target.artist_name, "Artist 0") == 0 && act.target.want_id[0] == '\0');
+    /* Playlist (the second one is not readable), podcast, and episode (its podcast must be asked for). */
+    s.selected = 7U;
+    act = tui_search_enter(&s);
+    CHECK(act.kind == TUI_SA_OPEN && act.target.kind == TUI_OPEN_PLAYLIST && !act.target.restricted &&
+          strcmp(act.target.name, "Playlist 1") == 0);
+    s.selected = 8U;
+    act = tui_search_enter(&s);
+    CHECK(act.kind == TUI_SA_OPEN && act.target.kind == TUI_OPEN_SHOW && strcmp(act.target.name, "Show 0") == 0);
+    s.selected = 11U;
+    act = tui_search_enter(&s);
+    v43_id(TUI_WEB_SHOW_EPISODES, 1U, id, sizeof(id));
+    CHECK(act.kind == TUI_SA_LOOKUP && strcmp(act.id, id) == 0);
+    /* The row after the last item is "Load more". */
+    s.selected = 12U;
+    CHECK(tui_search_rows(&s) == 13U && tui_search_enter(&s).kind == TUI_SA_MORE);
+
+    /* Without the ids that say where an item lives, Enter plays it instead. */
+    track = (spotify_track_t *)(void *)app.search.items[TUI_SR_TRACKS];
+    album = (spotify_album_t *)(void *)app.search.items[TUI_SR_ALBUMS];
+    track[0].album_id[0] = '\0';
+    album[0].artist_id[0] = '\0';
+    s.selected = 0U;
+    act = tui_search_enter(&s);
+    v43_id(TUI_WEB_ALBUM_TRACKS, 0U, id, sizeof(id));
+    CHECK(act.kind == TUI_SA_PLAY && strlen(act.uri) == strlen("spotify:track:") + strlen(id) && strstr(act.uri, "spotify:track:") == act.uri &&
+          strstr(act.uri, id) != NULL);
+    s.selected = 4U;
+    act = tui_search_enter(&s);
+    v43_id(TUI_WEB_ARTIST_ALBUMS, 0U, id, sizeof(id));
+    CHECK(act.kind == TUI_SA_PLAY && strstr(act.uri, "spotify:album:") == act.uri && strstr(act.uri, id) != NULL);
+    {
+        tui_scmd_t cmd;
+
+        app.search.selected = 0U;
+        CHECK(press(&app, key_of(TUI_KEY_ENTER), &cmd) && cmd.kind == TUI_SCMD_PLAY_URI && strstr(cmd.uri, "spotify:track:") == cmd.uri);
+        CHECK(app.search.mode == TUI_SEARCH_RESULTS); /* playing leaves the search where it is */
+    }
+
+    /* A failed first page offers a retry; nothing is selectable while loading. */
+    s.state = TUI_SEARCH_ERROR;
+    CHECK(tui_search_enter(&s).kind == TUI_SA_RETRY);
+    s.state = TUI_SEARCH_LOADING;
+    CHECK(tui_search_enter(&s).kind == TUI_SA_NONE);
+    s.mode = TUI_SEARCH_INPUT;
+    s.state = TUI_SEARCH_READY;
+    CHECK(tui_search_enter(&s).kind == TUI_SA_NONE);
+    tui_app_free(&app);
+}
+
+/* ------------------------------------------------------------ opening a result in the library */
+
+static const tui_nav_t *v44_nav(const tui_app_t *app, tui_section_t section)
+{
+    return tui_views_nav(&app->views, section);
+}
+
+static void test_v44_open_results(void)
+{
+    tui_app_t app;
+    tui_web_request_t req;
+    tui_web_result_t res;
+    char artist[SPOTIFY_ID_CAP];
+    char album[SPOTIFY_ID_CAP];
+    char track[SPOTIFY_ID_CAP];
+    char title[256];
+    const tui_nav_t *nav;
+    unsigned counts[TUI_SEARCH_TYPES] = {3U, 0U, 0U, 0U, 0U, 0U};
+
+    /* A track: its album under its artist, opened at level 3 with the cursor on the track; Enter again plays it. */
+    app_with_song(&app, 100U, 30U, false);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 6U, false));
+    v44_search(&app, "song");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    v43_id(TUI_WEB_ARTISTS, 2U, artist, sizeof(artist));
+    v43_id(TUI_WEB_ARTIST_ALBUMS, 2U, album, sizeof(album));
+    v43_id(TUI_WEB_ALBUM_TRACKS, 2U, track, sizeof(track));
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    nav = v44_nav(&app, TUI_SECTION_ARTISTS);
+    CHECK(app.search.mode == TUI_SEARCH_OFF && app.section == TUI_SECTION_ARTISTS && app.focus == TUI_FOCUS_RIGHT);
+    CHECK(nav->level == 3U && strcmp(nav->open_id[0], artist) == 0 && strcmp(nav->open_id[1], album) == 0);
+    CHECK(nav->open_idx[0] == 2U && nav->open_idx[1] == TUI_IDX_NONE); /* the artist is followed, the album not listed yet */
+    tui_views_title(&app.views, app.section, title, sizeof(title));
+    CHECK_STR(title, "Artist 2 / Album 2 / Tracks");
+    CHECK(v43_find(&app.views, TUI_WEB_ARTIST_ALBUMS, artist) >= 0 && v43_find(&app.views, TUI_WEB_ALBUM_TRACKS, album) >= 0);
+    CHECK(strcmp(nav->want_id, track) == 0);
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 0U, 5U, false));
+    CHECK(nav->open_idx[1] == 2U && nav->cur[2][TUI_FOCUS_LEFT].selected == 2U); /* found when its list arrived */
+    CHECK(v43_feed(&app, TUI_WEB_ALBUM_TRACKS, album, 0U, 6U, false));
+    CHECK(nav->want_id[0] == '\0' && nav->cur[2][TUI_FOCUS_RIGHT].selected == 3U); /* row 0 is "Play all": track 2 is row 3 */
+    CHECK(v43_uri_is(v43_enter(&app), "spotify:track:", TUI_WEB_ALBUM_TRACKS, 2U));
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(nav->level == 2U && nav->cur[1][TUI_FOCUS_LEFT].selected == 2U && nav->cur[1][TUI_FOCUS_RIGHT].selected == 3U);
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(nav->level == 1U && nav->cur[0][TUI_FOCUS_LEFT].selected == 2U);
+    tui_app_free(&app);
+
+    /* The cursor goes on the track once it shows up, even on a later page; the user moving first cancels it. */
+    tui_app_init(&app, 100U, 30U, false);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 6U, false));
+    v44_search(&app, "song");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    v43_id(TUI_WEB_ARTIST_ALBUMS, 2U, album, sizeof(album));
+    v43_id(TUI_WEB_ARTISTS, 2U, artist, sizeof(artist));
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 0U, 5U, false));
+    nav = v44_nav(&app, TUI_SECTION_ARTISTS);
+    /* The first page fills the panel and does not hold the track: nothing but the wish asks for the next one. */
+    CHECK(v43_feed(&app, TUI_WEB_ALBUM_TRACKS, album, 10U, 30U, true));
+    CHECK(nav->want_id[0] != '\0' && nav->cur[2][TUI_FOCUS_RIGHT].selected == 0U);
+    CHECK(v43_find(&app.views, TUI_WEB_ALBUM_TRACKS, album) >= 0); /* the next page was asked for on its own */
+    CHECK(v43_feed(&app, TUI_WEB_ALBUM_TRACKS, album, 0U, 5U, false));
+    CHECK(nav->want_id[0] == '\0' && nav->cur[2][TUI_FOCUS_RIGHT].selected == 33U); /* track 2 sits at index 32 */
+    v43_tap(&app, TUI_KEY_ESC);
+    tui_app_free(&app);
+
+    tui_app_init(&app, 100U, 30U, false);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 6U, false));
+    v44_search(&app, "song");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    nav = v44_nav(&app, TUI_SECTION_ARTISTS);
+    v43_id(TUI_WEB_ARTIST_ALBUMS, 2U, album, sizeof(album));
+    CHECK(v43_feed(&app, TUI_WEB_ALBUM_TRACKS, album, 0U, 2U, true) && nav->want_id[0] != '\0');
+    v43_tap(&app, TUI_KEY_DOWN); /* the user takes the cursor: it must not jump later */
+    CHECK(nav->want_id[0] == '\0');
+    CHECK(v43_feed(&app, TUI_WEB_ALBUM_TRACKS, album, 2U, 4U, false) && nav->cur[2][TUI_FOCUS_RIGHT].selected == 1U);
+    tui_app_free(&app);
+
+    /* A track that never turns up (the list ends without it) leaves the cursor on "Play all". */
+    tui_app_init(&app, 100U, 30U, false);
+    v44_search(&app, "song");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    v43_id(TUI_WEB_ARTIST_ALBUMS, 2U, album, sizeof(album));
+    nav = v44_nav(&app, TUI_SECTION_ARTISTS);
+    CHECK(v43_feed(&app, TUI_WEB_ALBUM_TRACKS, album, 10U, 2U, false)); /* tracks 10 and 11 only */
+    CHECK(nav->want_id[0] == '\0' && nav->cur[2][TUI_FOCUS_RIGHT].selected == 0U);
+    tui_app_free(&app);
+
+    /* An artist that is not followed: level 2 with nothing highlighted on the left; Esc keeps the list where it was. */
+    tui_app_init(&app, 100U, 30U, false);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 2U, false)); /* only artists 0 and 1 are followed */
+    v43_tap(&app, TUI_KEY_DOWN);
+    counts[TUI_SR_TRACKS] = 0U;
+    counts[TUI_SR_ARTISTS] = 4U;
+    v44_search(&app, "band");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    nav = v44_nav(&app, TUI_SECTION_ARTISTS);
+    v43_id(TUI_WEB_ARTISTS, 3U, artist, sizeof(artist));
+    CHECK(nav->level == 2U && nav->open_idx[0] == TUI_IDX_NONE && strcmp(nav->open_id[0], artist) == 0 && app.focus == TUI_FOCUS_RIGHT);
+    CHECK(nav->cur[1][TUI_FOCUS_LEFT].selected == 1U); /* the cursor stays where the list had it */
+    tui_views_title(&app.views, app.section, title, sizeof(title));
+    CHECK_STR(title, "Artist 3 / Albums");
+    CHECK(v43_find(&app.views, TUI_WEB_ARTIST_ALBUMS, artist) >= 0);
+    CHECK(v43_uri_is(v43_enter(&app), "spotify:artist:", TUI_WEB_ARTISTS, 3U)); /* "Play all" */
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(nav->level == 1U && app.focus == TUI_FOCUS_LEFT && nav->cur[0][TUI_FOCUS_LEFT].selected == 1U);
+    tui_app_free(&app);
+
+    /* Its list shows up later with the artist in it: the highlight appears by itself. */
+    tui_app_init(&app, 100U, 30U, false);
+    v44_search(&app, "band");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    nav = v44_nav(&app, TUI_SECTION_ARTISTS);
+    CHECK(nav->level == 2U && nav->open_idx[0] == TUI_IDX_NONE);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 4U, false));
+    CHECK(nav->open_idx[0] == 1U && nav->cur[1][TUI_FOCUS_LEFT].selected == 1U);
+    tui_app_free(&app);
+
+    /* A playlist the user cannot read is opened play-only, without asking for its items. */
+    tui_app_init(&app, 100U, 30U, false);
+    memset(counts, 0, sizeof(counts));
+    counts[TUI_SR_PLAYLISTS] = 3U;
+    v44_search(&app, "mix");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    nav = v44_nav(&app, TUI_SECTION_PLAYLISTS);
+    CHECK(app.section == TUI_SECTION_PLAYLISTS && nav->level == 2U && nav->open_restricted && app.search.mode == TUI_SEARCH_OFF);
+    CHECK(v43_find(&app.views, TUI_WEB_PLAYLIST_ITEMS, nav->open_id[0]) < 0 && v43_find(&app.views, TUI_WEB_PLAYLISTS, "") >= 0);
+    CHECK(v43_uri_is(v43_enter(&app), "spotify:playlist:", TUI_WEB_PLAYLISTS, 2U));
+    tui_app_free(&app);
+
+    /* A readable playlist and a podcast ask for their lists. */
+    tui_app_init(&app, 100U, 30U, false);
+    v44_search(&app, "mix");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    CHECK(v43_enter_none(&app));
+    nav = v44_nav(&app, TUI_SECTION_PLAYLISTS);
+    CHECK(nav->level == 2U && !nav->open_restricted && v43_find(&app.views, TUI_WEB_PLAYLIST_ITEMS, nav->open_id[0]) >= 0);
+    tui_app_free(&app);
+
+    tui_app_init(&app, 100U, 30U, false);
+    memset(counts, 0, sizeof(counts));
+    counts[TUI_SR_SHOWS] = 2U;
+    v44_search(&app, "pod");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    nav = v44_nav(&app, TUI_SECTION_PODCASTS);
+    v43_id(TUI_WEB_SHOWS, 1U, artist, sizeof(artist));
+    CHECK(app.section == TUI_SECTION_PODCASTS && nav->level == 2U && strcmp(nav->open_id[0], artist) == 0);
+    CHECK(v43_find(&app.views, TUI_WEB_SHOW_EPISODES, artist) >= 0);
+    tui_views_title(&app.views, app.section, title, sizeof(title));
+    CHECK_STR(title, "Show 1 / Episodes");
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(nav->level == 1U);
+    tui_app_free(&app);
+
+    /* An episode: its podcast is asked for first; the search stays open meanwhile. */
+    tui_app_init(&app, 100U, 30U, false);
+    memset(counts, 0, sizeof(counts));
+    counts[TUI_SR_EPISODES] = 3U;
+    v44_search(&app, "talk");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    CHECK(app.search.mode == TUI_SEARCH_RESULTS && app.search.lookup_id != 0U && v43_find(&app.views, TUI_WEB_EPISODE_SHOW, "") < 0);
+    CHECK(app.views.outbox_count >= 1U);
+    {
+        char ep[SPOTIFY_ID_CAP];
+        int at = -1;
+        unsigned i;
+
+        v43_id(TUI_WEB_SHOW_EPISODES, 1U, ep, sizeof(ep));
+        for (i = 0U; i < app.views.outbox_count; ++i) {
+            if (app.views.outbox[i].kind == TUI_WEB_EPISODE_SHOW) {
+                at = (int)i;
+            }
+        }
+        CHECK(at >= 0 && strcmp(app.views.outbox[at].id, ep) == 0 && app.views.outbox[at].request_id == app.search.lookup_id);
+        req = app.views.outbox[at];
+        CHECK(tui_app_toast_active(&app, app.now_ms) && strstr(app.toast, "podcast") != NULL);
+
+        /* A second Enter on another episode replaces the first lookup: the old answer is dropped. */
+        v43_tap(&app, TUI_KEY_DOWN);
+        CHECK(v43_enter_none(&app) && app.search.lookup_id != req.request_id);
+        memset(&res, 0, sizeof(res));
+        res.kind = TUI_WEB_EPISODE_SHOW;
+        res.request_id = req.request_id;
+        res.status = SPOTIFY_OK;
+        (void)snprintf(res.page.episode_show.show_id, sizeof(res.page.episode_show.show_id), "%s", "ShowZ");
+        (void)snprintf(res.page.episode_show.show_name, sizeof(res.page.episode_show.show_name), "%s", "Old answer");
+        {
+            tui_open_target_t target;
+
+            CHECK(!tui_search_take_lookup(&app.search, &res, &target));
+            CHECK(app.search.mode == TUI_SEARCH_RESULTS);
+
+            /* The right answer opens the podcast with the cursor on the episode, and closes the search. */
+            res.request_id = app.search.lookup_id;
+            (void)snprintf(res.page.episode_show.show_name, sizeof(res.page.episode_show.show_name), "%s", "The Show");
+            CHECK(tui_search_take_lookup(&app.search, &res, &target));
+            CHECK(target.kind == TUI_OPEN_SHOW && strcmp(target.id, "ShowZ") == 0 && strcmp(target.name, "The Show") == 0);
+            v43_id(TUI_WEB_SHOW_EPISODES, 2U, ep, sizeof(ep));
+            CHECK(strcmp(target.want_id, ep) == 0);
+            CHECK(!tui_search_take_lookup(&app.search, &res, &target)); /* answered once only */
+        }
+    }
+    tui_app_free(&app);
+
+    /* A lookup that fails says why and leaves the search as it is; closing the search forgets the lookup. */
+    tui_app_init(&app, 100U, 30U, false);
+    v44_search(&app, "talk");
+    CHECK(v44_feed_search(&app, counts, 0U, false));
+    CHECK(v43_enter_none(&app) && app.search.lookup_id != 0U);
+    memset(&res, 0, sizeof(res));
+    res.kind = TUI_WEB_EPISODE_SHOW;
+    res.request_id = app.search.lookup_id;
+    res.status = SPOTIFY_ERR_PROTOCOL;
+    (void)snprintf(res.error, sizeof(res.error), "%s", "Spotify returned an episode without a usable show");
+    {
+        tui_open_target_t target;
+        char note[TUI_SEARCH_NOTICE_CAP];
+
+        CHECK(!tui_search_take_lookup(&app.search, &res, &target));
+        CHECK(tui_search_take_notice(&app.search, note, sizeof(note)) && strstr(note, "without a usable show") != NULL);
+        CHECK(!tui_search_take_notice(&app.search, note, sizeof(note)));
+        CHECK(app.search.mode == TUI_SEARCH_RESULTS && app.section == TUI_SECTION_ARTISTS);
+    }
+    CHECK(v43_enter_none(&app) && app.search.lookup_id != 0U);
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(app.search.lookup_id == 0U);
+    tui_app_free(&app);
+}
+
+/* ---------------------------------------------------------------- errors and the busy worker */
+
+static void test_v44_errors(void)
+{
+    tui_app_t app;
+    tui_web_request_t req;
+    tui_web_result_t res;
+    char note[TUI_SEARCH_NOTICE_CAP];
+    uint64_t first_id;
+
+    /* A failed first page shows its error; Enter asks again with a new id. */
+    tui_app_init(&app, 80U, 24U, false);
+    app.views.outbox_count = 0U; /* the request of the start list is not part of this story */
+    v44_search(&app, "oops");
+    first_id = app.search.inflight_id;
+    CHECK(v43_take(&app.views, TUI_WEB_SEARCH, "", &req));
+    memset(&res, 0, sizeof(res));
+    res.kind = TUI_WEB_SEARCH;
+    res.request_id = first_id;
+    res.status = SPOTIFY_ERR_PROTOCOL;
+    res.http_status = 429L;
+    (void)snprintf(res.error, sizeof(res.error), "%s", "Spotify Web API rate limit exceeded (HTTP 429). Retry after 7s.");
+    CHECK(tui_search_apply_result(&app.search, &res) && app.search.state == TUI_SEARCH_ERROR);
+    CHECK(strstr(app.search.error, "Retry after 7s") != NULL && app.views.outbox_count == 0U);
+    CHECK(v43_enter_none(&app) && app.search.state == TUI_SEARCH_LOADING && app.search.inflight_id > first_id);
+    CHECK(v43_find(&app.views, TUI_WEB_SEARCH, "") == 0 && strcmp(app.views.outbox[0].query, "oops") == 0 && app.views.outbox[0].offset == 0U);
+
+    /* A failed later page keeps what was loaded, tells the user, and "Load more" tries again. */
+    CHECK(v44_feed_search(&app, k_v44_two, 0U, true));
+    app.search.selected = 12U;
+    CHECK(v43_enter_none(&app) && app.search.loading_more);
+    CHECK(v43_take(&app.views, TUI_WEB_SEARCH, "", &req) && req.offset == 5U);
+    memset(&res, 0, sizeof(res));
+    res.kind = TUI_WEB_SEARCH;
+    res.request_id = req.request_id;
+    res.status = SPOTIFY_ERR_PROTOCOL;
+    (void)snprintf(res.error, sizeof(res.error), "%s", "the connection dropped");
+    CHECK(tui_search_apply_result(&app.search, &res));
+    CHECK(app.search.state == TUI_SEARCH_READY && app.search.has_next && app.search.count[TUI_SR_TRACKS] == 2U && !app.search.loading_more);
+    CHECK(tui_search_take_notice(&app.search, note, sizeof(note)) && strcmp(note, "the connection dropped") == 0);
+    CHECK(tui_search_enter(&app.search).kind == TUI_SA_MORE);
+
+    /* A page without any item ends the results, whatever it claims: no endless "Load more". */
+    CHECK(v43_enter_none(&app));
+    {
+        const unsigned none[TUI_SEARCH_TYPES] = {0U, 0U, 0U, 0U, 0U, 0U};
+
+        CHECK(v44_feed_search(&app, none, 5U, true));
+        CHECK(!app.search.has_next && tui_search_rows(&app.search) == 12U);
+    }
+
+    /* The worker cannot take a request: the search says so instead of waiting for ever. */
+    tui_app_free(&app);
+    tui_app_init(&app, 80U, 24U, false);
+    app.views.outbox_count = 0U;
+    v44_search(&app, "busy");
+    CHECK(v43_take(&app.views, TUI_WEB_SEARCH, "", &req));
+    tui_search_request_failed(&app.search, &req);
+    CHECK(app.search.state == TUI_SEARCH_ERROR && strstr(app.search.error, "busy") != NULL && app.search.inflight_id == 0U);
+    /* A full outbox is the same thing. */
+    while (app.views.outbox_count < TUI_VIEWS_OUTBOX_CAP) {
+        CHECK(tui_views_push_request(&app.views, &req));
+    }
+    CHECK(v43_enter_none(&app) && app.search.state == TUI_SEARCH_ERROR);
+    tui_app_free(&app);
+
+    /* No results at all. */
+    tui_app_init(&app, 80U, 24U, false);
+    v44_search(&app, "zzz");
+    {
+        const unsigned none[TUI_SEARCH_TYPES] = {0U, 0U, 0U, 0U, 0U, 0U};
+
+        CHECK(v44_feed_search(&app, none, 0U, false));
+    }
+    CHECK(app.search.state == TUI_SEARCH_READY && tui_search_rows(&app.search) == 0U && tui_search_line_count(&app.search) == 0U);
+    CHECK(tui_search_enter(&app.search).kind == TUI_SA_NONE && press_none(&app, key_of(TUI_KEY_DOWN)) && press_none(&app, key_of(TUI_KEY_PGDN)));
+    tui_app_free(&app);
+}
+
+/* ----------------------------------------------------------------------------- the toast */
+
+static void test_v44_toast_dismissed_by_a_key(void)
+{
+    tui_app_t app;
+
+    tui_app_init(&app, 80U, 24U, false);
+    tui_app_set_toast(&app, "Something happened", 1000U);
+    app.now_ms = 1500U;
+    CHECK(tui_app_toast_active(&app, 1500U));
+    app.dirty = false;
+    {
+        tui_input_event_t ev = key_of(TUI_KEY_RESIZE);
+        tui_scmd_t cmd;
+
+        (void)tui_app_handle_key(&app, &ev, &cmd);
+        CHECK(tui_app_toast_active(&app, 1500U)); /* a resize is not a key press */
+    }
+    CHECK(press_none(&app, key_of(TUI_KEY_DOWN)));
+    CHECK(!tui_app_toast_active(&app, 1500U) && app.dirty);
+    /* A key that raises a message shows the new one. */
+    tui_app_set_toast(&app, "Old", 1000U);
+    CHECK(press_none(&app, key_char('f')) && press_none(&app, key_of(TUI_KEY_ENTER)));
+    CHECK(tui_app_toast_active(&app, app.now_ms) && strstr(app.toast, "Type something") != NULL);
+    tui_app_free(&app);
+}
+
+/* ------------------------------------------------------------------------------ the picture */
+
+static void test_v44_render(void)
+{
+    static const struct {
+        unsigned cols;
+        unsigned rows;
+    } k_sizes[] = {{120U, 30U}, {80U, 24U}, {60U, 16U}};
+    tui_app_t app;
+    tui_screen_t scr;
+    tui_layout_t lay;
+    char row[2048];
+    size_t k;
+    unsigned y;
+    const char *long_query =
+        "\xE3\x82\xB5\xE3\x83\xB3\xE3\x83\x97\xE3\x83\xAB query with a rather long text to find "
+        "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xBC\xD0\xB5\xD1\x80 caf\xC3\xA9 and more words that do not fit the box";
+
+    for (k = 0U; k < sizeof(k_sizes) / sizeof(k_sizes[0]); ++k) {
+        const unsigned cols = k_sizes[k].cols;
+        const unsigned rows = k_sizes[k].rows;
+
+        app_with_song(&app, cols, rows, false);
+        CHECK(tui_layout_compute(cols, rows, &lay) && tui_screen_init(&scr, cols, rows) == 0);
+        CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 6U, false));
+
+        /* The box: label, brackets, the cursor cell, the section underneath still on the left, Now Playing in row 2. */
+        v43_ch(&app, 'f');
+        v44_type(&app, long_query);
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, 1U, "Search: [ ") && row_has(&scr, 1U, " ]"));
+        CHECK(row_has(&scr, 1U, "the box")); /* the end of the text shows: the box scrolled with the cursor */
+        CHECK(row_has(&scr, 2U, "My") && row_has(&scr, lay.body_y, "Artists") && row_has(&scr, lay.body_y + 2U, "Artist 0"));
+        CHECK(row_has(&scr, lay.body_y, "Type a search and press Enter"));
+        {
+            bool cursor_seen = false;
+            unsigned x;
+
+            for (x = lay.right_x; x < cols - 1U; ++x) {
+                cursor_seen = cursor_seen || (cell_at(&scr, x, 1U)->style.attr == TUI_ATTR_REVERSE);
+            }
+            CHECK(cursor_seen);
+        }
+        CHECK(cell_at(&scr, 2U, 1U)->style.attr == TUI_ATTR_REVERSE); /* "(F)ind / Search:" lit */
+        CHECK(cell_at(&scr, 2U, lay.body_y + 2U)->style.attr != TUI_ATTR_REVERSE); /* the left list is not focused */
+        row_text(&scr, rows - 2U, row, sizeof(row));
+        CHECK(strstr(row, "(Enter)Search") != NULL && strstr(row, "(Q)uit") == NULL);
+
+        /* Results: every section with its headings, the selected row lit. */
+        tui_search_close(&app.search);
+        v44_search(&app, "sample");
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, lay.body_y, "Searching..."));
+        CHECK(v44_feed_search(&app, k_v44_five, 0U, true));
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, lay.body_y, "Tracks") && row_has(&scr, lay.body_y, "Artist") && row_has(&scr, lay.body_y, "Duration"));
+        CHECK(row_has(&scr, lay.body_y + 1U, "Track 0") && row_has(&scr, lay.body_y + 1U, "03:20"));
+        CHECK(cols < 80U || row_has(&scr, lay.body_y + 1U, "Artist 0, Guest"));
+        CHECK(cell_at(&scr, lay.right_x + 1U, lay.body_y + 1U)->style.attr == TUI_ATTR_REVERSE);
+        if (lay.body_h >= 15U) {
+            CHECK(row_has(&scr, lay.body_y + 7U, "Artists") && row_has(&scr, lay.body_y + 7U, "Genre"));
+            CHECK(row_has(&scr, lay.body_y + 8U, "Artist 0") && row_has(&scr, lay.body_y + 8U, "rock / pop"));
+            CHECK(row_has(&scr, lay.body_y + 14U, "Albums") && row_has(&scr, lay.body_y + 14U, "Year"));
+        }
+        /* Down to the end: the last section and the "Load more" row are reachable and lit. */
+        for (y = 0U; y < 40U; ++y) {
+            v43_tap(&app, TUI_KEY_DOWN);
+        }
+        tui_render(&app, &scr, 1000U);
+        CHECK(any_row_has(&scr, "[ Load more results ]") && any_row_has(&scr, "Episodes"));
+        CHECK(app.search.selected == tui_search_rows(&app.search) - 1U);
+        {
+            bool lit = false;
+
+            for (y = lay.body_y; y < lay.body_y + lay.body_h; ++y) {
+                if (row_has(&scr, y, "[ Load more results ]")) {
+                    lit = (cell_at(&scr, lay.right_x + 1U, y)->style.attr == TUI_ATTR_REVERSE);
+                }
+            }
+            CHECK(lit);
+        }
+        /* Up to the top again: the heading of the first section is back. */
+        for (y = 0U; y < 40U; ++y) {
+            v43_tap(&app, TUI_KEY_UP);
+        }
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, lay.body_y, "Tracks"));
+
+        /* No results; and a failure with its hint. */
+        tui_search_close(&app.search);
+        v44_search(&app, "\xE3\x82\xB5\xE3\x83\xB3 nothing");
+        {
+            const unsigned none[TUI_SEARCH_TYPES] = {0U, 0U, 0U, 0U, 0U, 0U};
+
+            CHECK(v44_feed_search(&app, none, 0U, false));
+        }
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, lay.body_y, "No results for \"") && row_has(&scr, lay.body_y, "nothing"));
+        tui_search_close(&app.search);
+        v44_search(&app, long_query);
+        {
+            const unsigned none[TUI_SEARCH_TYPES] = {0U, 0U, 0U, 0U, 0U, 0U};
+
+            CHECK(v44_feed_search(&app, none, 0U, false));
+        }
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, lay.body_y, "No results for \"") && row_has(&scr, lay.body_y, "\xE2\x80\xA6\".")); /* the query is cut, not the end */
+        tui_search_close(&app.search);
+        v44_search(&app, "bad");
+        app.search.state = TUI_SEARCH_ERROR;
+        (void)snprintf(app.search.error, sizeof(app.search.error), "%s", "Spotify Web API rate limit exceeded (HTTP 429). Retry after 7s.");
+        app.search.inflight_id = 0U;
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, lay.body_y, "rate limit") && any_row_has(&scr, "Press Enter to retry"));
+
+        /* Hostile names never reach the grid as control characters. */
+        tui_search_close(&app.search);
+        v44_search(&app, "evil");
+        CHECK(v44_feed_search(&app, k_v44_two, 0U, false));
+        {
+            spotify_track_t *t = (spotify_track_t *)(void *)app.search.items[TUI_SR_TRACKS];
+
+            (void)snprintf(t[0].name, sizeof(t[0].name), "%s", "\x1b[31mRED\x07 track");
+        }
+        tui_render(&app, &scr, 1000U);
+        for (y = 0U; y < rows; ++y) {
+            unsigned x;
+
+            for (x = 0U; x < cols; ++x) {
+                CHECK(cell_at(&scr, x, y)->utf8[0] != '\x1b' && cell_at(&scr, x, y)->utf8[0] != '\x07');
+            }
+        }
+        tui_screen_free(&scr);
+        tui_app_free(&app);
+    }
+
+    /* ASCII mode: the footer folds its arrows, nothing but ASCII is added by the search. */
+    app_with_song(&app, 80U, 24U, true);
+    CHECK(tui_screen_init(&scr, 80U, 24U) == 0);
+    v43_ch(&app, 'f');
+    v44_type(&app, "plain");
+    tui_render(&app, &scr, 1000U);
+    row_text(&scr, 22U, row, sizeof(row));
+    CHECK(strstr(row, "(</>)Edit") != NULL);
+    tui_screen_free(&scr);
+    tui_app_free(&app);
+
+    /* The footers fit from the narrowest terminal up. */
+    CHECK(tui_display_width(tui_search_footer_text(60U)) <= 56U && tui_display_width(tui_search_footer_text(70U)) <= 66U);
+    CHECK(tui_display_width(tui_search_footer_text(120U)) <= 116U);
+}
+
+/* ---------------------------------------------------------- resizing with every state open */
+
+static void test_v44_resize_everywhere(void)
+{
+    tui_app_t app;
+    tui_screen_t scr;
+    unsigned cols;
+    unsigned rows;
+    unsigned mode;
+
+    for (mode = 0U; mode < 4U; ++mode) {
+        app_with_song(&app, 120U, 30U, false);
+        CHECK(tui_screen_init(&scr, 120U, 30U) == 0);
+        CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 30U, true));
+        if (mode == 1U || mode == 3U) { /* a search with many results, the cursor far down */
+            v44_search(&app, "resize me");
+            CHECK(v44_feed_search(&app, k_v44_five, 0U, true));
+            {
+                unsigned i;
+
+                for (i = 0U; i < 25U; ++i) {
+                    v43_tap(&app, TUI_KEY_DOWN);
+                }
+            }
+        }
+        if (mode == 2U) { /* Artists, level 3, the cursor far down in the tracks */
+            char a[SPOTIFY_ID_CAP];
+            char al[SPOTIFY_ID_CAP];
+            unsigned i;
+
+            CHECK(v43_enter_none(&app));
+            v43_id(TUI_WEB_ARTISTS, 0U, a, sizeof(a));
+            CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, a, 0U, 10U, false));
+            v43_tap(&app, TUI_KEY_DOWN);
+            CHECK(v43_enter_none(&app));
+            v43_id(TUI_WEB_ARTIST_ALBUMS, 0U, al, sizeof(al));
+            CHECK(v43_feed(&app, TUI_WEB_ALBUM_TRACKS, al, 0U, 40U, false));
+            for (i = 0U; i < 30U; ++i) {
+                v43_tap(&app, TUI_KEY_DOWN);
+            }
+        }
+        if (mode == 3U) { /* Help over the search */
+            v43_tap(&app, TUI_KEY_F1);
+            v43_tap(&app, TUI_KEY_END);
+        }
+        for (rows = 40U; rows >= 16U; rows -= 3U) {
+            for (cols = 130U; cols >= 60U; cols -= 11U) {
+                size_t line;
+
+                tui_app_resize(&app, cols, rows);
+                CHECK(tui_screen_resize(&scr, cols, rows) == 0);
+                tui_render(&app, &scr, 1000U);
+                CHECK(app.help_scroll <= tui_app_help_max_scroll(&app));
+                if (app.search.mode == TUI_SEARCH_RESULTS) {
+                    const tui_search_t *s = &app.search;
+
+                    CHECK(s->scroll_top < tui_search_line_count(s) || tui_search_line_count(s) == 0U);
+                    CHECK(v44_selected_line(s, &line) && line >= s->scroll_top && line < s->scroll_top + s->viewport);
+                    CHECK(s->scroll_top + s->viewport <= tui_search_line_count(s) || s->scroll_top == 0U);
+                }
+                {
+                    const tui_nav_t *nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+                    const tui_cursor_t *cur = &nav->cur[nav->level - 1U][TUI_FOCUS_RIGHT];
+                    const size_t rows_now = tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT);
+
+                    CHECK(rows_now == 0U || cur->selected < rows_now);
+                    CHECK(cur->scroll_top <= (rows_now > 0U ? rows_now : 1U));
+                }
+            }
+        }
+        tui_screen_free(&scr);
+        tui_app_free(&app);
+    }
+    /* Too small a terminal draws the notice only, search open or not. */
+    app_with_song(&app, 40U, 10U, false);
+    CHECK(tui_screen_init(&scr, 40U, 10U) == 0);
+    v43_ch(&app, 'f');
+    tui_render(&app, &scr, 1000U);
+    CHECK(any_row_has(&scr, "Terminal too small"));
+    tui_search_resize(&app.search, 40U, 10U);
+    CHECK(app.search.viewport == 0U);
+    tui_screen_free(&scr);
+    tui_app_free(&app);
+}
+
+/* ------------------------------------------------------------------------- the API pieces */
+
+static void test_v44_parsers(void)
+{
+    static const char k_search[] =
+        "{\"tracks\":{\"limit\":5,\"offset\":0,\"total\":2,\"next\":null,\"items\":["
+        "{\"id\":\"Tr1\",\"uri\":\"spotify:track:Tr1\",\"name\":\"One\",\"duration_ms\":1000,"
+        "\"artists\":[{\"id\":\"ArTrack\",\"name\":\"Track Artist\"}],"
+        "\"album\":{\"id\":\"Al1\",\"name\":\"Alb\",\"artists\":[{\"id\":\"ArAlbum\",\"name\":\"Album Artist\"},{\"id\":\"ArTwo\",\"name\":\"Two\"}]}},"
+        "{\"id\":\"Tr2\",\"uri\":\"spotify:track:Tr2\",\"name\":\"Two\",\"duration_ms\":1000,"
+        "\"artists\":[{\"id\":\"ArTrack\",\"name\":\"Track Artist\"}],\"album\":{\"id\":\"Al!bad\",\"name\":\"Alb\",\"artists\":[]}},"
+        "{\"id\":\"Tr3\",\"uri\":\"spotify:track:Tr3\",\"name\":\"Three\",\"duration_ms\":1000,\"artists\":[{\"id\":\"not base62!\",\"name\":\"X\"}]}"
+        "]},\"albums\":{\"limit\":5,\"offset\":0,\"total\":1,\"next\":null,\"items\":["
+        "{\"id\":\"Al2\",\"uri\":\"spotify:album:Al2\",\"name\":\"Alb2\",\"release_date\":\"2020-01-01\","
+        "\"artists\":[{\"id\":\"ArAlbum2\",\"name\":\"Who\"}]},"
+        "{\"id\":\"Al3\",\"uri\":\"spotify:album:Al3\",\"name\":\"Alb3\",\"release_date\":\"2020\",\"artists\":[]}]}}";
+    static const char k_episode[] =
+        "{\"id\":\"Ep1\",\"uri\":\"spotify:episode:Ep1\",\"name\":\"E\",\"show\":{\"id\":\"Sh1\",\"uri\":\"spotify:show:Sh1\",\"name\":\"The Show\"}}";
+    static const char k_no_show[] = "{\"id\":\"Ep1\",\"uri\":\"spotify:episode:Ep1\",\"name\":\"E\"}";
+    static const char k_bad_show[] =
+        "{\"id\":\"Ep1\",\"uri\":\"spotify:episode:Ep1\",\"show\":{\"id\":\"no good!\",\"name\":\"S\"}}";
+    spotify_search_result_t result;
+    spotify_episode_show_t show;
+    char err[SPOTIFY_ERR_CAP];
+
+    CHECK(spotify_parse_search_json(k_search, strlen(k_search), SPOTIFY_SEARCH_TRACK | SPOTIFY_SEARCH_ALBUM, 0U, 5U, &result, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(result.tracks.info.count == 3U && result.albums.info.count == 2U);
+    /* The artist of a track is the first artist of its album, so its albums list holds the album. */
+    CHECK_STR(result.tracks.items[0].album_id, "Al1");
+    CHECK_STR(result.tracks.items[0].artist_id, "ArAlbum");
+    CHECK_STR(result.tracks.items[0].artist_name, "Album Artist");
+    CHECK_STR(result.tracks.items[0].album, "Alb");
+    /* An album without a usable id loses it, and the artist falls back to the track's own. */
+    CHECK(result.tracks.items[1].album_id[0] == '\0');
+    CHECK_STR(result.tracks.items[1].artist_id, "ArTrack");
+    CHECK_STR(result.tracks.items[1].artist_name, "Track Artist");
+    /* An artist id that is not Base62 is never kept. */
+    CHECK(result.tracks.items[2].artist_id[0] == '\0' && result.tracks.items[2].artist_name[0] == '\0' && result.tracks.items[2].album_id[0] == '\0');
+    CHECK_STR(result.albums.items[0].artist_id, "ArAlbum2");
+    CHECK_STR(result.albums.items[0].artist_name, "Who");
+    CHECK(result.albums.items[1].artist_id[0] == '\0');
+    spotify_search_result_free(&result);
+
+    CHECK(spotify_parse_episode_show_json(k_episode, strlen(k_episode), &show, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK_STR(show.show_id, "Sh1");
+    CHECK_STR(show.show_name, "The Show");
+    CHECK(spotify_parse_episode_show_json(k_no_show, strlen(k_no_show), &show, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(show.show_id[0] == '\0' && strstr(err, "without a usable show") != NULL);
+    CHECK(spotify_parse_episode_show_json(k_bad_show, strlen(k_bad_show), &show, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_episode_show_json("{broken", 7U, &show, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_episode_show_json("[]", 2U, &show, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(spotify_parse_episode_show_json(k_episode, strlen(k_episode), NULL, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+}
+
+/* -------------------------------------------------------------------------- the worker */
+
+static void test_v44_web_worker(void)
+{
+    static const char k_search[] =
+        "{\"tracks\":{\"limit\":5,\"offset\":0,\"total\":1,\"next\":null,\"items\":["
+        "{\"id\":\"Tr1\",\"uri\":\"spotify:track:Tr1\",\"name\":\"T\",\"duration_ms\":1000,"
+        "\"artists\":[{\"id\":\"Ar1\",\"name\":\"A\"}],\"album\":{\"id\":\"Al1\",\"name\":\"Alb\"}}]}}";
+    static const char k_episode[] =
+        "{\"id\":\"Ep1\",\"uri\":\"spotify:episode:Ep1\",\"name\":\"E\",\"show\":{\"id\":\"Sh1\",\"uri\":\"spotify:show:Sh1\",\"name\":\"The Show\"}}";
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    hs_srv_t srv;
+    spotify_config_t cfg;
+    spotify_credentials_t creds;
+    tui_web_t worker;
+    tui_web_result_t res;
+    tui_web_request_t req;
+    char err[SPOTIFY_ERR_CAP];
+    char dir[512];
+    char file[512];
+    char url[64];
+    const spotify_page_info_t *info = NULL;
+    const void *items = NULL;
+
+    CHECK(platform_net_init() == 0);
+    CHECK(http_client_global_init() == 0);
+    memset(&srv, 0, sizeof(srv));
+    /* The query is percent-encoded as one value: "&type=x" inside it cannot become a parameter. */
+    srv.routes[0] = (hs_route_t){"/v1/search?q=a%20b%26type%3Dx%26limit%3D1000&type=", 200, k_search, "", 0U, 0};
+    srv.routes[1] = (hs_route_t){"/v1/episodes/Ep1", 200, k_episode, "", 0U, 0};
+    srv.route_count = 2U;
+    CHECK(hs_start(&srv));
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)srv.port);
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    set_env_var("SPOTIC_WEB_API_URL", url);
+    make_path(dir, sizeof(dir), root, "tui-web-search");
+    make_path(file, sizeof(file), dir, "web_auth.json");
+    (void)platform_remove_file(file);
+    CHECK(spotify_config_init(&cfg, dir, 8000U, err, sizeof(err)) == SPOTIFY_OK && cfg.allow_loopback_http);
+    fill_credentials(&creds);
+    (void)snprintf(creds.access_token, sizeof(creds.access_token), "%s", "AT-TEST");
+    creds.expires_at = (int64_t)time(NULL) + 3600;
+    CHECK(spotify_credentials_save(&cfg, &creds, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(tui_web_start(&worker, &cfg) == 0);
+
+    /* A query without a terminator is refused before it is queued. */
+    req = v43_request(TUI_WEB_SEARCH, 1U, "");
+    memset(req.query, 'a', sizeof(req.query));
+    CHECK(tui_web_post(&worker, &req) == -1);
+
+    req = v43_request(TUI_WEB_SEARCH, 2U, "");
+    (void)snprintf(req.query, sizeof(req.query), "%s", "a b&type=x&limit=1000");
+    CHECK(tui_web_post(&worker, &req) == 0);
+    CHECK(v43_wait_result(&worker, &res, 8000U));
+    CHECK(res.request_id == 2U && res.kind == TUI_WEB_SEARCH && res.status == SPOTIFY_OK);
+    CHECK(res.page.search.tracks.info.count == 1U && res.page.search.limit == SPOTIFY_SEARCH_DEFAULT_LIMIT && res.page.search.offset == 0U);
+    CHECK_STR(res.page.search.tracks.items[0].album_id, "Al1");
+    CHECK(!tui_web_result_page(&res, &info, &items)); /* a search is six lists, not one */
+    tui_web_result_free(&res);
+    tui_web_result_free(&res); /* idempotent */
+    CHECK(hs_hits(&srv, 0U) == 1);
+
+    /* A query the API refuses never leaves the machine. */
+    req = v43_request(TUI_WEB_SEARCH, 3U, "");
+    (void)snprintf(req.query, sizeof(req.query), "%s", "bad\x01query");
+    CHECK(tui_web_post(&worker, &req) == 0);
+    CHECK(v43_wait_result(&worker, &res, 8000U));
+    CHECK(res.request_id == 3U && res.status == SPOTIFY_ERR_USAGE && strstr(res.error, "invalid search query") != NULL);
+    tui_web_result_free(&res);
+    req = v43_request(TUI_WEB_SEARCH, 4U, "");
+    (void)snprintf(req.query, sizeof(req.query), "%s", "   ");
+    CHECK(tui_web_post(&worker, &req) == 0 && v43_wait_result(&worker, &res, 8000U) && res.status == SPOTIFY_ERR_USAGE);
+    tui_web_result_free(&res);
+    CHECK(hs_hits(&srv, 0U) == 1);
+
+    /* The show of an episode. */
+    req = v43_request(TUI_WEB_EPISODE_SHOW, 5U, "Ep1");
+    CHECK(tui_web_post(&worker, &req) == 0);
+    CHECK(v43_wait_result(&worker, &res, 8000U));
+    CHECK(res.request_id == 5U && res.kind == TUI_WEB_EPISODE_SHOW && res.status == SPOTIFY_OK);
+    CHECK_STR(res.page.episode_show.show_id, "Sh1");
+    CHECK_STR(res.page.episode_show.show_name, "The Show");
+    tui_web_result_free(&res);
+    req = v43_request(TUI_WEB_EPISODE_SHOW, 6U, "not an id!");
+    CHECK(tui_web_post(&worker, &req) == 0 && v43_wait_result(&worker, &res, 8000U));
+    CHECK(res.request_id == 6U && res.status == SPOTIFY_ERR_USAGE);
+    tui_web_result_free(&res);
+    CHECK(hs_hits(&srv, 1U) == 1);
+
+    tui_web_stop(&worker);
+    (void)platform_remove_dir_recursive(dir);
+    hs_stop(&srv);
+    set_env_var("SPOTIC_WEB_API_URL", NULL);
+    http_client_global_cleanup();
+    platform_net_cleanup();
+}
+
+static void run_iteration_4_4_tests(void)
+{
+    test_v44_editing();
+    test_v44_typing_keys();
+    test_v44_results_navigation();
+    test_v44_enter_actions();
+    test_v44_open_results();
+    test_v44_errors();
+    test_v44_toast_dismissed_by_a_key();
+    test_v44_render();
+    test_v44_resize_everywhere();
+    test_v44_parsers();
+    test_v44_web_worker();
+}
+
 int main(int argc, char **argv)
 {
     const int child_rc = child_main(argc, argv);
@@ -8039,6 +9394,7 @@ int main(int argc, char **argv)
     run_iteration_4_1_tests();
     run_iteration_4_2_tests();
     run_iteration_4_3_tests();
+    run_iteration_4_4_tests();
     test_uri_valid();
     test_uri_invalid();
     test_uri_length_limits();

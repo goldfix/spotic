@@ -30,14 +30,19 @@ size_t tui_web_item_size(tui_web_kind_t kind)
         return sizeof(spotify_show_t);
     case TUI_WEB_SHOW_EPISODES:
         return sizeof(spotify_episode_t);
+    case TUI_WEB_SEARCH:
+    case TUI_WEB_EPISODE_SHOW:
     case TUI_WEB_KIND_COUNT:
     default:
-        return 0U;
+        return 0U; /* not a list: nothing to cache */
     }
 }
 
 uint32_t tui_web_page_limit(tui_web_kind_t kind)
 {
+    if (kind == TUI_WEB_SEARCH) {
+        return SPOTIFY_SEARCH_DEFAULT_LIMIT;
+    }
     return (kind == TUI_WEB_ARTIST_ALBUMS) ? SPOTIFY_ARTIST_ALBUMS_MAX_LIMIT : SPOTIFY_MAX_LIMIT;
 }
 
@@ -75,6 +80,8 @@ bool tui_web_result_page(const tui_web_result_t *res, const spotify_page_info_t 
         *info = &res->page.episodes.info;
         *items = res->page.episodes.items;
         return true;
+    case TUI_WEB_SEARCH:
+    case TUI_WEB_EPISODE_SHOW:
     case TUI_WEB_KIND_COUNT:
     default:
         return false;
@@ -108,6 +115,10 @@ void tui_web_result_free(tui_web_result_t *res)
     case TUI_WEB_SHOW_EPISODES:
         spotify_episode_page_free(&res->page.episodes);
         break;
+    case TUI_WEB_SEARCH:
+        spotify_search_result_free(&res->page.search);
+        break;
+    case TUI_WEB_EPISODE_SHOW:
     case TUI_WEB_KIND_COUNT:
     default:
         break;
@@ -164,6 +175,15 @@ static void tui_web_execute(tui_web_t *w, spotify_credentials_t *creds, const tu
     case TUI_WEB_SHOW_EPISODES:
         status = spotify_api_get_show_episodes(&w->config, creds, req->id, limit, req->offset, &res->page.episodes,
                                                res->error, sizeof(res->error));
+        break;
+    case TUI_WEB_SEARCH:
+        /* spotify_api_search() validates the query and percent-encodes it: it can never add a parameter. */
+        status = spotify_api_search(&w->config, creds, req->query, SPOTIFY_SEARCH_ALL_TYPES, limit, req->offset,
+                                    &res->page.search, res->error, sizeof(res->error));
+        break;
+    case TUI_WEB_EPISODE_SHOW:
+        status = spotify_api_get_episode_show(&w->config, creds, req->id, &res->page.episode_show, res->error,
+                                              sizeof(res->error));
         break;
     case TUI_WEB_KIND_COUNT:
     default:
@@ -307,7 +327,8 @@ int tui_web_post(tui_web_t *w, const tui_web_request_t *req)
     int rc = -1;
 
     if (!w->started || (unsigned)req->kind >= (unsigned)TUI_WEB_KIND_COUNT ||
-        memchr(req->id, '\0', sizeof(req->id)) == NULL || memchr(req->after, '\0', sizeof(req->after)) == NULL) {
+        memchr(req->id, '\0', sizeof(req->id)) == NULL || memchr(req->after, '\0', sizeof(req->after)) == NULL ||
+        memchr(req->query, '\0', sizeof(req->query)) == NULL) {
         return -1;
     }
     platform_mutex_lock(&w->mutex);

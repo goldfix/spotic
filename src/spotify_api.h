@@ -79,6 +79,8 @@ typedef struct {
     char release_date[SPOTIFY_DATE_CAP];
     char album_type[SPOTIFY_TYPE_CAP];  /**< "album", "single", "compilation". */
     uint32_t total_tracks;
+    char artist_id[SPOTIFY_ID_CAP];     /**< Id of the first artist (empty when absent or not Base62). */
+    char artist_name[SPOTIFY_NAME_CAP]; /**< Name of that artist. */
 } spotify_album_t;
 
 typedef struct {
@@ -117,6 +119,9 @@ typedef struct {
     uint32_t track_number;
     uint32_t disc_number;
     bool is_explicit;
+    char album_id[SPOTIFY_ID_CAP];      /**< Album id (empty when the JSON has no usable album, e.g. the tracks of an album). */
+    char artist_id[SPOTIFY_ID_CAP];     /**< First artist of the album, else of the track (empty when not Base62). */
+    char artist_name[SPOTIFY_NAME_CAP]; /**< Name of that artist. */
 } spotify_track_t;
 
 typedef struct {
@@ -138,6 +143,12 @@ typedef struct {
     uint32_t duration_ms;
     bool is_local;
 } spotify_playlist_item_t;
+
+/** The show an episode belongs to (`GET /v1/episodes/{id}`). */
+typedef struct {
+    char show_id[SPOTIFY_ID_CAP];
+    char show_name[SPOTIFY_NAME_CAP];
+} spotify_episode_show_t;
 
 /** One page per entity type: pagination info plus a heap array of `info.count` items. */
 typedef struct { spotify_page_info_t info; spotify_album_t *items; } spotify_album_page_t;
@@ -242,6 +253,14 @@ spotify_status_t spotify_parse_show_episodes_json(const char *json, size_t len, 
 spotify_status_t spotify_parse_search_json(const char *json, size_t len, uint32_t types, uint32_t req_offset,
                                            uint32_t req_limit, spotify_search_result_t *out, char *err,
                                            size_t err_cap);
+
+/**
+ * Parses a `GET /v1/episodes/{id}` body for the show it belongs to. Search results carry no show, so this
+ * is how the TUI finds the podcast of an episode. Fails (PROTOCOL) when the episode id, the show or its id
+ * is missing or not Base62.
+ */
+spotify_status_t spotify_parse_episode_show_json(const char *json, size_t len, spotify_episode_show_t *out, char *err,
+                                                 size_t err_cap);
 /**@}*/
 
 /**
@@ -295,6 +314,10 @@ spotify_status_t spotify_api_get_show_episodes(const spotify_config_t *cfg, spot
 spotify_status_t spotify_api_search(const spotify_config_t *cfg, spotify_credentials_t *creds, const char *query,
                                     uint32_t types, uint32_t limit, uint32_t offset, spotify_search_result_t *out,
                                     char *err, size_t err_cap);
+/** `GET /v1/episodes/{id}`: the show of `episode` (id or URI). `market` is not sent, as for the search. */
+spotify_status_t spotify_api_get_episode_show(const spotify_config_t *cfg, spotify_credentials_t *creds,
+                                              const char *episode, spotify_episode_show_t *out, char *err,
+                                              size_t err_cap);
 /**@}*/
 
 #endif /* SPOTIC_SPOTIFY_API_H */

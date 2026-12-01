@@ -74,8 +74,18 @@ state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
 - `spotic` keeps one Web API thread: slow answers never freeze the screen or the playback keys, an HTTP 429 shows its
   `Retry-After` and is not retried before it has passed, and quitting does not wait for a request in flight.
 
-Not yet implemented (roadmap): search inside the TUI (4.4), web URL parsing, a response cache on disk,
-artist biography, `seek`/`volume`, queue handling and library changes (save, follow).
+**Iteration 4.4 - search inside the TUI (closes Iteration 4)**
+
+- `F` or `/` opens a `Search:` box on top of whatever section is open. Enter sends the query (tracks, artists, albums,
+  playlists, podcasts and episodes, five of each) and lists the results grouped by type; `[ Load more results ]` asks
+  for the next page. `Enter` on a result opens it in its place of the library (a track or an album: its album under
+  its artist; an artist: its albums; a playlist; a podcast; an episode: its podcast, with the cursor on the episode),
+  and a second `Enter` plays it. See [Terminal UI](#terminal-ui).
+- The UI is now complete: the rest of the keys, the Help popup, messages that disappear with the next key press, and a
+  clean exit were checked together (Iteration 4 is closed).
+
+Not yet implemented (roadmap): web URL parsing, a response cache on disk, artist biography, `seek`/`volume`, queue
+handling and library changes (save, follow).
 
 ## Quick start
 
@@ -93,7 +103,8 @@ spotic soloist-stop
 
 Or keep Soloist tied to a terminal: `spotic run` (Ctrl+C stops Soloist and `spotic`).
 
-Or open the interactive UI: `spotic` (needs `auth-login` once; it starts and stops Soloist by itself).
+Or open the interactive UI: `spotic` (needs `auth-login` once; it starts and stops Soloist by itself). Inside it,
+`F` searches the catalog and `H` lists every key.
 
 Browse your library and play what you find (needs your own Spotify application, see
 [Spotify Web API commands](#spotify-web-api-commands-auth--and-library-browsing)):
@@ -447,14 +458,16 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 | `S` | Shuffle on / off |
 | `T` | Repeat: off, then context, then track, then off again |
 | `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel) |
-| `F` or `/` | Search section (not available yet) |
+| `F` or `/` | Open the search box (see below); from the results, go back to the box with the same text |
 | `Tab` | Move the focus between the two panels |
 | `Up` `Down` | Move the cursor of the focused panel by one row (nothing is played or fetched, except the next page near the end of what is loaded) |
 | `PgUp` `PgDn` | Move it by one visible page |
 | `Enter` | Open the next level, play (`Play all`, a track, an episode, a radio), or retry a list that failed |
 | `H` or `F1` | Open or close the Help popup (it scrolls with `Up` `Down` `PgUp` `PgDn`; while it is open nothing else reacts) |
-| `Esc` | Close Help; go back one level; at level 1 it does nothing (it never quits) |
-| `Q` or `Ctrl+C` | Quit |
+| `Esc` | Close Help; close the search; go back one level; at level 1 it does nothing (it never quits) |
+| `Q` or `Ctrl+C` | Quit (while you type in the search box only `Ctrl+C` quits: `Q` is a letter there) |
+
+Any key (a resize excepted) also dismisses the message shown in the third header row.
 
 What the panels show (every text is English):
 
@@ -470,7 +483,22 @@ level 2, the right panel starts with a `Play all` row that is selected first: `E
 playlist even before its list has loaded. A playlist of somebody else does not list its tracks (Spotify Development
 Mode): the panel says so and `Play all` still plays it. `Enter` on a track plays that track only (Soloist cannot start
 inside a context). When a request fails the panel shows Spotify's message and `Enter` retries; with an HTTP 429 the retry
-is refused locally until `Retry-After` has passed. The search section (`F`, `/`) arrives with Iteration 4.4.
+is refused locally until `Retry-After` has passed.
+
+**Search.** The search is not a section: it sits on top of the one that is open (the left panel stays as it was, the
+section's name is not highlighted) and `Esc` closes it, giving the focus back to the left panel.
+
+| Where | Keys |
+| :--- | :--- |
+| In the `Search:` box | Every printable key is text (letters, digits, accents, CJK, emoji, `Space`; up to 200 bytes), so `Q`, `S`, `T`, `H`, `A`, `P`, `C`, `R`, `F` and `/` are shortcuts no more. `Left` `Right` `Home` `End` `Delete` `Backspace` edit (always whole characters). `Enter` searches, `Esc` closes, `F1` opens Help, `Ctrl+C` quits. The footer says so. A blank query is refused. |
+| On the results | `Up` `Down` `PgUp` `PgDn` select a result (headings are never selected). `Enter` opens it in the library: track or album -> Artists, level 3 (`<artist> / <album> / Tracks`, the cursor on the track or on `Play all`); artist -> Artists, level 2; playlist -> Playlists, level 2; podcast -> Podcasts, level 2; episode -> Podcasts, level 2 of its show, found with one more request (the results do not say), with the cursor on the episode. Then `Enter` plays what is under the cursor, as everywhere. `F` or `/` returns to the box. `A` `P` `C` `R` close the search and choose a section. `Space`, `Left` `Right`, `S`, `T`, `H`, `F1` and `Q` work as usual. |
+
+The results are grouped as Tracks (title, artist, duration), Artists (genres), Albums (artist, year), Playlists (owner,
+`[play only]`), Podcasts (description) and Episodes (release date, duration). Only five results of each type are asked
+for; `[ Load more results ]` (the last row) asks for the next five of every type, up to the offset 1000 Spotify allows. An
+entity opened from the results does not have to be in your library: nothing is highlighted on the left then, `Esc` goes up
+one level at a time as usual, and the highlight appears if the list shows it later. A track that is not on the first
+pages of its album (more than 300 tracks away) leaves the cursor on `Play all`.
 
 Before the screen opens, `spotic` checks, in this order, and stops with a message and an exit code if
 anything is wrong (the terminal is not touched): the Soloist binary (exit `2` missing, `4` expired, `3`
@@ -661,7 +689,7 @@ library endpoints of the 2026 contract on loopback, driven by `SPOTIC_ACCOUNTS_U
 `SPOTIC_WEB_API_URL`. Its *quirks* (`expired_token_once`, `refresh_no_rotate`, `refresh_revoked`,
 `always_401`, `rate_limited_429`, `playlist_forbidden_403`, `broken_next_url`, `playlist_null_and_mixed`,
 `redirect_302`, `oversized_body`, `malformed_json`, `hostile_ansi_names`, `hang`, `server_error_500`,
-`empty`, `search_nulls`, `search_omits_sections`) each back a test of one rule; `/v1/search` enforces
+`empty`, `search_nulls`, `search_omits_sections`, `episode_without_show`) each back a test of one rule; `/v1/search` enforces
 the 2026 limits (at most 10 results per type, offset up to 1000) so an over-limit request fails the test. TLS certificate verification cannot be exercised offline (the
 allow-list forbids HTTPS to loopback): it was checked once against the real Spotify endpoints.
 
@@ -725,6 +753,8 @@ src/
   tui_web.h/.c        the TUI's Web API worker thread (the only one that calls the Web API once the UI is open)
   tui_views.h/.c      in-memory cache of the lists and the navigation state machine of the four sections
   tui_panels.h/.c     draws the two panels of the current section (tables, status texts, markers)
+  tui_search.h/.c     the search: text box editing (UTF-8), the flat list of results, what Enter does on each type
+  tui_search_panel.h/.c  draws the `Search:` box and the results
   tui_render.h/.c     draws the TUI skeleton (menu, Now Playing line, footer, Help popup)
   tui_app.h/.c        TUI key map and state, Help text, main loop
   tui_preflight.h/.c  checks run before the terminal is taken over

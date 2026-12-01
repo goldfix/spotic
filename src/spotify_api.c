@@ -96,6 +96,20 @@ static bool spotify_json_bool(const cJSON *object, const char *key)
 
 typedef bool (*spotify_item_fn)(const cJSON *element, void *out_item);
 
+/** Id and name of the first element of "artists"; both stay empty when it is absent or has no usable id. */
+static void spotify_first_artist(const cJSON *object, char *id, char *name, size_t name_cap)
+{
+    const cJSON *array = spotify_json_array(object, "artists");
+    const cJSON *first = (array != NULL) ? cJSON_GetArrayItem(array, 0) : NULL;
+    char uri[SPOTIFY_URI_CAP];
+
+    id[0] = '\0';
+    name[0] = '\0';
+    if (cJSON_IsObject(first) && spotify_item_identity(first, "artist", id, uri)) {
+        (void)spotify_json_copy_string(first, "name", name, name_cap);
+    }
+}
+
 static bool spotify_fill_album(const cJSON *json, spotify_album_t *album)
 {
     if (!cJSON_IsObject(json) || !spotify_item_identity(json, "album", album->id, album->uri)) {
@@ -106,6 +120,7 @@ static bool spotify_fill_album(const cJSON *json, spotify_album_t *album)
     (void)spotify_json_copy_string(json, "release_date", album->release_date, sizeof(album->release_date));
     (void)spotify_json_copy_string(json, "album_type", album->album_type, sizeof(album->album_type));
     (void)spotify_json_get_u32(json, "total_tracks", &album->total_tracks);
+    spotify_first_artist(json, album->artist_id, album->artist_name, sizeof(album->artist_name));
     return true;
 }
 
@@ -186,6 +201,8 @@ static bool spotify_item_show(const cJSON *element, void *out)
 static bool spotify_item_track(const cJSON *element, void *out)
 {
     spotify_track_t *track = (spotify_track_t *)out;
+    const cJSON *album;
+    char uri[SPOTIFY_URI_CAP];
 
     if (!cJSON_IsObject(element) || !spotify_item_identity(element, "track", track->id, track->uri)) {
         return false;
@@ -193,8 +210,14 @@ static bool spotify_item_track(const cJSON *element, void *out)
     (void)spotify_json_copy_string(element, "name", track->name, sizeof(track->name));
     spotify_join_names(element, "artists", false, track->artists, sizeof(track->artists));
     /* Search results carry the whole album object; the tracks of an album do not. */
-    (void)spotify_json_copy_string(spotify_json_object(element, "album"), "name", track->album,
-                                   sizeof(track->album));
+    album = spotify_json_object(element, "album");
+    (void)spotify_json_copy_string(album, "name", track->album, sizeof(track->album));
+    (void)spotify_item_identity(album, "album", track->album_id, uri); /* empty without a usable album */
+    /* The artist whose albums list holds this album: the album's first artist, else the track's own. */
+    spotify_first_artist(album, track->artist_id, track->artist_name, sizeof(track->artist_name));
+    if (track->artist_id[0] == '\0') {
+        spotify_first_artist(element, track->artist_id, track->artist_name, sizeof(track->artist_name));
+    }
     (void)spotify_json_get_u32(element, "duration_ms", &track->duration_ms);
     (void)spotify_json_get_u32(element, "track_number", &track->track_number);
     (void)spotify_json_get_u32(element, "disc_number", &track->disc_number);
@@ -707,6 +730,35 @@ cleanup:
     return status;
 }
 
+spotify_status_t spotify_parse_episode_show_json(const char *json, size_t len, spotify_episode_show_t *out, char *err,
+                                                 size_t err_cap)
+{
+    cJSON *root;
+    const cJSON *show;
+    char episode_id[SPOTIFY_ID_CAP];
+    char uri[SPOTIFY_URI_CAP];
+    spotify_status_t status = SPOTIFY_ERR_PROTOCOL;
+
+    if (out == NULL) {
+        return SPOTIFY_ERR_USAGE;
+    }
+    memset(out, 0, sizeof(*out));
+    root = spotify_json_parse(json, len);
+    show = spotify_json_object(root, "show");
+    if (!cJSON_IsObject(root) || !spotify_item_identity(root, "episode", episode_id, uri) ||
+        !cJSON_IsObject(show) || !spotify_item_identity(show, "show", out->show_id, uri)) {
+        spotify_set_error(err, err_cap, "Spotify returned an episode without a usable show");
+        memset(out, 0, sizeof(*out));
+        goto cleanup;
+    }
+    (void)spotify_json_copy_string(show, "name", out->show_name, sizeof(out->show_name));
+    status = SPOTIFY_OK;
+
+cleanup:
+    cJSON_Delete(root);
+    return status;
+}
+
 bool spotify_parse_api_error(const char *json, size_t len, char *err_buf, size_t err_cap)
 {
     cJSON *root;
@@ -1149,6 +1201,30 @@ spotify_status_t spotify_api_search(const spotify_config_t *cfg, spotify_credent
     status = spotify_api_get(cfg, creds, path, &resp, NULL, err, err_cap);
     if (status == SPOTIFY_OK) {
         status = spotify_parse_search_json(resp.body, resp.body_len, types, offset, limit, out, err, err_cap);
+        http_response_free(&resp);
+    }
+    return status;
+}
+
+spotify_status_t spotify_api_get_episode_show(const spotify_config_t *cfg, spotify_credentials_t *creds,
+                                              const char *episode, spotify_episode_show_t *out, char *err,
+                                              size_t err_cap)
+{
+    http_response_t resp;
+    char path[96];
+    char id[SPOTIFY_ID_CAP];
+    spotify_status_t status;
+
+    SPOTIFY_FETCH_PROLOGUE(out);
+    status = spotify_api_entity(episode, "episode", id, err, err_cap);
+    if (status != SPOTIFY_OK) {
+        return status;
+    }
+    (void)snprintf(path, sizeof(path), "/v1/episodes/%s", id);
+    memset(&resp, 0, sizeof(resp));
+    status = spotify_api_get(cfg, creds, path, &resp, NULL, err, err_cap);
+    if (status == SPOTIFY_OK) {
+        status = spotify_parse_episode_show_json(resp.body, resp.body_len, out, err, err_cap);
         http_response_free(&resp);
     }
     return status;

@@ -194,7 +194,6 @@ static tui_nav_t *tui_nav_mut(tui_views_t *v, tui_section_t section)
         return &v->nav[2];
     case TUI_SECTION_RADIO:
         return &v->nav[3];
-    case TUI_SECTION_FIND:
     default:
         return NULL;
     }
@@ -214,7 +213,6 @@ static tui_web_kind_t tui_root_kind(tui_section_t section)
         return TUI_WEB_SHOWS;
     case TUI_SECTION_ARTISTS:
     case TUI_SECTION_RADIO:
-    case TUI_SECTION_FIND:
     default:
         return TUI_WEB_ARTISTS;
     }
@@ -276,7 +274,6 @@ bool tui_views_panel(const tui_views_t *v, tui_section_t section, tui_focus_t pa
             tui_panel_set(out, TUI_WEB_SHOW_EPISODES, nav->open_id[0], "Episodes");
         }
         break;
-    case TUI_SECTION_FIND:
     default:
         out->valid = false;
         return false;
@@ -305,7 +302,6 @@ void tui_views_title(const tui_views_t *v, tui_section_t section, char *out, siz
     }
     out[0] = '\0';
     if (nav == NULL) {
-        (void)snprintf(out, cap, "%s", "Search:");
         return;
     }
     switch (section) {
@@ -339,9 +335,7 @@ void tui_views_title(const tui_views_t *v, tui_section_t section, char *out, siz
             (void)snprintf(out, cap, "%s", "Radio Artists");
         }
         break;
-    case TUI_SECTION_FIND:
     default:
-        (void)snprintf(out, cap, "%s", "Search:");
         break;
     }
 }
@@ -538,6 +532,8 @@ static void tui_pump_panel(tui_views_t *v, tui_section_t section, tui_focus_t pa
     sel_item = (cur->selected > first) ? cur->selected - first : 0U;
     if (sel_item + TUI_PRELOAD_MARGIN >= ds->count) {
         need = true;
+    } else if (panel == TUI_FOCUS_RIGHT && nav->want_id[0] != '\0' && ds->count < TUI_WANT_MAX_ITEMS) {
+        need = true; /* the item the user came for may be on a later page */
     } else if (tui_geometry(v, &desc, panel, &g) && g.lines > 0U) {
         size_t j;
         unsigned used = 0U;
@@ -556,6 +552,20 @@ static void tui_pump(tui_views_t *v, tui_section_t section)
 {
     tui_pump_panel(v, section, TUI_FOCUS_LEFT);
     tui_pump_panel(v, section, TUI_FOCUS_RIGHT);
+}
+
+uint64_t tui_views_new_request_id(tui_views_t *v)
+{
+    return ++v->next_request_id;
+}
+
+bool tui_views_push_request(tui_views_t *v, const tui_web_request_t *req)
+{
+    if (v->outbox_count >= TUI_VIEWS_OUTBOX_CAP) {
+        return false;
+    }
+    v->outbox[v->outbox_count++] = *req;
+    return true;
 }
 
 bool tui_views_take_request(tui_views_t *v, tui_web_request_t *out)
@@ -583,6 +593,118 @@ void tui_views_request_failed(tui_views_t *v, const tui_web_request_t *req)
         (void)snprintf(ds->error, sizeof(ds->error), "%s", "The Web API worker is busy.");
     } else {
         tui_set_notice(v, "The Web API worker is busy.");
+    }
+}
+
+static const tui_section_t k_library_sections[3] = {TUI_SECTION_ARTISTS, TUI_SECTION_PLAYLISTS, TUI_SECTION_PODCASTS};
+
+/** The id of an element of a list of `kind` (NULL for the playlist items, which are not looked up by id). */
+static const char *tui_item_id(tui_web_kind_t kind, const void *item)
+{
+    switch (kind) {
+    case TUI_WEB_ARTISTS:
+        return ((const spotify_artist_t *)item)->id;
+    case TUI_WEB_ARTIST_ALBUMS:
+        return ((const spotify_album_t *)item)->id;
+    case TUI_WEB_ALBUM_TRACKS:
+        return ((const spotify_track_t *)item)->id;
+    case TUI_WEB_PLAYLISTS:
+        return ((const spotify_playlist_t *)item)->id;
+    case TUI_WEB_SHOWS:
+        return ((const spotify_show_t *)item)->id;
+    case TUI_WEB_SHOW_EPISODES:
+        return ((const spotify_episode_t *)item)->id;
+    case TUI_WEB_PLAYLIST_ITEMS:
+    case TUI_WEB_SEARCH:
+    case TUI_WEB_EPISODE_SHOW:
+    case TUI_WEB_KIND_COUNT:
+    default:
+        return NULL;
+    }
+}
+
+/** Index of the element of `ds` whose id is `id`, or TUI_IDX_NONE. */
+static size_t tui_find_id(const tui_dataset_t *ds, const char *id)
+{
+    const size_t elem = (ds != NULL) ? tui_web_item_size(ds->kind) : 0U;
+    size_t i;
+
+    if (ds == NULL || id[0] == '\0' || elem == 0U) {
+        return TUI_IDX_NONE;
+    }
+    for (i = 0U; i < ds->count; ++i) {
+        const char *other = tui_item_id(ds->kind, ds->items + i * elem);
+
+        if (other != NULL && strcmp(other, id) == 0) {
+            return i;
+        }
+    }
+    return TUI_IDX_NONE;
+}
+
+/** An opened entity that was not in its list when it was opened is highlighted as soon as the list has it. */
+static void tui_resolve_open(tui_views_t *v)
+{
+    size_t k;
+
+    for (k = 0U; k < 3U; ++k) {
+        tui_nav_t *nav = tui_nav_mut(v, k_library_sections[k]);
+
+        if (nav->level >= 2U && nav->open_idx[0] == TUI_IDX_NONE) {
+            const size_t idx = tui_find_id(tui_cache_peek(&v->cache, tui_root_kind(k_library_sections[k]), ""), nav->open_id[0]);
+
+            if (idx != TUI_IDX_NONE) {
+                nav->open_idx[0] = idx;
+                nav->cur[1][TUI_FOCUS_LEFT].selected = idx;
+            }
+        }
+        if (k == 0U && nav->level == 3U && nav->open_idx[1] == TUI_IDX_NONE) {
+            const size_t idx =
+                tui_find_id(tui_cache_peek(&v->cache, TUI_WEB_ARTIST_ALBUMS, nav->open_id[0]), nav->open_id[1]);
+
+            if (idx != TUI_IDX_NONE) {
+                nav->open_idx[1] = idx;
+                nav->cur[2][TUI_FOCUS_LEFT].selected = idx;
+                nav->cur[1][TUI_FOCUS_RIGHT].selected = idx + 1U;
+            }
+        }
+        tui_fix_scroll(v, k_library_sections[k], TUI_FOCUS_LEFT);
+    }
+}
+
+/** Puts the right cursor on the wanted track or episode as soon as its list holds it; gives up when it cannot. */
+static void tui_apply_want(tui_views_t *v)
+{
+    size_t k;
+
+    for (k = 0U; k < 3U; ++k) {
+        const tui_section_t section = k_library_sections[k];
+        tui_nav_t *nav = tui_nav_mut(v, section);
+        tui_panel_desc_t desc;
+        const tui_dataset_t *ds;
+        size_t idx;
+
+        if (nav->want_id[0] == '\0') {
+            continue;
+        }
+        if (nav->level < 2U || !tui_views_panel(v, section, TUI_FOCUS_RIGHT, &desc) ||
+            (desc.kind != TUI_WEB_ALBUM_TRACKS && desc.kind != TUI_WEB_SHOW_EPISODES)) {
+            nav->want_id[0] = '\0';
+            continue;
+        }
+        ds = tui_cache_peek(&v->cache, desc.kind, desc.id);
+        if (ds == NULL) {
+            continue;
+        }
+        idx = tui_find_id(ds, nav->want_id);
+        if (idx != TUI_IDX_NONE) {
+            nav->cur[nav->level - 1U][TUI_FOCUS_RIGHT].selected = idx + (desc.play_all ? 1U : 0U);
+            nav->want_id[0] = '\0';
+            tui_fix_scroll(v, section, TUI_FOCUS_RIGHT);
+        } else if (ds->state == TUI_DS_ERROR ||
+                   (ds->state == TUI_DS_READY && (!ds->has_next || ds->count >= TUI_WANT_MAX_ITEMS))) {
+            nav->want_id[0] = '\0';
+        }
     }
 }
 
@@ -630,6 +752,8 @@ bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web
         }
         return true;
     }
+    tui_resolve_open(v);
+    tui_apply_want(v);
     tui_fix_scroll(v, section, TUI_FOCUS_LEFT);
     tui_fix_scroll(v, section, TUI_FOCUS_RIGHT);
     tui_pump(v, section);
@@ -657,6 +781,8 @@ void tui_views_init(tui_views_t *v, unsigned cols, unsigned rows, uint64_t now_m
     v->rows = rows;
     for (i = 0U; i < 4U; ++i) {
         v->nav[i].level = 1U;
+        v->nav[i].open_idx[0] = TUI_IDX_NONE;
+        v->nav[i].open_idx[1] = TUI_IDX_NONE;
     }
     (void)tui_ensure(v, TUI_WEB_ARTISTS, "", now_ms); /* the default section */
 }
@@ -684,6 +810,7 @@ bool tui_views_select_section(tui_views_t *v, tui_section_t section, uint64_t no
         return true;
     }
     nav->level = 1U;
+    nav->want_id[0] = '\0';
     (void)tui_ensure(v, tui_root_kind(section), "", now_ms);
     tui_fix_scroll(v, section, TUI_FOCUS_LEFT);
     tui_fix_scroll(v, section, TUI_FOCUS_RIGHT);
@@ -709,6 +836,9 @@ bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tu
     ds = tui_cache_peek(&v->cache, desc.kind, desc.id);
     cur = &nav->cur[nav->level - 1U][focus];
     before = *cur;
+    if (focus == TUI_FOCUS_RIGHT) {
+        nav->want_id[0] = '\0'; /* the user took over the cursor: it must not jump later */
+    }
     sel = (cur->selected >= rows) ? rows - 1U : cur->selected;
     if ((move == TUI_MOVE_PAGE_UP || move == TUI_MOVE_PAGE_DOWN) && ds != NULL && tui_geometry(v, &desc, focus, &g)) {
         page = tui_page_items(v, &desc, focus, ds, cur, &g);
@@ -788,6 +918,7 @@ bool tui_views_enter(tui_views_t *v, tui_section_t section, tui_focus_t *focus, 
         return false;
     }
     cur = &nav->cur[nav->level - 1U][*focus];
+    nav->want_id[0] = '\0';
     /* get, not peek: the list stays on screen (the left panel of level 3), so the list opened from it
      * must never push it out of the cache as the least recently used one. */
     ds = tui_cache_get(&v->cache, desc.kind, desc.id);
@@ -911,19 +1042,97 @@ bool tui_views_back(tui_views_t *v, tui_section_t section, tui_focus_t *focus)
     if (nav == NULL || nav->level <= 1U) {
         return false;
     }
+    nav->want_id[0] = '\0';
+    /* An entity opened from the search may not be in its list: the cursor then stays where it is. */
     if (nav->level == 3U) { /* the left panel goes back from the albums to the artists */
         nav->level = 2U;
-        nav->cur[1][TUI_FOCUS_LEFT].selected = nav->open_idx[0];
-        nav->cur[1][TUI_FOCUS_RIGHT].selected = nav->open_idx[1] + 1U; /* row 0 is "Play all" */
+        if (nav->open_idx[0] != TUI_IDX_NONE) {
+            nav->cur[1][TUI_FOCUS_LEFT].selected = nav->open_idx[0];
+        }
+        if (nav->open_idx[1] != TUI_IDX_NONE) {
+            nav->cur[1][TUI_FOCUS_RIGHT].selected = nav->open_idx[1] + 1U; /* row 0 is "Play all" */
+        }
         *focus = TUI_FOCUS_RIGHT;
     } else {
         nav->level = 1U;
-        nav->cur[0][TUI_FOCUS_LEFT].selected = nav->open_idx[0];
-        nav->cur[0][TUI_FOCUS_RIGHT].selected = nav->open_idx[0];
+        if (nav->open_idx[0] != TUI_IDX_NONE) {
+            nav->cur[0][TUI_FOCUS_LEFT].selected = nav->open_idx[0];
+            nav->cur[0][TUI_FOCUS_RIGHT].selected = nav->open_idx[0];
+        }
         *focus = TUI_FOCUS_LEFT;
     }
     tui_fix_scroll(v, section, TUI_FOCUS_LEFT);
     tui_fix_scroll(v, section, TUI_FOCUS_RIGHT);
     tui_pump(v, section);
     return true;
+}
+
+/* ------------------------------------------------------------- open from elsewhere */
+
+/** Level 2 of a section for an entity that may not be in the list on the left. */
+static void tui_open_external_level2(tui_nav_t *nav, size_t idx)
+{
+    if (idx != TUI_IDX_NONE) {
+        nav->cur[1][TUI_FOCUS_LEFT] = (tui_cursor_t){idx, nav->cur[0][TUI_FOCUS_LEFT].scroll_top};
+    } else {
+        nav->cur[1][TUI_FOCUS_LEFT] = nav->cur[0][TUI_FOCUS_LEFT]; /* nothing to highlight: the list stays as it was */
+    }
+    nav->cur[1][TUI_FOCUS_RIGHT] = (tui_cursor_t){0U, 0U};
+    nav->level = 2U;
+}
+
+tui_section_t tui_views_open(tui_views_t *v, const tui_open_target_t *target, tui_focus_t *focus, uint64_t now_ms)
+{
+    tui_section_t section = TUI_SECTION_ARTISTS;
+    tui_nav_t *nav;
+    size_t idx;
+
+    switch (target->kind) {
+    case TUI_OPEN_PLAYLIST:
+        section = TUI_SECTION_PLAYLISTS;
+        break;
+    case TUI_OPEN_SHOW:
+        section = TUI_SECTION_PODCASTS;
+        break;
+    case TUI_OPEN_ARTIST:
+    case TUI_OPEN_ALBUM:
+    default:
+        break;
+    }
+    nav = tui_nav_mut(v, section);
+    (void)tui_ensure(v, tui_root_kind(section), "", now_ms);
+    nav->open_restricted = (target->kind == TUI_OPEN_PLAYLIST) && target->restricted;
+    (void)snprintf(nav->want_id, sizeof(nav->want_id), "%s", target->want_id);
+
+    if (target->kind == TUI_OPEN_ALBUM) {
+        const size_t artist_idx = tui_find_id(tui_cache_peek(&v->cache, TUI_WEB_ARTISTS, ""), target->artist_id);
+        const size_t album_idx = tui_find_id(tui_cache_peek(&v->cache, TUI_WEB_ARTIST_ALBUMS, target->artist_id), target->id);
+
+        tui_copy_entity(nav, 0U, target->artist_id, target->artist_name, artist_idx);
+        tui_copy_entity(nav, 1U, target->id, target->name, album_idx);
+        tui_open_external_level2(nav, artist_idx);
+        nav->cur[1][TUI_FOCUS_RIGHT].selected = (album_idx != TUI_IDX_NONE) ? album_idx + 1U : 0U;
+        nav->cur[2][TUI_FOCUS_LEFT] = (tui_cursor_t){(album_idx != TUI_IDX_NONE) ? album_idx : 0U, 0U};
+        nav->cur[2][TUI_FOCUS_RIGHT] = (tui_cursor_t){0U, 0U};
+        nav->level = 3U;
+        (void)tui_ensure(v, TUI_WEB_ARTIST_ALBUMS, target->artist_id, now_ms);
+        (void)tui_ensure(v, TUI_WEB_ALBUM_TRACKS, target->id, now_ms);
+    } else {
+        idx = tui_find_id(tui_cache_peek(&v->cache, tui_root_kind(section), ""), target->id);
+        tui_copy_entity(nav, 0U, target->id, target->name, idx);
+        tui_open_external_level2(nav, idx);
+        if (target->kind == TUI_OPEN_ARTIST) {
+            (void)tui_ensure(v, TUI_WEB_ARTIST_ALBUMS, target->id, now_ms);
+        } else if (target->kind == TUI_OPEN_SHOW) {
+            (void)tui_ensure(v, TUI_WEB_SHOW_EPISODES, target->id, now_ms);
+        } else if (!nav->open_restricted) {
+            (void)tui_ensure(v, TUI_WEB_PLAYLIST_ITEMS, target->id, now_ms);
+        }
+    }
+    *focus = TUI_FOCUS_RIGHT;
+    tui_apply_want(v);
+    tui_fix_scroll(v, section, TUI_FOCUS_LEFT);
+    tui_fix_scroll(v, section, TUI_FOCUS_RIGHT);
+    tui_pump(v, section);
+    return section;
 }

@@ -24,6 +24,7 @@ protocol rule implemented in ``spotic`` can be tested on its accepted *and* its 
 * ``always_401``             the API rejects every token, even a freshly refreshed one
 * ``search_nulls``          ``/v1/search``: the first entry of every result list is ``null``
 * ``search_omits_sections`` ``/v1/search``: the ``shows`` and ``episodes`` sections are left out
+* ``episode_without_show``  ``/v1/episodes/{id}``: the episode has no ``show`` object
 """
 
 from __future__ import annotations
@@ -56,6 +57,7 @@ QUIRK_EMPTY = "empty"
 QUIRK_ALWAYS_401 = "always_401"
 QUIRK_SEARCH_NULLS = "search_nulls"
 QUIRK_SEARCH_OMITS_SECTIONS = "search_omits_sections"
+QUIRK_EPISODE_WITHOUT_SHOW = "episode_without_show"
 
 HOSTILE_NAME = "\x1b[31mRED\x07"
 AUTH_CODE = "AUTHCODE-123"
@@ -335,7 +337,22 @@ class MockWebApi:
             return self._page(f"artists/{parts[1]}/albums", ARTIST_ALBUM_TOTAL, limit, offset, self._album)
         if len(parts) == 3 and parts[0] == "shows" and parts[2] == "episodes":
             return self._page(f"shows/{parts[1]}/episodes", EPISODE_TOTAL, limit, offset, self._episode)
+        if len(parts) == 2 and parts[0] == "episodes":
+            return self._episode_with_show(parts[1])
         return None
+
+    def _episode_with_show(self, episode_id: str) -> dict[str, Any]:
+        """``GET /v1/episodes/{id}``: the episode asked for, with the show it belongs to (always show 1)."""
+        body: dict[str, Any] = {
+            "id": episode_id,
+            "uri": f"spotify:episode:{episode_id}",
+            "name": self._name("Episode", 0),
+            "release_date": "2026-04-01",
+            "duration_ms": 1800000,
+        }
+        if self.quirk != QUIRK_EPISODE_WITHOUT_SHOW:
+            body["show"] = {"id": make_id("show", 1), "uri": make_uri("show", 1), "name": self._name("Show", 1), "total_episodes": 11}
+        return body
 
     def _search(self, query: dict[str, list[str]]) -> tuple[int, dict[str, Any]] | dict[str, Any]:
         """``GET /v1/search``: one paging object per requested type, with the 2026 limits enforced."""

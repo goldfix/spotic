@@ -12,10 +12,18 @@
  *
  * Key map (letters are case-insensitive):
  *   Space play/pause, Left/Right previous/next track, S shuffle, T repeat (off > context > track),
- *   A P C R F or / choose a section, Tab moves the focus, Up/Down/PgUp/PgDn move the cursor of the
- *   focused panel, Enter opens / plays / retries, Esc goes back one level (at level 1 it does nothing and
- *   it never quits), H or F1 toggles Help, Q or Ctrl+C quits. While Help is open it is modal:
+ *   A P C R choose a section, F or / open the search, Tab moves the focus, Up/Down/PgUp/PgDn move the
+ *   cursor of the focused panel, Enter opens / plays / retries, Esc goes back one level (at level 1 it does
+ *   nothing and it never quits), H or F1 toggles Help, Q or Ctrl+C quits. While Help is open it is modal:
  *   Up/Down/PgUp/PgDn/Home/End scroll it, Esc/H/F1 close it, Q quits and every other key is ignored.
+ *   Any key (but a resize) clears a toast.
+ *
+ * Search (Iteration 4.4, tui_search.h): while the `Search:` box has the focus every printable key is text
+ * (Q, S, T, H, A, P, C, R, F, /, Space included) and only Enter (search), Esc (close), F1 (Help), Ctrl+C
+ * (quit) and the editing keys (Left/Right/Home/End/Delete/Backspace) do anything. While the results have it,
+ * Up/Down/PgUp/PgDn select, Enter opens the result in its place of the library (the search closes), F or /
+ * returns to the box, Esc closes, A/P/C/R close and choose a section, and Space, Left/Right, S, T, H, F1, Q
+ * keep working. Esc always leaves the focus on the left panel of the section underneath.
  *
  * What the panels show (Iteration 4.3) lives in tui_views_t: tui_app_handle_key() moves its cursors and
  * queues Web API requests in its outbox; tui_app_pump_web() forwards them to the worker and merges the
@@ -24,6 +32,7 @@
 
 #include "platform_tui.h"
 #include "soloist_proc.h"
+#include "tui_search.h"
 #include "tui_soloist.h"
 #include "tui_views.h"
 #include "tui_web.h"
@@ -37,9 +46,10 @@
 
 /** UI state. Initialise with tui_app_init(). */
 typedef struct {
-    tui_section_t section;
+    tui_section_t section; /**< The section shown (also the one underneath an open search). */
     tui_focus_t focus;
     tui_views_t views;     /**< Cache and navigation of the four sections. */
+    tui_search_t search;   /**< The search box and its results (mode OFF when closed). */
     uint64_t now_ms;       /**< Clock of the loop, refreshed before every key (the views age their cache by it). */
     bool help_open;
     unsigned help_scroll;  /**< First visible Help line. */
@@ -69,7 +79,7 @@ typedef struct {
  */
 void tui_app_init(tui_app_t *app, unsigned cols, unsigned rows, bool ascii);
 
-/** @brief Frees what tui_app_init() allocated (the cache of the views). Idempotent. */
+/** @brief Frees what tui_app_init() allocated (the cache of the views and the search results). Idempotent. */
 void tui_app_free(tui_app_t *app);
 
 /**

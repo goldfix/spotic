@@ -44,6 +44,8 @@ typedef enum {
     TUI_WEB_PLAYLIST_ITEMS,/**< Items of playlist `id`. */
     TUI_WEB_SHOWS,         /**< Saved shows (`id` empty). */
     TUI_WEB_SHOW_EPISODES, /**< Episodes of show `id`. */
+    TUI_WEB_SEARCH,        /**< Search for `query` (all six types, `offset`); never cached, see tui_search.h. */
+    TUI_WEB_EPISODE_SHOW,  /**< The show of episode `id` (a search result does not say). */
     TUI_WEB_KIND_COUNT
 } tui_web_kind_t;
 
@@ -54,6 +56,7 @@ typedef struct {
     char id[SPOTIFY_ID_CAP];    /**< Entity id (Base62); empty for the three root lists. */
     uint32_t offset;            /**< First item (every kind except TUI_WEB_ARTISTS). */
     char after[SPOTIFY_ID_CAP]; /**< Cursor of TUI_WEB_ARTISTS (empty for the first page). */
+    char query[SPOTIFY_SEARCH_QUERY_MAX + 1U]; /**< TUI_WEB_SEARCH only: the (untrusted) query text. */
 } tui_web_request_t;
 
 /**
@@ -78,6 +81,8 @@ typedef struct {
         spotify_playlist_item_page_t items;
         spotify_show_page_t shows;
         spotify_episode_page_t episodes;
+        spotify_search_result_t search;
+        spotify_episode_show_t episode_show;
     } page;
 } tui_web_result_t;
 
@@ -101,12 +106,16 @@ typedef struct {
 /** @brief Bytes of one item of `kind` (0 for an invalid kind). */
 size_t tui_web_item_size(tui_web_kind_t kind);
 
-/** @brief Items asked per page: SPOTIFY_ARTIST_ALBUMS_MAX_LIMIT for artist albums, SPOTIFY_MAX_LIMIT otherwise. */
+/**
+ * @brief Items asked per page: SPOTIFY_ARTIST_ALBUMS_MAX_LIMIT for artist albums, SPOTIFY_SEARCH_DEFAULT_LIMIT
+ *        (per type) for a search, SPOTIFY_MAX_LIMIT otherwise.
+ */
 uint32_t tui_web_page_limit(tui_web_kind_t kind);
 
 /**
- * @brief Pagination info and item array of a successful result.
- * @return false when `res` failed or `kind` is invalid; the outputs are untouched then.
+ * @brief Pagination info and item array of a successful result of a list kind.
+ * @return false when `res` failed, or is a search or an episode lookup (their payloads are not one list), or
+ *         `kind` is invalid; the outputs are untouched then.
  */
 bool tui_web_result_page(const tui_web_result_t *res, const spotify_page_info_t **info, const void **items);
 
@@ -123,7 +132,7 @@ int tui_web_start(tui_web_t *w, const spotify_config_t *config);
 
 /**
  * @brief Queues a request.
- * @return 0 queued, -1 when the queue is full, the request is invalid (kind, over-long id) or the worker
+ * @return 0 queued, -1 when the queue is full, the request is invalid (kind, over-long id or query) or the worker
  *         is not running.
  */
 int tui_web_post(tui_web_t *w, const tui_web_request_t *req);

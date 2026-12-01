@@ -25,7 +25,8 @@
     "shell:rm -rf tmp/*",
     "shell:grep -n *",
     "shell:cut *",
-    "edit:src/*"
+    "edit:src/*",
+    "shell:od *"
   ],
   "deny": []
 }

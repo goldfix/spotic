@@ -93,6 +93,33 @@ prima di lanciare la skill `release-packager`.
   errore con "Press Enter to retry", elenco vuoto).
 - `spotify_config_t::error_info` (opzionale, NULL per la CLI): stato HTTP e `Retry-After` dell'ultima richiesta fallita.
 
+### Aggiunto (Iterazione 4.4: la ricerca nella TUI, chiusura dell'Iterazione 4)
+- `F` o `/` apre la casella `Search:` sopra la sezione aperta (la ricerca non e' una sezione: `Esc` la chiude e
+  rimette il focus sull'elenco di sinistra). Con la casella attiva ogni tasto stampabile e' testo (anche `Q`, `S`, `T`,
+  `H`, `A`, `P`, `C`, `R`, `F`, `/` e `Space`; UTF-8, al massimo 200 byte, mai un carattere spezzato): `Left`, `Right`,
+  `Home`, `End`, `Delete`, `Backspace` modificano, `Enter` cerca, `Esc` chiude, `F1` apre l'Help, `Ctrl+C` esce. Il piede
+  della finestra cambia di conseguenza.
+- I risultati (tracce, artisti, album, playlist, podcast, episodi: cinque per tipo) sono una lista scorrevole divisa in
+  sezioni; `Up`/`Down`/`PgUp`/`PgDn` saltano le intestazioni e tengono visibile la riga scelta e la sua intestazione;
+  `[ Load more results ]` chiede la pagina successiva di tutti i tipi (fino all'offset 1000). `F` o `/` tornano alla
+  casella col testo; `A`/`P`/`C`/`R` chiudono la ricerca e scelgono la sezione; `Space`, `Left`/`Right`, `S`, `T`, `H`, `Q`
+  continuano a funzionare.
+- `Enter` su un risultato lo apre nel suo posto della libreria e una seconda `Enter` lo riproduce: una traccia o un
+  album (livello 3 di Artists, sotto il primo artista dell'album, con il cursore sulla traccia o su `Play all`), un
+  artista (livello 2), una playlist, un podcast (livello 2). L'entita' non deve essere nella libreria: la lista di sinistra
+  non evidenzia nulla e l'evidenziazione compare da sola se la lista la contiene piu' tardi; `Esc` risale un livello alla
+  volta. Per un episodio la ricerca non dice a quale podcast appartiene: `GET /v1/episodes/{id}` (ancora disponibile nel
+  contratto di febbraio 2026) lo trova e si apre il podcast con il cursore sull'episodio. Senza gli id necessari
+  (brano senza album, album senza artista) `Enter` riproduce direttamente.
+- Il cursore sul brano o sull'episodio atteso si posiziona appena la sua lista lo contiene, caricando da sole le pagine
+  successive fino a 300 elementi; se l'utente muove il cursore prima, non salta piu'.
+- Qualunque tasto (tranne il ridimensionamento) chiude il messaggio nella terza riga dell'intestazione.
+- `tui_search.{h,c}` (stato puro: editing UTF-8, lista piatta dei risultati, azione dell'`Enter`) e `tui_search_panel.{h,c}`
+  (casella e risultati); nuovo `TUI_WEB_SEARCH` e `TUI_WEB_EPISODE_SHOW` nel worker Web API; `tui_views_open()`.
+- `spotify_track_t` e `spotify_album_t` portano `artist_id`/`artist_name` (e la traccia `album_id`), che la ricerca usa per aprire il risultato;
+  `spotify_api_get_episode_show()` e `spotify_parse_episode_show_json()`.
+- L'Help descrive i tasti della ricerca. `TUI_SECTION_FIND` e il segnaposto "Coming soon." sono spariti.
+
 ### Modificato
 - `spotic` senza argomenti non stampa piu' "missing command": avvia la TUI (senza terminale esce con codice 1 e
   `interactive terminal required for TUI`). `--addr`/`--port` sono ammessi anche con la TUI.

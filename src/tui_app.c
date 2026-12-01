@@ -28,7 +28,7 @@ static const char *const k_help_lines[] = {
     "  P         Playlists",
     "  C         Podcasts",
     "  R         Radio",
-    "  F or /    Search (not available yet)",
+    "  F or /    Search the catalog (see below)",
     "",
     "Navigation",
     "  Tab       Move focus left <-> right",
@@ -36,6 +36,17 @@ static const char *const k_help_lines[] = {
     "  PgUp/PgDn Previous / next page",
     "  Enter     Open, confirm or play",
     "  Esc       Go back, close search or this help",
+    "",
+    "Search",
+    "  Type      Words go in the Search: box. While",
+    "            typing no other key is a shortcut",
+    "  Left/Right/Home/End/Del/Backspace  Edit",
+    "  Enter     Search; then open the selected",
+    "            result (the search closes)",
+    "  Up/Down   Select a result (PgUp/PgDn: page)",
+    "  F or /    Edit the query again",
+    "  Esc       Close the search",
+    "  Space, Left, Right, S, T work on results",
     "",
     "Playback",
     "  Space     Play / Pause",
@@ -160,11 +171,14 @@ void tui_app_init(tui_app_t *app, unsigned cols, unsigned rows, bool ascii)
     app->ascii = ascii;
     app->dirty = true;
     tui_views_init(&app->views, cols, rows, 0U);
+    tui_search_init(&app->search);
+    tui_search_resize(&app->search, cols, rows);
 }
 
 void tui_app_free(tui_app_t *app)
 {
     tui_views_free(&app->views);
+    tui_search_free(&app->search);
 }
 
 /** Shows what the views want the user to know (a local file that cannot be played, a failed page, ...). */
@@ -172,9 +186,26 @@ static void tui_app_take_notice(tui_app_t *app)
 {
     char text[TUI_VIEWS_NOTICE_CAP];
 
-    if (tui_views_take_notice(&app->views, text, sizeof(text))) {
+    if (tui_views_take_notice(&app->views, text, sizeof(text)) ||
+        tui_search_take_notice(&app->search, text, sizeof(text))) {
         tui_app_set_toast(app, text, app->now_ms);
     }
+}
+
+/** Queues a request for the worker; when the outbox is full the search shows that it could not be sent. */
+static void tui_app_send(tui_app_t *app, const tui_web_request_t *req)
+{
+    if (!tui_views_push_request(&app->views, req)) {
+        tui_search_request_failed(&app->search, req);
+    }
+}
+
+/** Shows `target` in its section (the search closes) and gives the focus to the panel that has it. */
+static void tui_app_open_target(tui_app_t *app, const tui_open_target_t *target)
+{
+    app->section = tui_views_open(&app->views, target, &app->focus, app->now_ms);
+    tui_search_close(&app->search);
+    app->dirty = true;
 }
 
 bool tui_app_pump_web(tui_app_t *app, tui_web_t *web)
@@ -184,14 +215,27 @@ bool tui_app_pump_web(tui_app_t *app, tui_web_t *web)
     bool changed = false;
 
     while (tui_web_take_result(web, &res)) {
-        if (tui_views_apply_result(&app->views, app->section, &res, app->now_ms)) {
+        if (res.kind == TUI_WEB_SEARCH) {
+            changed = tui_search_apply_result(&app->search, &res) || changed;
+        } else if (res.kind == TUI_WEB_EPISODE_SHOW) {
+            tui_open_target_t target;
+
+            if (tui_search_take_lookup(&app->search, &res, &target)) {
+                tui_app_open_target(app, &target);
+            }
+            changed = true;
+        } else if (tui_views_apply_result(&app->views, app->section, &res, app->now_ms)) {
             changed = true;
         }
         tui_web_result_free(&res);
     }
     while (tui_views_take_request(&app->views, &req)) {
         if (tui_web_post(web, &req) != 0) {
-            tui_views_request_failed(&app->views, &req);
+            if (req.kind == TUI_WEB_SEARCH || req.kind == TUI_WEB_EPISODE_SHOW) {
+                tui_search_request_failed(&app->search, &req);
+            } else {
+                tui_views_request_failed(&app->views, &req);
+            }
             changed = true;
         }
     }
@@ -209,6 +253,7 @@ void tui_app_resize(tui_app_t *app, unsigned cols, unsigned rows)
     app->cols = cols;
     app->rows = rows;
     tui_views_resize(&app->views, app->section, cols, rows);
+    tui_search_resize(&app->search, cols, rows);
     max_scroll = tui_app_help_max_scroll(app);
     if (app->help_scroll > max_scroll) {
         app->help_scroll = max_scroll;
@@ -275,6 +320,7 @@ static char tui_key_letter(const tui_input_event_t *ev)
 
 static void tui_app_select(tui_app_t *app, tui_section_t section)
 {
+    tui_search_close(&app->search);
     app->section = section;
     app->focus = TUI_FOCUS_LEFT;
     app->dirty = true;
@@ -328,19 +374,137 @@ static void tui_app_toggle_help(tui_app_t *app)
     app->dirty = true;
 }
 
+/** Esc in the box or in the results: the search closes and the focus goes to the left panel underneath. */
+static void tui_app_close_search(tui_app_t *app)
+{
+    tui_search_close(&app->search);
+    app->focus = TUI_FOCUS_LEFT;
+    app->dirty = true;
+}
+
+/** Enter in the results: opens, plays, looks up or pages, as tui_search_enter() says. True when `out_cmd` is set. */
+static bool tui_app_search_enter(tui_app_t *app, tui_scmd_t *out_cmd)
+{
+    const tui_search_action_t act = tui_search_enter(&app->search);
+    tui_web_request_t req;
+
+    switch (act.kind) {
+    case TUI_SA_OPEN:
+        tui_app_open_target(app, &act.target);
+        break;
+    case TUI_SA_PLAY:
+        out_cmd->kind = TUI_SCMD_PLAY_URI;
+        (void)snprintf(out_cmd->uri, sizeof(out_cmd->uri), "%s", act.uri);
+        return true;
+    case TUI_SA_LOOKUP:
+        if (tui_search_start_lookup(&app->search, act.id, tui_views_new_request_id(&app->views), &req)) {
+            tui_app_send(app, &req);
+            tui_app_set_toast(app, "Looking for the podcast of this episode...", app->now_ms);
+        }
+        break;
+    case TUI_SA_MORE:
+        if (tui_search_more(&app->search, tui_views_new_request_id(&app->views), &req)) {
+            tui_app_send(app, &req);
+        }
+        break;
+    case TUI_SA_RETRY:
+        if (tui_search_retry(&app->search, tui_views_new_request_id(&app->views), &req)) {
+            tui_app_send(app, &req);
+        }
+        break;
+    case TUI_SA_NONE:
+    default:
+        break;
+    }
+    app->dirty = true;
+    return false;
+}
+
+/** Keys of the `Search:` box: only these do anything; the rest of the keyboard is text or ignored. */
+static void tui_app_search_typing(tui_app_t *app, const tui_input_event_t *ev)
+{
+    tui_web_request_t req;
+
+    switch (ev->kind) {
+    case TUI_KEY_ENTER:
+        if (tui_search_submit(&app->search, tui_views_new_request_id(&app->views), &req)) {
+            tui_app_send(app, &req);
+        } else {
+            tui_app_set_toast(app, "Type something to search for.", app->now_ms);
+        }
+        app->dirty = true;
+        break;
+    case TUI_KEY_ESC:
+        tui_app_close_search(app);
+        break;
+    default:
+        if (tui_search_edit(&app->search, ev)) {
+            app->dirty = true;
+        }
+        break;
+    }
+}
+
+/**
+ * Keys that mean something else while results are shown. Returns true when the key was taken; the keys that
+ * are not listed here (playback, sections, Help, quit) go on to the normal map.
+ */
+static bool tui_app_search_results_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t *out_cmd, bool *has_cmd)
+{
+    const char letter = tui_key_letter(ev);
+    tui_move_t move;
+
+    *has_cmd = false;
+    switch (ev->kind) {
+    case TUI_KEY_UP:
+    case TUI_KEY_DOWN:
+    case TUI_KEY_PGUP:
+    case TUI_KEY_PGDN:
+        move = (ev->kind == TUI_KEY_UP)     ? TUI_MOVE_UP
+               : (ev->kind == TUI_KEY_DOWN) ? TUI_MOVE_DOWN
+               : (ev->kind == TUI_KEY_PGUP) ? TUI_MOVE_PAGE_UP
+                                            : TUI_MOVE_PAGE_DOWN;
+        if (tui_search_move(&app->search, move)) {
+            app->dirty = true;
+        }
+        return true;
+    case TUI_KEY_TAB: /* there is no panel to move the focus to */
+        return true;
+    case TUI_KEY_ENTER:
+        *has_cmd = tui_app_search_enter(app, out_cmd);
+        return true;
+    case TUI_KEY_ESC:
+        tui_app_close_search(app);
+        return true;
+    default:
+        break;
+    }
+    if (letter == 'f' || letter == '/') {
+        tui_search_open(&app->search);
+        app->dirty = true;
+        return true;
+    }
+    return false;
+}
+
 bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t *out_cmd)
 {
     const char letter = tui_key_letter(ev);
     const soloist_playback_t *pb = &app->snap.playback;
+    const bool typing = (app->search.mode == TUI_SEARCH_INPUT) && !app->help_open;
 
     memset(out_cmd, 0, sizeof(*out_cmd));
-    if (ev->kind == TUI_KEY_CTRL_C || letter == 'q') {
-        app->should_quit = true; /* works with Help open as well */
+    if (ev->kind == TUI_KEY_CTRL_C || (letter == 'q' && !typing)) {
+        app->should_quit = true; /* works with Help open as well; typing a q in the box is just text */
         return false;
     }
     if (ev->kind == TUI_KEY_RESIZE) {
         app->dirty = true; /* the caller reads the new size */
         return false;
+    }
+    if (app->toast_until_ms != 0U) { /* a key dismisses the toast (what this key does may raise a new one) */
+        app->toast_until_ms = 0U;
+        app->dirty = true;
     }
 
     if (app->help_open) {
@@ -353,9 +517,20 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
         return false;
     }
 
-    if (ev->kind == TUI_KEY_F1 || letter == 'h') {
+    if (ev->kind == TUI_KEY_F1 || (letter == 'h' && !typing)) {
         tui_app_toggle_help(app);
         return false;
+    }
+    if (typing) {
+        tui_app_search_typing(app, ev);
+        return false;
+    }
+    if (app->search.mode == TUI_SEARCH_RESULTS) {
+        bool has_cmd = false;
+
+        if (tui_app_search_results_key(app, ev, out_cmd, &has_cmd)) {
+            return has_cmd;
+        }
     }
     switch (ev->kind) {
     case TUI_KEY_SPACE:
@@ -425,7 +600,8 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
         break;
     case 'f':
     case '/':
-        tui_app_select(app, TUI_SECTION_FIND);
+        tui_search_open(&app->search);
+        app->dirty = true;
         break;
     default:
         break;

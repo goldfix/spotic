@@ -37,10 +37,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-/** Sections of the left-hand menu. */
+/** Sections of the left-hand menu. The search (tui_search.h) is not one: it sits on top of whichever is active. */
 typedef enum {
-    TUI_SECTION_FIND = 0,
-    TUI_SECTION_ARTISTS,
+    TUI_SECTION_ARTISTS = 0,
     TUI_SECTION_PLAYLISTS,
     TUI_SECTION_PODCASTS,
     TUI_SECTION_RADIO
@@ -68,6 +67,10 @@ typedef enum {
 #define TUI_VIEWS_OUTBOX_CAP 8U
 #define TUI_VIEWS_NOTICE_CAP 160U
 #define TUI_MAX_LEVELS 3U
+/** `tui_nav_t::open_idx` of an entity that is not (or not yet) in the list shown on the left. */
+#define TUI_IDX_NONE ((size_t)-1)
+/** Pages are loaded on their own to reach a wanted item (see tui_nav_t::want_id) up to this many items. */
+#define TUI_WANT_MAX_ITEMS 300U
 
 /** Where a dataset stands. */
 typedef enum {
@@ -111,15 +114,35 @@ typedef struct {
 typedef struct {
     unsigned level;                           /**< 1..3 (Artists), 1..2 (Playlists, Podcasts), 1 (Radio). */
     tui_cursor_t cur[TUI_MAX_LEVELS][2];      /**< [level - 1][panel]. */
-    size_t open_idx[2];                       /**< Index (in the list of that level) of the opened entity. */
+    size_t open_idx[2];                       /**< Index (in the list of that level) of the opened entity, or TUI_IDX_NONE. */
     char open_id[2][SPOTIFY_ID_CAP];
     char open_name[2][SPOTIFY_NAME_CAP];
     bool open_restricted;                     /**< The opened playlist reports its items as not readable. */
+    char want_id[SPOTIFY_ID_CAP];             /**< Item to put the right cursor on once its list is loaded (a track or an episode). */
 } tui_nav_t;
+
+/** What tui_views_open() opens. */
+typedef enum {
+    TUI_OPEN_ARTIST = 0, /**< Artists, level 2: the albums of `id`. */
+    TUI_OPEN_ALBUM,      /**< Artists, level 3: the tracks of album `id` under artist `artist_id`. */
+    TUI_OPEN_PLAYLIST,   /**< Playlists, level 2. */
+    TUI_OPEN_SHOW        /**< Podcasts, level 2. */
+} tui_open_kind_t;
+
+/** An entity found elsewhere (the search) to be shown in its place of the library. */
+typedef struct {
+    tui_open_kind_t kind;
+    char id[SPOTIFY_ID_CAP];
+    char name[SPOTIFY_NAME_CAP];
+    char artist_id[SPOTIFY_ID_CAP];    /**< TUI_OPEN_ALBUM: the artist the album is listed under. */
+    char artist_name[SPOTIFY_NAME_CAP];
+    bool restricted;                   /**< TUI_OPEN_PLAYLIST: its items are not readable (Development Mode). */
+    char want_id[SPOTIFY_ID_CAP];      /**< Track or episode to put the cursor on (may be empty). */
+} tui_open_target_t;
 
 /** What a panel shows at the current level. */
 typedef struct {
-    bool valid;               /**< false for the Search section. */
+    bool valid;               /**< false when `section` is not a valid one. */
     tui_web_kind_t kind;      /**< Dataset shown. */
     char id[SPOTIFY_ID_CAP];  /**< Its entity id (empty for the root lists). */
     bool play_all;            /**< Row 0 is "Play all". */
@@ -184,7 +207,7 @@ void tui_views_free(tui_views_t *v);
 /** @brief New terminal size: scrolling is recomputed and missing pages are requested. */
 void tui_views_resize(tui_views_t *v, tui_section_t section, unsigned cols, unsigned rows);
 
-/** @brief Navigation state of `section` (NULL for the Search section). */
+/** @brief Navigation state of `section`. */
 const tui_nav_t *tui_views_nav(const tui_views_t *v, tui_section_t section);
 
 /** @brief Describes what `panel` shows at the current level of `section`. */
@@ -229,6 +252,25 @@ bool tui_views_enter(tui_views_t *v, tui_section_t section, tui_focus_t *focus, 
  *        the album on the right). Returns false at level 1.
  */
 bool tui_views_back(tui_views_t *v, tui_section_t section, tui_focus_t *focus);
+
+/**
+ * @brief Shows `target` in its section as if the user had navigated there: the section's level becomes 2 (3 for
+ *        an album), the opened entity is remembered, its lists are requested and the right panel gets the focus.
+ *
+ * The entity does not have to be in the list shown on the left (a search finds artists that are not followed):
+ * the opened index is then TUI_IDX_NONE (nothing is highlighted on the left, Esc still goes up level by level)
+ * and it resolves by itself if the list shows up later. `want_id` puts the right cursor on that item as soon
+ * as its list has it (loading more pages meanwhile, up to TUI_WANT_MAX_ITEMS items).
+ *
+ * @return The section that now shows it.
+ */
+tui_section_t tui_views_open(tui_views_t *v, const tui_open_target_t *target, tui_focus_t *focus, uint64_t now_ms);
+
+/** @brief Returns a fresh request id (never 0). */
+uint64_t tui_views_new_request_id(tui_views_t *v);
+
+/** @brief Queues a request (with its id already set) for the worker. False when the outbox is full. */
+bool tui_views_push_request(tui_views_t *v, const tui_web_request_t *req);
 
 /** @brief Pops the oldest request waiting to be sent to the Web API worker. */
 bool tui_views_take_request(tui_views_t *v, tui_web_request_t *out);

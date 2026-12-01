@@ -5,6 +5,7 @@
 #include "tui_render.h"
 
 #include "tui_panels.h"
+#include "tui_search_panel.h"
 
 #include "platform_tui.h"
 #include "soloist_proto.h"
@@ -158,6 +159,15 @@ const char *tui_footer_text(unsigned cols)
     return "(Space)Play|(\xE2\x86\x90/\xE2\x86\x92)Trk|(S)hf|(T)Rpt|(H)elp|(Q)uit";
 }
 
+const char *tui_search_footer_text(unsigned cols)
+{
+    /* Typing: Q, S, T, H and Space are text, so the usual footer would lie. */
+    if (cols >= 70U) {
+        return "(Enter)Search | (Esc)Close | (\xE2\x86\x90/\xE2\x86\x92)Edit | (F1)Help | Ctrl+C Quit";
+    }
+    return "(Enter)Search | (Esc)Close | (\xE2\x86\x90/\xE2\x86\x92)Edit | (F1)Help";
+}
+
 unsigned tui_format_now_playing(const tui_app_t *app, uint64_t now_ms, unsigned width, char *out, size_t cap)
 {
     const soloist_playback_t *pb = &app->snap.playback;
@@ -250,19 +260,24 @@ static void tui_draw_header(const tui_app_t *app, tui_screen_t *scr, const tui_l
     char line[TUI_LINE_CAP];
     char title[SPOTIFY_NAME_CAP * 3U];
     unsigned used;
+    const bool searching = tui_search_active(&app->search); /* the section underneath is not highlighted then */
 
-    tui_menu_entry(scr, lx, 1U, lw, "(F)ind / Search:", 0U, 16U, app->section == TUI_SECTION_FIND);
-    tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 0U, 8U, app->section == TUI_SECTION_ARTISTS);
-    if (app->section == TUI_SECTION_PLAYLISTS) {
+    tui_menu_entry(scr, lx, 1U, lw, "(F)ind / Search:", 0U, 16U, searching);
+    tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 0U, 8U, !searching && app->section == TUI_SECTION_ARTISTS);
+    if (!searching && app->section == TUI_SECTION_PLAYLISTS) {
         tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 11U, 10U, true);
     }
-    tui_menu_entry(scr, lx, 3U, lw, "Pod(C)ast - (R)adio", 0U, 9U, app->section == TUI_SECTION_PODCASTS);
-    if (app->section == TUI_SECTION_RADIO) {
+    tui_menu_entry(scr, lx, 3U, lw, "Pod(C)ast - (R)adio", 0U, 9U, !searching && app->section == TUI_SECTION_PODCASTS);
+    if (!searching && app->section == TUI_SECTION_RADIO) {
         tui_menu_entry(scr, lx, 3U, lw, "Pod(C)ast - (R)adio", 12U, 7U, true);
     }
 
-    tui_views_title(&app->views, app->section, title, sizeof(title));
-    (void)tui_screen_put_text(scr, rx, 1U, rw, title, k_bold, true);
+    if (searching) {
+        tui_search_draw_box(app, scr, rx, 1U, (rw > 1U) ? rw - 1U : rw); /* one column of air before the border */
+    } else {
+        tui_views_title(&app->views, app->section, title, sizeof(title));
+        (void)tui_screen_put_text(scr, rx, 1U, rw, title, k_bold, true);
+    }
 
     used = tui_format_now_playing(app, now_ms, rw, line, sizeof(line));
     (void)tui_screen_put_text(scr, rx + ((rw > used) ? (rw - used) / 2U : 0U), 2U, rw, line, k_plain, true);
@@ -279,7 +294,8 @@ static void tui_draw_header(const tui_app_t *app, tui_screen_t *scr, const tui_l
 static void tui_draw_footer(const tui_app_t *app, tui_screen_t *scr, const tui_layout_t *lay)
 {
     char folded[256];
-    const char *text = tui_footer_text(lay->cols);
+    const bool typing = (app->search.mode == TUI_SEARCH_INPUT);
+    const char *text = typing ? tui_search_footer_text(lay->cols) : tui_footer_text(lay->cols);
 
     if (app->ascii) {
         tui_fold_ascii(text, folded, sizeof(folded));

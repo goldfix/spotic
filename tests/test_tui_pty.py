@@ -26,6 +26,11 @@ Coverage map (spec 4.2 sections 2.3, 2.4, 2.5, 3 and 4.3; spec 4.3 sections 2 an
 * Playlists: owner column, restricted notice, 403 courtesy, local files      test_playlists_*
 * Podcasts: descriptions, episodes, markers                                  test_podcasts_*
 * Web API trouble: 429 message and local back-off, 500, quit while waiting    test_web_api_*
+* Search (spec 4.4): the box takes every key as text, the query is sent encoded   test_search_box_*
+* Search: each result type opens in its place of the library, Enter again plays  test_search_opens_*
+* Search: paging, Esc, Help over the box, resize                                  test_search_paging_*, test_search_esc_*
+* Search: API quirks (nulls, missing sections, hostile names, a failing lookup)   test_search_quirks_*
+* Search: rate limit                                                              test_search_rate_limit_*
 """
 
 from __future__ import annotations
@@ -43,11 +48,16 @@ import pytest_asyncio
 from mock_soloist import MockSoloist
 from mock_web_api import (
     INITIAL_ACCESS_TOKEN,
+    QUIRK_EPISODE_WITHOUT_SHOW,
     QUIRK_HANG,
+    QUIRK_HOSTILE_ANSI_NAMES,
     QUIRK_PLAYLIST_FORBIDDEN,
     QUIRK_RATE_LIMITED,
+    QUIRK_SEARCH_NULLS,
+    QUIRK_SEARCH_OMITS_SECTIONS,
     QUIRK_SERVER_ERROR,
     MockWebApi,
+    RecordedRequest,
     make_id,
     make_uri,
 )
@@ -338,16 +348,16 @@ async def test_help_popup_opens_scrolls_and_closes(sdir: Path, soloist: MockSolo
     session.send(b"h")
     assert await until(session, "Sections")
     text = session.snapshot()
-    assert " Help " in text and "Playback" in text
+    assert " Help " in text and "Navigation" in text
     assert "scroll" in text and "Esc/H/F1 close" in text
     assert "Quit" not in text  # the last lines are below the fold at 80x24
+    assert "Search the catalog" in text
 
-    for _ in range(3):
+    for _ in range(7):
         session.send(KEY_PGDN)
     assert await until(session, lambda t: "Quit" in t and "Sections" not in t)
-    session.send(KEY_PGUP)
-    session.send(KEY_PGUP)
-    session.send(KEY_UP)
+    for _ in range(7):
+        session.send(KEY_PGUP)
     assert await until(session, lambda t: "Sections" in t)
 
     session.send(KEY_ESC)
@@ -768,3 +778,262 @@ async def test_web_api_quit_does_not_wait_for_a_slow_request(sdir: Path, soloist
         assert await exit_code(session, 3.5) == 0
         assert time.monotonic() - started < 3.0, "quitting must abort the request in flight"
         assert session.screen.alt_screen_left
+
+
+# ===================================================== Search (Iteration 4.4)
+
+BACKSPACE = b"\x7f"
+SEARCH_TYPES = {"track", "album", "artist", "playlist", "show", "episode"}
+# Rows of the results of any query on the mock (5 per type; the artists and shows are fewer): tracks 0-4,
+# artists 5-8, albums 9-13, playlists 14-18, shows 19-21, episodes 22-26, then "Load more".
+ROW_ARTIST, ROW_ALBUM, ROW_PLAYLIST, ROW_SHOW, ROW_EPISODE, ROW_MORE = 5, 9, 14, 19, 22, 27
+
+
+def search_requests(api: MockWebApi) -> list[RecordedRequest]:
+    return api.requests_to("/v1/search")
+
+
+async def open_search(session: PtySession, query: str) -> None:
+    """Opens the box, types `query` and presses Enter; returns once the results are on the screen."""
+    assert await until(session, "Artist 14")
+    session.send(b"f")
+    assert await until(session, "Search: [")
+    session.send(query.encode("utf-8"))
+    session.send(b"\r")
+    assert await until(session, "Duration")
+
+
+async def test_search_box_takes_every_key_as_text_and_sends_the_query_encoded(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi
+) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    assert await until(session, "Artist 14")
+    session.send(b"f")
+    assert await until(session, "Search: [")
+    text = session.snapshot()
+    assert "Type a search and press Enter" in text and "(Enter)Search" in text and "(Q)uit" not in text
+    assert "Artist 0" in text and "Artist 14" in text  # the section underneath stays on the left
+
+    # Every shortcut is text while the box has the focus: nothing quits, nothing reaches Soloist.
+    session.send(b"qsthapcr/ ")
+    assert await until(session, "qsthapcr/")
+    session.send(KEY_LEFT)
+    session.send(KEY_RIGHT)
+    session.send(KEY_TAB)
+    session.send(KEY_DOWN)
+    await asyncio.sleep(0.3)
+    assert await exit_code(session, 0.1) is None
+    assert await commands(soloist, 1, 0.4) == []
+    assert "Playlists" not in row(session, 2) and "Search: [ qsthapcr/" in row(session, 1)
+
+    # Backspace empties it; a blank query is refused with a hint and nothing is sent.
+    for _ in range(12):
+        session.send(BACKSPACE)
+    assert await until(session, lambda t: "qsthapcr" not in t)
+    session.send(b"   ")
+    session.send(b"\r")
+    assert await until(session, "Type something to search for")
+    assert not search_requests(webapi)
+    for _ in range(3):
+        session.send(BACKSPACE)
+
+    # The query is one percent-encoded value: what looks like parameters in it stays text.
+    session.send("a&type=x&limit=1000 caf\u00e9".encode("utf-8"))
+    session.send(b"\r")
+    assert await until(session, "Duration")
+    requests = search_requests(webapi)
+    assert len(requests) == 1
+    query = requests[0].query
+    assert query["q"] == ["a&type=x&limit=1000 caf\u00e9"]
+    assert set(query["type"][0].split(",")) == SEARCH_TYPES
+    assert query["limit"] == ["5"] and query["offset"] == ["0"] and "market" not in query
+    text = session.snapshot()
+    for heading in ("Tracks", "Artists", "Albums"):
+        assert heading in text
+    assert "Track 0" in text and "Artist 0" in text and "Genre" in text and "Year" in text
+    assert "Search: [ a&type=x" in row(session, 1)
+
+    # Esc closes it and gives the focus back to the list underneath.
+    session.send(KEY_ESC)
+    assert await until(session, lambda t: "Search: [" not in t and "Tracks" not in t)
+    assert "\u2502 Artists" in row(session, 1)
+    session.send(b"q")
+    assert await exit_code(session) == 0
+
+
+@pytest.mark.parametrize(
+    ("downs", "title", "uri"),
+    [
+        pytest.param(2, "Artist 0 / Album 2 / Tracks", f"spotify:track:{make_id('track', 2)}", id="track"),
+        pytest.param(ROW_ARTIST + 2, "Artist 2 / Albums", f"spotify:artist:{make_id('artist', 2)}", id="artist"),
+        pytest.param(ROW_ALBUM + 2, "Artist 2 / Album 2 / Tracks", f"spotify:album:{make_id('album', 2)}", id="album"),
+        pytest.param(ROW_PLAYLIST + 1, "Playlist 1 / Tracks", f"spotify:playlist:{make_id('playlist', 1)}", id="playlist"),
+        pytest.param(ROW_SHOW + 1, "Show 1 / Episodes", f"spotify:episode:{make_id('episode', 0)}", id="show"),
+        pytest.param(ROW_EPISODE + 2, "Show 1 / Episodes", f"spotify:episode:{make_id('episode', 2)}", id="episode"),
+    ],
+)
+async def test_search_opens_each_result_in_its_place_and_a_second_enter_plays(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi, downs: int, title: str, uri: str
+) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    await open_search(session, "mix")
+    for _ in range(downs):
+        session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, lambda t: "Search: [" not in t and title in row(session, 1))
+    # What the section shows once the lists have arrived, then Enter on the cursor.
+    if title.endswith("Tracks") and title.startswith("Artist"):
+        assert await until(session, "Track 12")
+    elif title.endswith("Albums"):
+        assert await until(session, "Album 9")
+    elif title.startswith("Show"):
+        assert await until(session, "Episode 9")
+    session.send(b"\r")
+    assert await played(soloist, uri), plays(soloist)
+    assert plays(soloist) == [uri]  # the first Enter only opened it
+    assert await exit_code(session, 0.2) is None
+
+
+async def test_search_paging_loads_more_and_stops_at_the_last_page(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    await open_search(session, "page")
+    for _ in range(ROW_MORE):
+        session.send(KEY_DOWN)
+    assert await until(session, "[ Load more results ]")
+    session.send(b"\r")
+    assert await until(session, lambda t: len(search_requests(webapi)) == 2)
+    assert search_requests(webapi)[1].query["offset"] == ["5"] and search_requests(webapi)[1].query["q"] == ["page"]
+    for _ in range(ROW_MORE + 5):
+        session.send(KEY_UP)
+    assert await until(session, "Track 5")  # the second page of the tracks sits under the first
+    assert plays(soloist) == []
+    # Walk to the end through every page: the mock has 37 tracks, so eight pages of five, then no more "Load more".
+    for _ in range(12):
+        for _ in range(8):
+            session.send(KEY_PGDN)
+        if await until(session, "[ Load more results ]", 2.0):
+            before = len(search_requests(webapi))
+            session.send(b"\r")
+            assert await until(session, lambda _t, n=before: len(search_requests(webapi)) > n)
+        else:
+            break
+    assert len(search_requests(webapi)) == 8
+    session.send(KEY_PGDN)
+    assert await until(session, lambda t: "Load more" not in t and "Episode 24" in t)
+    assert await exit_code(session, 0.2) is None
+
+
+async def test_search_esc_help_and_resize_keep_the_box_and_the_results(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi
+) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    assert await until(session, "Artist 14")
+    session.send(b"/")
+    assert await until(session, "Search: [")
+    session.send(b"hello")
+    session.send(KEY_F1)  # Help over the box: letters are not commands there either
+    assert await until(session, "Sections")
+    session.send(KEY_ESC)
+    assert await until(session, lambda t: "Sections" not in t and "Search: [ hello" in t)
+
+    session.send(b"\r")
+    assert await until(session, "Duration")
+    session.send(KEY_PGDN)
+    session.resize(60, 16)
+    assert await until(session, lambda t: "Search: [" in t and "Tracks" in t)
+    session.resize(120, 40)
+    assert await until(session, lambda t: "Search: [ hello" in t)
+    session.resize(40, 10)
+    assert await until(session, "Terminal too small")
+    session.resize(100, 30)
+    assert await until(session, "Search: [ hello")
+
+    # F goes back to the box with the text; Esc from there closes everything.
+    session.send(b"f")
+    assert await until(session, "(Enter)Search")
+    session.send(b"!")
+    assert await until(session, "Search: [ hello!")
+    session.send(KEY_ESC)
+    assert await until(session, lambda t: "Search: [" not in t)
+    # Outside the search Q quits again.
+    session.send(b"q")
+    assert await exit_code(session) == 0
+    assert session.screen.alt_screen_left
+
+
+async def test_search_quirks_nulls_missing_sections_and_hostile_names(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi(quirk=QUIRK_SEARCH_NULLS) as nulls:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(nulls))
+        await open_search(session, "nulls")
+        text = session.snapshot()
+        assert "Track 1" in text and "Track 0" not in text  # the first entry of each list was null
+    with MockWebApi(quirk=QUIRK_SEARCH_OMITS_SECTIONS) as omits:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(omits))
+        await open_search(session, "omits")
+        for _ in range(ROW_MORE):
+            session.send(KEY_DOWN)
+        assert await until(session, "Playlists")
+        text = session.snapshot()
+        assert "Podcasts" not in text and "Episodes" not in text
+    with MockWebApi(quirk=QUIRK_HOSTILE_ANSI_NAMES) as hostile:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(hostile))
+        assert await until(session, "Mock Song")
+        session.send(b"f")
+        session.send(b"evil\r")
+        assert await until(session, "Duration")
+        raw = session.raw_text()
+        assert "\x1b[31mRED" not in raw  # the escape sequence of the name never reaches the terminal
+        assert "?[31mRED?" in session.snapshot()
+
+
+async def test_search_ctrl_c_in_the_box_quits_and_restores_the_terminal(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    assert await until(session, "Artist 14")
+    session.send(b"f")
+    session.send(b"abc")
+    assert await until(session, "Search: [ abc")
+    session.send(KEY_CTRL_C)  # Q would be a letter here, Ctrl+C is not
+    assert await exit_code(session) == 0
+    assert session.screen.alt_screen_left
+    assert not list((sdir / "data").glob("*.tmp"))  # nothing was left behind
+
+    # The same with results on the screen and a request just sent.
+    session = launch_explicit(sessions, sdir, soloist)
+    await open_search(session, "bye")
+    session.send(KEY_CTRL_C)
+    assert await exit_code(session) == 0
+    assert session.screen.alt_screen_left
+    assert not list((sdir / "data").glob("*.tmp"))
+
+
+async def test_search_episode_without_its_show_reports_and_stays(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi(quirk=QUIRK_EPISODE_WITHOUT_SHOW) as odd:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(odd))
+        await open_search(session, "talk")
+        for _ in range(ROW_EPISODE):
+            session.send(KEY_DOWN)
+        session.send(b"\r")
+        assert await until(session, "without a usable show")
+        assert "Search: [ talk" in row(session, 1) and "Duration" in session.snapshot()  # still in the search
+        assert odd.requests_to(f"/v1/episodes/{make_id('episode', 0)}")
+        assert plays(soloist) == []
+
+
+async def test_search_rate_limit_is_reported_and_enter_retries_locally(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi(quirk=QUIRK_RATE_LIMITED) as limited:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(limited))
+        assert await until(session, "Press Enter to retry")  # the Artists list met the 429 first
+        session.send(b"f")
+        session.send(b"jazz\r")
+        assert await until(session, lambda t: "waiting" in t and "Search: [ jazz" in t)
+        assert not search_requests(limited)  # the worker answered locally: nothing reached Spotify
+        assert await until(session, "Press Enter to retry")
+        session.send(b"\r")
+        assert await until(session, "waiting")
+        assert not search_requests(limited)
+        # The playback keys still work from the results; Esc leaves.
+        session.send(b" ")
+        assert await commands(soloist, 1) == ["play"]
+        session.send(KEY_ESC)
+        assert await until(session, lambda t: "Search: [" not in t)
+        assert await exit_code(session, 0.2) is None
