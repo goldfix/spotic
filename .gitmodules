@@ -1,6 +1,0 @@
-[submodule "cJSON.git"]
-	path = cJSON
-	url = https://github.com/DaveGamble/cJSON.git
-[submodule "curl.git"]
-	path = curl
-	url = https://github.com/curl/curl.git
