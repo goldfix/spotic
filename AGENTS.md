@@ -44,14 +44,16 @@ The repository enforces a strict separation between the core application and sup
 spotic/
 ├── .agents/
 │   └── skills/
+│       ├── code-bundler/
 │       ├── docs-mcp/
 │       ├── kroki-diagrams/
 │       ├── memory-updater/
 │       └── release-packager/
 ├── .pi/
 │   └── allowlist-gate.json
-├── cJSON/                  # upstream cJSON clone (git submodule, built as spotic_cjson)
-├── curl/                   # upstream curl clone (git submodule; static libcurl + Schannel on Windows, never patched)
+├── source_app/
+│   ├── cJSON/              # upstream cJSON clone (git submodule, built as spotic_cjson)
+│   └── curl/               # upstream curl clone (git submodule; static libcurl + Schannel on Windows, never patched)
 ├── scripts/
 │   ├── build.sh            # configure + build into tmp/build-{debug,release}
 │   └── check_posix.sh      # compile-only check of the Linux/macOS code paths (zig cc via uvx)
@@ -126,8 +128,8 @@ spotic/
 
 * Standard C11 library (`stdio`, `stdlib`, `string`, `stdint`, `stdbool`).
 * Native sockets: Winsock2 (`ws2_32`) + `bcrypt` on Windows, POSIX sockets on Linux/macOS.
-* `cJSON` (MIT license) as a git submodule in `cJSON/`, compiled as a dedicated CMake target (`spotic_cjson`). Builds fail with a clear message when the submodule is not initialised.
-* `libcurl` (curl license) as a git submodule in `curl/` (`spotic` links `CURL::libcurl`): on Windows it is built as a minimal static library over Schannel (HTTP(S) only, no zlib/psl/idn/ssh/ldap, static CRT matching spotic's) so `spotic.exe` stays one file; `SPOTIC_USE_SYSTEM_CURL` (default ON on Linux/macOS, OFF on Windows) selects `find_package(CURL)` instead. Only `http_client.c` uses it; the submodule needs CMake >= 3.18 when it is built (the project minimum stays 3.16). The old `HTTP_ONLY` switch no longer exists in curl: protocols are disabled one by one.
+* `cJSON` (MIT license) as a git submodule in `source_app/cJSON/`, compiled as a dedicated CMake target (`spotic_cjson`). Builds fail with a clear message when the submodule is not initialised.
+* `libcurl` (curl license) as a git submodule in `source_app/curl/` (`spotic` links `CURL::libcurl`): on Windows it is built as a minimal static library over Schannel (HTTP(S) only, no zlib/psl/idn/ssh/ldap, static CRT matching spotic's) so `spotic.exe` stays one file; `SPOTIC_USE_SYSTEM_CURL` (default ON on Linux/macOS, OFF on Windows) selects `find_package(CURL)` instead. Only `http_client.c` uses it; the submodule needs CMake >= 3.18 when it is built (the project minimum stays 3.16). The old `HTTP_ONLY` switch no longer exists in curl: protocols are disabled one by one.
 * No OpenSSL/libwebsockets in our own code: Soloist is reached over plaintext loopback only, and every TLS connection (Spotify Web API / accounts) goes through libcurl.
 
 **Python tooling (`tests/`, helper scripts)** — declared in `pyproject.toml` and managed with `uv`:
@@ -141,6 +143,7 @@ spotic/
 
 | Skill | Quando usarla |
 | :--- | :--- |
+| **code-bundler** | Unisce i sorgenti di `src/` in file `.txt` per prefisso (`tui_*` -> `tui.txt`, ecc.; i file senza prefisso copiati tali e quali) in `tmp/review/`, per darli a un altro modello per una verifica. `python -B .agents/skills/code-bundler/scripts/bundle.py [--list] [--only G] [--max-kb N]`. |
 | **docs-mcp** | Documentazione aggiornata tramite il server MCP `docs-mcp-server`, sempre via `codemode`. Indicizzati e rilevanti qui: `spotify_soloist` (protocollo WebSocket, `soloist ctl`, directory dati/cache, scadenza build), `cjson`, `c-language`, `c-run-time-library-reference` (CRT MSVC), `c-cpp-building-reference` (opzioni `cl`/`link`), `spotify_web-api` (contratto di febbraio 2026), `libcurl` (opzioni `curl_easy_setopt`). `cmake` (comandi, proprietà, policy: verificare qui le scelte di `CMakeLists.txt`). **Non indicizzati:** uv, pytest, ruff. Prima di toccare il protocollo Soloist consultare `spotify_soloist`: una specifica di iterazione (quando presente in `tmp/`) non lo sostituisce. |
 | **kroki-diagrams** | Diagrammi e mappe per la documentazione (C4-PlantUML, Mermaid, PlantUML, ecc.) tramite Kroki. Non usarla nel codice dell'applicazione. |
 | **memory-updater** | Dopo modifiche rilevanti ad architettura, moduli o comandi, e obbligatoriamente prima di comprimere la sessione, per allineare `AGENTS.md`, `MEMORY.md` e `README.md`. |

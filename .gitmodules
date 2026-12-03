@@ -1,3 +1,6 @@
 [submodule "source_app/cJSON"]
 	path = source_app/cJSON
 	url = https://github.com/DaveGamble/cJSON
+[submodule "source_app/curl"]
+	path = source_app/curl
+	url = https://github.com/curl/curl

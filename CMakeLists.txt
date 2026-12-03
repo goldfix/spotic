@@ -60,7 +60,7 @@ set(SPOTIC_CORE_SOURCES
 # cJSON is a git submodule (see .gitmodules); vendoring was removed so there is
 # exactly one upstream copy in the tree.
 # ---------------------------------------------------------------------------
-set(SPOTIC_CJSON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/cJSON)
+set(SPOTIC_CJSON_DIR ${CMAKE_CURRENT_SOURCE_DIR}/source_app/cJSON)
 if(NOT EXISTS ${SPOTIC_CJSON_DIR}/cJSON.c OR NOT EXISTS ${SPOTIC_CJSON_DIR}/cJSON.h)
     message(FATAL_ERROR
         "cJSON submodule not initialised. Run: git submodule update --init --recursive")
@@ -72,7 +72,7 @@ add_library(spotic_cjson STATIC ${SPOTIC_CJSON_DIR}/cJSON.c)
 target_include_directories(spotic_cjson PUBLIC ${SPOTIC_CJSON_DIR})
 
 # ---------------------------------------------------------------------------
-# libcurl (HTTPS for the Spotify Web API). Windows builds the git submodule curl/ as a
+# libcurl (HTTPS for the Spotify Web API). Windows builds the git submodule source_app/curl/ as a
 # minimal static library on top of Schannel, so spotic.exe stays a single file with no DLLs.
 # Linux/macOS use the system libcurl by default; -DSPOTIC_USE_SYSTEM_CURL=OFF builds the
 # submodule everywhere. The submodule is never patched: every setting below is a documented
@@ -83,13 +83,13 @@ if(WIN32)
 else()
     set(SPOTIC_USE_SYSTEM_CURL_DEFAULT ON)
 endif()
-option(SPOTIC_USE_SYSTEM_CURL "Use the system libcurl instead of the curl/ submodule" ${SPOTIC_USE_SYSTEM_CURL_DEFAULT})
+option(SPOTIC_USE_SYSTEM_CURL "Use the system libcurl instead of the source_app/curl/ submodule" ${SPOTIC_USE_SYSTEM_CURL_DEFAULT})
 
 if(SPOTIC_USE_SYSTEM_CURL)
     find_package(CURL REQUIRED)
     set(SPOTIC_CURL_INCLUDE_DIRS "")
 else()
-    set(SPOTIC_CURL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/curl)
+    set(SPOTIC_CURL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/source_app/curl)
     if(NOT EXISTS ${SPOTIC_CURL_DIR}/CMakeLists.txt)
         message(FATAL_ERROR
             "curl submodule not initialised. Run: git submodule update --init --recursive "
@@ -97,7 +97,7 @@ else()
     endif()
     if(CMAKE_VERSION VERSION_LESS 3.18)
         message(FATAL_ERROR
-            "Building the curl/ submodule needs CMake >= 3.18 (found ${CMAKE_VERSION}); "
+            "Building the source_app/curl/ submodule needs CMake >= 3.18 (found ${CMAKE_VERSION}); "
             "'uv sync' installs a recent one in .venv")
     endif()
     set(BUILD_CURL_EXE OFF CACHE BOOL "" FORCE)

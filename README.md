@@ -137,20 +137,20 @@ Soloist builds expire 90 days after they were built. When `spotic` reports an ex
 | Build system | CMake >= 3.16 with the Ninja generator |
 | Python (tests) | 3.11 - 3.12, managed with [uv](https://docs.astral.sh/uv/) |
 | Runtime tools | `curl` and `tar` (only for `soloist-download`; built into Windows 10 1803+, `bsdtar` extracts the `.zip`) |
-| HTTPS (Web API) | libcurl: built from the `curl/` submodule on Windows (static, Schannel, no DLL); on Linux/macOS the system libcurl (`libcurl4-openssl-dev` / `libcurl-devel`; macOS ships it) |
+| HTTPS (Web API) | libcurl: built from the `source_app/curl/` submodule on Windows (static, Schannel, no DLL); on Linux/macOS the system libcurl (`libcurl4-openssl-dev` / `libcurl-devel`; macOS ships it) |
 | Supported Soloist platforms | Linux x86_64 / AArch64 / ARM32, macOS Apple Silicon, Windows x86_64 |
 
-`cJSON` and `curl` are git submodules (`cJSON/`, MIT; `curl/`, the curl license) compiled as dedicated
+`cJSON` and `curl` are git submodules (`source_app/cJSON/`, MIT; `source_app/curl/`, the curl license) compiled as dedicated
 CMake targets. Initialise them once after cloning:
 
 ```bash
 git submodule update --init --recursive
 ```
 
-Windows always builds `curl/` (a minimal static libcurl: HTTP(S) only, Windows' own TLS stack, no zlib,
+Windows always builds `source_app/curl/` (a minimal static libcurl: HTTP(S) only, Windows' own TLS stack, no zlib,
 no extra DLL; it needs CMake >= 3.18, which `uv sync` provides in `.venv`). Linux/macOS use the system
 libcurl by default; `-DSPOTIC_USE_SYSTEM_CURL=OFF` builds the submodule there too (then OpenSSL is
-needed). The `curl/` sources are never patched: every setting is one of curl's documented CMake options.
+needed). The `source_app/curl/` sources are never patched: every setting is one of curl's documented CMake options.
 
 ### Windows toolchain notes
 
@@ -201,7 +201,7 @@ Their only DLL imports are Windows system libraries (`WS2_32`, `bcrypt`, `CRYPT3
 The code paths that Windows does not compile (POSIX processes, termios, procfs, macOS libproc) can be
 checked from any host with `bash scripts/check_posix.sh`: it cross-compiles every source for Linux
 (x86_64, AArch64, ARM32) and macOS (arm64, x86_64) with the strict flags using zig's clang and the
-headers of the `curl/` submodule (`uvx`, compile only; running them still requires a real Linux/macOS
+headers of the `source_app/curl/` submodule (`uvx`, compile only; running them still requires a real Linux/macOS
 machine).
 
 ## Usage
@@ -739,8 +739,8 @@ python .agents/skills/release-packager/scripts/release.py 0.3.0 --package-only #
 ## Layout
 
 ```text
-cJSON/                upstream cJSON git submodule (MIT), built as spotic_cjson
-curl/                 upstream curl git submodule (libcurl, static on Windows); never patched
+source_app/cJSON/     upstream cJSON git submodule (MIT), built as spotic_cjson
+source_app/curl/      upstream curl git submodule (libcurl, static on Windows); never patched
 src/
   main.c              CLI parsing, directory/endpoint resolution, dispatch
   exit_codes.h        exit codes shared by all commands

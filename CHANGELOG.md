@@ -18,7 +18,7 @@ prima di lanciare la skill `release-packager`.
   contenitori, `album-tracks`, `playlist-items`, `artist-albums`, `show-episodes` (id o URI). Tabelle di testo
   con l'URI canonico di ogni riga, pronto per `spotic play`, oppure `--json`; opzioni `--limit`, `--offset`,
   `--after`. La paginazione è sempre costruita da `spotic`: gli URL `next` di Spotify non vengono mai richiesti.
-- HTTPS tramite libcurl (nuovo submodule `curl/`, statico con Schannel su Windows: sempre un solo `spotic.exe`;
+- HTTPS tramite libcurl (nuovo submodule `source_app/curl/`, statico con Schannel su Windows: sempre un solo `spotic.exe`;
   libcurl di sistema su Linux/macOS, opzione CMake `SPOTIC_USE_SYSTEM_CURL`). Solo `api.spotify.com` e
   `accounts.spotify.com`, verifica del certificato, nessun redirect seguito, risposte limitate a 2 MiB.
 - Contratto di febbraio 2026: `playlist-items` usa `/v1/playlists/{id}/items`; le playlist non proprie sono marcate

@@ -58,8 +58,8 @@ PACKAGE_DOCS = {
     "README.md": ROOT / "README.md",
     "LICENSE": ROOT / "LICENSE",
     "CHANGELOG.md": CHANGELOG,
-    "LICENSE-cJSON": ROOT / "cJSON" / "LICENSE",
-    "LICENSE-curl": ROOT / "curl" / "COPYING",
+    "LICENSE-cJSON": ROOT / "source_app" / "cJSON" / "LICENSE",
+    "LICENSE-curl": ROOT / "source_app" / "curl" / "COPYING",
 }
 
 # Machine identifiers expected in the executable header, per normalized architecture.
@@ -454,9 +454,9 @@ def main() -> int:
         raise SystemExit(
             "--package-only expects the version already bumped and committed; pull the bump commit, or run without --package-only on the development machine"
         )
-    if builds and not (ROOT / "cJSON" / "cJSON.c").is_file():
+    if builds and not (ROOT / "source_app" / "cJSON" / "cJSON.c").is_file():
         raise SystemExit("The cJSON submodule is missing: git submodule update --init --recursive")
-    if builds and not (ROOT / "curl" / "COPYING").is_file():
+    if builds and not (ROOT / "source_app" / "curl" / "COPYING").is_file():
         raise SystemExit("The curl submodule is missing: git submodule update --init --recursive")
 
     if args.dry_run:
