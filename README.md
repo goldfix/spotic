@@ -60,7 +60,7 @@ state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
 **Iteration 4.2 - the TUI shell**
 
 - `spotic` without a command opens a full-screen terminal UI wired to Soloist in real time: now playing
-  line (title, elapsed and total time, play/pause icon, shuffle and repeat), play/pause, previous/next
+  line (title and artist, elapsed and total time, play/pause icon, shuffle and repeat), play/pause, previous/next
   track, shuffle and repeat, a scrollable Help popup, resize handling. See [Terminal UI](#terminal-ui).
 - Checks before the screen opens (binary, Web API login, Soloist, pairing) report on stderr with the usual
   exit codes; a Soloist that `spotic` starts for the UI is stopped when it ends.
@@ -457,7 +457,7 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 | `Left` / `Right` | Previous / next track |
 | `S` | Shuffle on / off |
 | `T` | Repeat: off, then context, then track, then off again |
-| `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel) |
+| `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel). `A` in Artists (level 1) or `R` in Radio again switches the artists between A-Z order (the title reads `Artists (A-Z)`) and the order Spotify sends; the choice is shared by the two sections |
 | `F` or `/` | Open the search box (see below); from the results, go back to the box with the same text |
 | `Tab` | Move the focus between the two panels |
 | `Up` `Down` | Move the cursor of the focused panel by one row (nothing is played or fetched, except the next page near the end of what is loaded) |
@@ -473,7 +473,7 @@ What the panels show (every text is English):
 
 | Section | Levels |
 | :--- | :--- |
-| Artists | artists (name, genres or `n/a`) > albums of the artist (`Play all`, title, year) > tracks of the album (`Play all`, title, duration); at level 3 the left panel lists the albums, and choosing another one there loads its tracks |
+| Artists | artists (name, genres or `n/a`; the whole list is loaded in the background, up to 2000, and can be sorted A-Z with `A`; names are compared without regard to the case of ASCII letters, accented letters come after `z`) > albums of the artist (`Play all`, title, year) > tracks of the album (`Play all`, title, duration); at level 3 the left panel lists the albums, and choosing another one there loads its tracks |
 | Playlists | playlists (owner, `[play only]` when Spotify hides the items) > items (`Play all`, title, artist, duration; a local file is shown as `(local)` and cannot be played) |
 | Podcasts | shows (title and description over two or three lines) > episodes (title with `[played]`, release date, duration; there is no `Play all`: a show is not playable) |
 | Radio | the same artists as Artists; `Enter` starts that artist's radio (`spotify:station:artist:<id>`), stays on the list and marks the artist being listened to in both panels |

@@ -24,10 +24,10 @@
  * ASCII on purpose: arrows would not survive an ASCII-only terminal. */
 static const char *const k_help_lines[] = {
     "Sections",
-    "  A         Artists",
+    "  A         Artists (again: A-Z / Spotify order)",
     "  P         Playlists",
     "  C         Podcasts",
-    "  R         Radio",
+    "  R         Radio (again: A-Z / Spotify order)",
     "  F or /    Search the catalog (see below)",
     "",
     "Navigation",
@@ -587,6 +587,12 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
         out_cmd->repeat = (soloist_repeat_t)(((int)pb->repeat + 1) % 3);
         return true;
     case 'a':
+        if (app->section == TUI_SECTION_ARTISTS && !tui_search_active(&app->search) &&
+            tui_views_nav(&app->views, TUI_SECTION_ARTISTS)->level == 1U) {
+            (void)tui_views_toggle_artist_order(&app->views, app->section); /* already here: change the order */
+            app->dirty = true;
+            break;
+        }
         tui_app_select(app, TUI_SECTION_ARTISTS);
         break;
     case 'p':
@@ -596,6 +602,11 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
         tui_app_select(app, TUI_SECTION_PODCASTS);
         break;
     case 'r':
+        if (app->section == TUI_SECTION_RADIO && !tui_search_active(&app->search)) {
+            (void)tui_views_toggle_artist_order(&app->views, app->section);
+            app->dirty = true;
+            break;
+        }
         tui_app_select(app, TUI_SECTION_RADIO);
         break;
     case 'f':

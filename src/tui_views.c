@@ -50,6 +50,7 @@ static void tui_dataset_free(tui_dataset_t *ds)
 {
     if (ds != NULL) {
         free(ds->items);
+        free(ds->orig);
         free(ds);
     }
 }
@@ -154,6 +155,18 @@ int tui_dataset_append(tui_dataset_t *ds, const void *items, size_t n)
         ds->items = grown;
         ds->capacity = cap;
     }
+    if (ds->kind == TUI_WEB_ARTISTS) { /* the arrival rank lets the A-Z order be undone */
+        uint32_t *ranks = (uint32_t *)realloc(ds->orig, ds->capacity * sizeof(*ranks));
+        size_t i;
+
+        if (ranks == NULL) {
+            return -1;
+        }
+        ds->orig = ranks;
+        for (i = 0U; i < n; ++i) {
+            ds->orig[ds->count + i] = (uint32_t)(ds->count + i); /* count never exceeds TUI_LIST_MAX_ITEMS */
+        }
+    }
     memcpy(ds->items + ds->count * elem, items, n * elem);
     ds->count += n;
     return 0;
@@ -218,6 +231,12 @@ static tui_web_kind_t tui_root_kind(tui_section_t section)
     }
 }
 
+/** Title of the artists list: it says when it is not in the order Spotify sent it. */
+static const char *tui_artists_title(const tui_views_t *v)
+{
+    return v->artists_sorted ? "Artists (A-Z)" : "Artists";
+}
+
 static void tui_panel_set(tui_panel_desc_t *out, tui_web_kind_t kind, const char *id, const char *title)
 {
     out->kind = kind;
@@ -245,7 +264,7 @@ bool tui_views_panel(const tui_views_t *v, tui_section_t section, tui_focus_t pa
     switch (section) {
     case TUI_SECTION_ARTISTS:
         if (nav->level == 1U || (nav->level == 2U && left)) {
-            tui_panel_set(out, TUI_WEB_ARTISTS, "", "Artists");
+            tui_panel_set(out, TUI_WEB_ARTISTS, "", tui_artists_title(v));
         } else if (nav->level == 2U) {
             tui_panel_set(out, TUI_WEB_ARTIST_ALBUMS, nav->open_id[0], "Albums");
             tui_panel_play_all(out, "artist", nav->open_id[0]);
@@ -257,7 +276,7 @@ bool tui_views_panel(const tui_views_t *v, tui_section_t section, tui_focus_t pa
         }
         break;
     case TUI_SECTION_RADIO:
-        tui_panel_set(out, TUI_WEB_ARTISTS, "", "Artists");
+        tui_panel_set(out, TUI_WEB_ARTISTS, "", tui_artists_title(v));
         break;
     case TUI_SECTION_PLAYLISTS:
         if (nav->level == 1U || left) {
@@ -307,7 +326,7 @@ void tui_views_title(const tui_views_t *v, tui_section_t section, char *out, siz
     switch (section) {
     case TUI_SECTION_ARTISTS:
         if (nav->level == 1U) {
-            (void)snprintf(out, cap, "%s", "Artists");
+            (void)snprintf(out, cap, "%s", tui_artists_title(v));
         } else if (nav->level == 2U) {
             (void)snprintf(out, cap, "%s / Albums", nav->open_name[0]);
         } else {
@@ -548,10 +567,163 @@ static void tui_pump_panel(tui_views_t *v, tui_section_t section, tui_focus_t pa
     }
 }
 
+/** The artists list is loaded to its end whichever section is on screen: the A-Z order needs all of it. */
+static void tui_pump_artists(tui_views_t *v)
+{
+    tui_dataset_t *ds = tui_cache_peek(&v->cache, TUI_WEB_ARTISTS, "");
+
+    if (ds != NULL && ds->state == TUI_DS_READY && ds->has_next && ds->inflight_id == 0U &&
+        ds->count < TUI_LIST_MAX_ITEMS) {
+        (void)tui_post_page(v, ds);
+    }
+}
+
 static void tui_pump(tui_views_t *v, tui_section_t section)
 {
     tui_pump_panel(v, section, TUI_FOCUS_LEFT);
     tui_pump_panel(v, section, TUI_FOCUS_RIGHT);
+    tui_pump_artists(v);
+}
+
+/* ------------------------------------------------------------- artist order */
+
+/** Names compared byte by byte, the case of ASCII letters ignored. */
+static int tui_name_cmp(const char *a, const char *b)
+{
+    for (;; ++a, ++b) {
+        int ca = (unsigned char)*a;
+        int cb = (unsigned char)*b;
+
+        if (ca >= 'A' && ca <= 'Z') {
+            ca += 'a' - 'A';
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb += 'a' - 'A';
+        }
+        if (ca != cb) {
+            return (ca < cb) ? -1 : 1;
+        }
+        if (ca == 0) {
+            return 0;
+        }
+    }
+}
+
+/** True when artist `i` must come before artist `j` (a tie in the name keeps Spotify's order). */
+static bool tui_artist_before(const tui_dataset_t *ds, size_t i, size_t j, bool by_name)
+{
+    if (by_name) {
+        const spotify_artist_t *list = (const spotify_artist_t *)(const void *)ds->items;
+        const int cmp = tui_name_cmp(list[i].name, list[j].name);
+
+        if (cmp != 0) {
+            return cmp < 0;
+        }
+    }
+    return ds->orig[i] < ds->orig[j];
+}
+
+static void tui_remap_index(size_t *idx, const size_t *old_to_new, size_t n)
+{
+    if (*idx != TUI_IDX_NONE && *idx < n) {
+        *idx = old_to_new[*idx];
+    }
+}
+
+/**
+ * Puts the artists list in the order `v->artists_sorted` asks for (a stable merge sort of the positions, so the
+ * work is the same whatever the input) and moves every cursor that points into the list with its artist.
+ * Out of memory leaves the list as it was.
+ */
+static void tui_artists_reorder(tui_views_t *v)
+{
+    tui_dataset_t *ds = tui_cache_peek(&v->cache, TUI_WEB_ARTISTS, "");
+    const size_t n = (ds != NULL) ? ds->count : 0U;
+    const size_t elem = sizeof(spotify_artist_t);
+    size_t *perm;
+    size_t *tmp;
+    size_t *old_to_new;
+    unsigned char *items;
+    uint32_t *orig;
+    size_t width;
+    size_t i;
+
+    if (n < 2U || ds->orig == NULL || n > TUI_LIST_MAX_ITEMS) {
+        return;
+    }
+    perm = (size_t *)malloc(3U * n * sizeof(size_t));
+    items = (unsigned char *)malloc(n * elem);
+    orig = (uint32_t *)malloc(n * sizeof(*orig));
+    if (perm == NULL || items == NULL || orig == NULL) {
+        free(perm);
+        free(items);
+        free(orig);
+        return;
+    }
+    tmp = perm + n;
+    old_to_new = perm + 2U * n;
+    for (i = 0U; i < n; ++i) {
+        perm[i] = i;
+    }
+    for (width = 1U; width < n; width *= 2U) {
+        size_t lo;
+
+        for (lo = 0U; lo < n; lo += 2U * width) {
+            const size_t mid = (lo + width < n) ? lo + width : n;
+            const size_t hi = (lo + 2U * width < n) ? lo + 2U * width : n;
+            size_t l = lo;
+            size_t r = mid;
+            size_t k = lo;
+
+            while (l < mid && r < hi) {
+                tmp[k++] = tui_artist_before(ds, perm[r], perm[l], v->artists_sorted) ? perm[r++] : perm[l++];
+            }
+            while (l < mid) {
+                tmp[k++] = perm[l++];
+            }
+            while (r < hi) {
+                tmp[k++] = perm[r++];
+            }
+        }
+        memcpy(perm, tmp, n * sizeof(size_t));
+    }
+    for (i = 0U; i < n; ++i) {
+        memcpy(items + i * elem, ds->items + perm[i] * elem, elem);
+        orig[i] = ds->orig[perm[i]];
+        old_to_new[perm[i]] = i;
+    }
+    memcpy(ds->items, items, n * elem);
+    memcpy(ds->orig, orig, n * sizeof(*orig));
+    /* Level 1 of Artists and of Radio, and the artists on the left of level 2 of Artists. */
+    tui_remap_index(&v->nav[0].cur[0][TUI_FOCUS_LEFT].selected, old_to_new, n);
+    tui_remap_index(&v->nav[0].cur[0][TUI_FOCUS_RIGHT].selected, old_to_new, n);
+    tui_remap_index(&v->nav[0].cur[1][TUI_FOCUS_LEFT].selected, old_to_new, n);
+    tui_remap_index(&v->nav[0].open_idx[0], old_to_new, n);
+    tui_remap_index(&v->nav[3].cur[0][TUI_FOCUS_LEFT].selected, old_to_new, n);
+    tui_remap_index(&v->nav[3].cur[0][TUI_FOCUS_RIGHT].selected, old_to_new, n);
+    free(perm);
+    free(items);
+    free(orig);
+}
+
+bool tui_views_toggle_artist_order(tui_views_t *v, tui_section_t section)
+{
+    tui_nav_t *nav = tui_nav_mut(v, section);
+    unsigned panel;
+
+    v->artists_sorted = !v->artists_sorted;
+    tui_artists_reorder(v);
+    if (nav != NULL) {
+        for (panel = 0U; panel < 2U; ++panel) { /* the artist stays on screen, in the middle when it can */
+            tui_cursor_t *cur = &nav->cur[nav->level - 1U][panel];
+            const size_t half = tui_views_viewport_lines(v, section, (tui_focus_t)panel) / 2U;
+
+            cur->scroll_top = (cur->selected > half) ? cur->selected - half : 0U;
+            tui_fix_scroll(v, section, (tui_focus_t)panel);
+        }
+    }
+    tui_pump(v, section);
+    return true;
 }
 
 uint64_t tui_views_new_request_id(tui_views_t *v)
@@ -736,6 +908,9 @@ bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web
         ds->has_next = info->has_next && info->count > 0U && ds->count < TUI_LIST_MAX_ITEMS;
         ds->next_offset = info->next_offset;
         (void)snprintf(ds->next_after, sizeof(ds->next_after), "%s", info->next_after);
+        if (res->kind == TUI_WEB_ARTISTS && v->artists_sorted) {
+            tui_artists_reorder(v); /* the new page takes its place among the others */
+        }
     } else if (res->http_status == 403L && res->kind == TUI_WEB_PLAYLIST_ITEMS) {
         ds->state = TUI_DS_READY;
         ds->restricted_403 = true;

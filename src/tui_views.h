@@ -93,6 +93,7 @@ typedef struct {
     bool restricted_403;      /**< The items of a playlist are not readable (HTTP 403): play-only. */
     bool loading_more;        /**< A page after the first one is in flight. */
     uint64_t inflight_id;     /**< request_id awaited, 0 when none. */
+    uint32_t *orig;           /**< Artists list only: where each item stood in the order Spotify sent it (capacity >= `count`). */
     uint64_t loaded_at_ms;    /**< When the first page arrived (TTL). */
     uint64_t last_used;       /**< LRU stamp. */
     char error[TUI_WEB_ERROR_CAP];
@@ -155,6 +156,7 @@ typedef struct {
 typedef struct {
     tui_cache_t cache;
     tui_nav_t nav[4];                         /**< Artists, Playlists, Podcasts, Radio. */
+    bool artists_sorted;                      /**< The artists list (Artists and Radio) is in A-Z order instead of Spotify's. */
     char radio_id[SPOTIFY_ID_CAP];            /**< Artist whose radio was started from the Radio section. */
     char radio_name[SPOTIFY_NAME_CAP];
     unsigned cols;
@@ -223,7 +225,8 @@ void tui_views_title(const tui_views_t *v, tui_section_t section, char *out, siz
 
 /**
  * @brief Switches to level 1 of `section` (cursors of level 1 are kept) and requests its root list when
- *        it is not cached or too old.
+ *        it is not cached or too old. The artists list is always loaded to its end (up to TUI_LIST_MAX_ITEMS),
+ *        page after page, whichever section is on screen, so that the A-Z order is complete.
  * @return true when the picture changed.
  */
 bool tui_views_select_section(tui_views_t *v, tui_section_t section, uint64_t now_ms);
@@ -246,6 +249,17 @@ bool tui_views_move(tui_views_t *v, tui_section_t section, tui_focus_t focus, tu
  */
 bool tui_views_enter(tui_views_t *v, tui_section_t section, tui_focus_t *focus, uint64_t now_ms, char *out_uri,
                      size_t uri_cap);
+
+/**
+ * @brief Switches the artists list (shared by Artists and Radio) between Spotify's order and A-Z order (names
+ *        compared without regard to the case of ASCII letters; other characters by their bytes, so accented
+ *        letters follow "z"). Every cursor that points into the list follows its artist. The whole list is
+ *        loaded in the background (see tui_views_select_section()), and each page that arrives is placed
+ *        in the chosen order.
+ * @param section The section on screen (Artists or Radio): its cursors are centred on the artist they hold.
+ * @return true (the picture changed).
+ */
+bool tui_views_toggle_artist_order(tui_views_t *v, tui_section_t section);
 
 /**
  * @brief Esc: goes up one level. The cursors return to what was open (the artist on the left, at level 2 also

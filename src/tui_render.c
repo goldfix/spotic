@@ -177,7 +177,7 @@ unsigned tui_format_now_playing(const tui_app_t *app, uint64_t now_ms, unsigned 
     const char *repeat = (pb->repeat == SOLOIST_REPEAT_CONTEXT) ? "RPT:CTX"
                          : (pb->repeat == SOLOIST_REPEAT_TRACK)  ? "RPT:TRK"
                                                                  : "RPT:OFF";
-    const char *title = pb->has_track ? (pb->title[0] != '\0' ? pb->title : "Unknown") : "No Song";
+    char title[SOLOIST_TITLE_CAP + SOLOIST_ARTIST_CAP + 4U];
     char elapsed[24];
     char duration[24];
     char fitted[TUI_LINE_CAP];
@@ -189,6 +189,14 @@ unsigned tui_format_now_playing(const tui_app_t *app, uint64_t now_ms, unsigned 
 
     if (cap == 0U) {
         return 0U;
+    }
+    /* "Title - Artist": the artist is what tells the songs of a radio apart. It is cut first when the room is short. */
+    if (!pb->has_track) {
+        (void)snprintf(title, sizeof(title), "No Song");
+    } else if (pb->artist[0] != '\0') {
+        (void)snprintf(title, sizeof(title), "%s - %s", pb->title[0] != '\0' ? pb->title : "Unknown", pb->artist);
+    } else {
+        (void)snprintf(title, sizeof(title), "%s", pb->title[0] != '\0' ? pb->title : "Unknown");
     }
     spotify_format_duration(pb->has_track ? soloist_playback_position_at(pb, now_ms) : 0U, elapsed, sizeof(elapsed));
     spotify_format_duration(pb->has_track ? pb->duration_ms : 0U, duration, sizeof(duration));

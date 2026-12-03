@@ -5312,6 +5312,7 @@ static void test_tui_key_map(void)
         app.views.nav[1].level = 2U;
         app.views.nav[2].level = 2U;
         app.dirty = false;
+        app.section = (expected[i] == TUI_SECTION_PLAYLISTS) ? TUI_SECTION_PODCASTS : TUI_SECTION_PLAYLISTS; /* coming from elsewhere */
         CHECK(press_none(&app, key_char(sections[i])));
         CHECK(app.section == expected[i] && app.focus == TUI_FOCUS_LEFT && tui_views_nav(&app.views, expected[i])->level == 1U && app.dirty);
     }
@@ -5650,7 +5651,7 @@ static void test_tui_layout_text_and_now_playing(void)
     /* Now Playing: the exact format, playing and paused. */
     app_with_song(&app, 80U, 24U, false);
     CHECK(tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out)) == tui_display_width(out));
-    CHECK_STR(out, "00:45 | My Song | 03:30 | \xE2\x96\xB6 | SHF:ON | RPT:CTX");
+    CHECK_STR(out, "00:45 | My Song - Artist One, Artist Two | 03:30 | \xE2\x96\xB6 | SHF:ON | RPT:CTX");
     (void)tui_format_now_playing(&app, 3000U, 100U, out, sizeof(out));
     CHECK(strncmp(out, "00:47 | My Song", 15U) == 0);
     snprintf(app.snap.playback.status, sizeof(app.snap.playback.status), "%s", "paused");
@@ -5659,7 +5660,7 @@ static void test_tui_layout_text_and_now_playing(void)
     app.snap.playback.position_ms = 45000U;
     app.snap.playback.position_updated_ms = 1000U;
     (void)tui_format_now_playing(&app, 90000U, 100U, out, sizeof(out)); /* frozen while paused */
-    CHECK_STR(out, "00:45 | My Song | 03:30 | \xE2\x8F\xB8 | SHF:OFF | RPT:TRK");
+    CHECK_STR(out, "00:45 | My Song - Artist One, Artist Two | 03:30 | \xE2\x8F\xB8 | SHF:OFF | RPT:TRK");
     CHECK(strstr(out, "\xE2\x96\xA0") == NULL); /* never a stop square */
     app.snap.playback.repeat = SOLOIST_REPEAT_OFF;
     (void)tui_format_now_playing(&app, 90000U, 100U, out, sizeof(out));
@@ -5668,10 +5669,10 @@ static void test_tui_layout_text_and_now_playing(void)
     /* ASCII mode swaps the icons. */
     app.ascii = true;
     (void)tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out));
-    CHECK_STR(out, "00:45 | My Song | 03:30 | || | SHF:OFF | RPT:OFF");
+    CHECK_STR(out, "00:45 | My Song - Artist One, Artist Two | 03:30 | || | SHF:OFF | RPT:OFF");
     snprintf(app.snap.playback.status, sizeof(app.snap.playback.status), "%s", "playing");
     (void)tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out));
-    CHECK_STR(out, "00:45 | My Song | 03:30 | > | SHF:OFF | RPT:OFF");
+    CHECK_STR(out, "00:45 | My Song - Artist One, Artist Two | 03:30 | > | SHF:OFF | RPT:OFF");
     app.ascii = false;
 
     /* No track: placeholders; any non-playing status shows the pause icon. */
@@ -5688,7 +5689,21 @@ static void test_tui_layout_text_and_now_playing(void)
     app.snap.playback.position_ms = 3661000U;
     app.snap.playback.position_updated_ms = 1000U;
     (void)tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out));
-    CHECK(strncmp(out, "1:01:01 | My Song | 1:01:40 |", 29U) == 0);
+    CHECK(strncmp(out, "1:01:01 | My Song - Artist One, Artist Two | 1:01:40 |", 52U) == 0);
+
+    /* The artist follows the title; without one, or without a title, only what is known is shown. */
+    app_with_song(&app, 80U, 24U, false);
+    app.snap.playback.artist[0] = '\0';
+    (void)tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out));
+    CHECK(strncmp(out, "00:45 | My Song | 03:30", 23U) == 0 && strstr(out, " - ") == NULL);
+    app_with_song(&app, 80U, 24U, false);
+    app.snap.playback.title[0] = '\0';
+    (void)tui_format_now_playing(&app, 1000U, 100U, out, sizeof(out));
+    CHECK(strncmp(out, "00:45 | Unknown - Artist One, Artist Two | 03:30", 47U) == 0);
+    /* A narrow line cuts the artist first: the title stays whole while the cut text is long enough. */
+    app_with_song(&app, 80U, 24U, false);
+    (void)tui_format_now_playing(&app, 1000U, 55U, out, sizeof(out));
+    CHECK(strstr(out, "My Song - Art") != NULL && strstr(out, "\xE2\x80\xA6") != NULL && strstr(out, "Two") == NULL);
 
     /* A long title is cut with "...", the times, the icon and both badges stay whole at every width. */
     app_with_song(&app, 80U, 24U, false);
@@ -7195,12 +7210,12 @@ static void test_v43_cursor_and_paging(void)
     v43_id(TUI_WEB_ARTISTS, 9U, id, sizeof(id));
     CHECK(at >= 0 && strcmp(app.views.outbox[at].after, id) == 0);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 10U, 50U, true));
-    CHECK(app.views.outbox_count == 0U); /* 60 items fill the panel and the cursor is far from the end */
+    CHECK(app.views.outbox_count == 1U); /* the artists list is loaded to its end, page after page, cursor or not */
     for (i = 0U; i < 56U; ++i) {
         v43_tap(&app, TUI_KEY_DOWN);
     }
-    CHECK(app.views.outbox_count == 0U && nav->cur[0][TUI_FOCUS_LEFT].selected == 56U);
-    v43_tap(&app, TUI_KEY_DOWN); /* 3 rows from the end: the next page is requested, once */
+    CHECK(app.views.outbox_count == 1U && nav->cur[0][TUI_FOCUS_LEFT].selected == 56U);
+    v43_tap(&app, TUI_KEY_DOWN); /* near the end: still the one request in flight, never a second one */
     CHECK(app.views.outbox_count == 1U);
     v43_tap(&app, TUI_KEY_DOWN);
     CHECK(app.views.outbox_count == 1U);
@@ -9367,6 +9382,199 @@ static void test_v44_web_worker(void)
     platform_net_cleanup();
 }
 
+/* --------------------------------------------------------------- artist order */
+
+/** Names of the artists list as the panels show them, in the order they are stored. */
+static void vao_names(const tui_app_t *app, char *out, size_t cap)
+{
+    const tui_dataset_t *ds = tui_cache_peek(&app->views.cache, TUI_WEB_ARTISTS, "");
+    size_t i;
+    size_t used = 0U;
+
+    out[0] = '\0';
+    for (i = 0U; ds != NULL && i < ds->count; ++i) {
+        const spotify_artist_t *a = (const spotify_artist_t *)(const void *)(ds->items + i * sizeof(*a));
+        const int n = snprintf(out + used, cap - used, "%s%s", i == 0U ? "" : ",", a->name + 7); /* "Artist " is 7 bytes */
+
+        if (n < 0 || (size_t)n >= cap - used) {
+            break;
+        }
+        used += (size_t)n;
+    }
+}
+
+static void test_artist_order(void)
+{
+    tui_app_t app;
+    char names[256];
+    const tui_nav_t *nav;
+    tui_panel_desc_t desc;
+    tui_web_request_t req;
+    unsigned step;
+
+    /* The first press of A (already in Artists) sorts A-Z, the cursor follows its artist, the second restores Spotify's order. */
+    tui_app_init(&app, 80U, 24U, false);
+    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
+    vao_names(&app, names, sizeof(names));
+    CHECK_STR(names, "0,1,2,3,4,5,6,7,8,9,10,11");
+    CHECK(tui_views_panel(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT, &desc) && strcmp(desc.title, "Artists") == 0);
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN); /* on "Artist 3" */
+    app.dirty = false;
+    CHECK(press_none(&app, key_char('a')) && app.dirty && app.views.artists_sorted && app.section == TUI_SECTION_ARTISTS);
+    vao_names(&app, names, sizeof(names));
+    CHECK_STR(names, "0,1,10,11,2,3,4,5,6,7,8,9"); /* text order: "Artist 10" comes before "Artist 2" */
+    CHECK(nav->cur[0][TUI_FOCUS_LEFT].selected == 5U && nav->cur[0][TUI_FOCUS_RIGHT].selected == 5U);
+    CHECK(tui_views_panel(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT, &desc) && strcmp(desc.title, "Artists (A-Z)") == 0);
+    {
+        char title[64];
+
+        tui_views_title(&app.views, TUI_SECTION_ARTISTS, title, sizeof(title));
+        CHECK_STR(title, "Artists (A-Z)");
+    }
+    CHECK(press_none(&app, key_char('A')) && !app.views.artists_sorted);
+    vao_names(&app, names, sizeof(names));
+    CHECK_STR(names, "0,1,2,3,4,5,6,7,8,9,10,11");
+    CHECK(nav->cur[0][TUI_FOCUS_LEFT].selected == 3U);
+    tui_app_free(&app);
+
+    /* Case is ignored, a tie keeps Spotify's order, non-ASCII letters follow "z". */
+    {
+        static const char *const k_names[] = {"bravo", "Alpha", "\xC3\x89lair", "alpha", "Zulu"};
+        tui_dataset_t *ds;
+        size_t i;
+
+        tui_app_init(&app, 80U, 24U, false);
+        CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 5U, false));
+        ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+        for (i = 0U; ds != NULL && i < 5U; ++i) {
+            spotify_artist_t *a = (spotify_artist_t *)(void *)(ds->items + i * sizeof(*a));
+
+            (void)snprintf(a->name, sizeof(a->name), "%s", k_names[i]);
+        }
+        CHECK(press_none(&app, key_char('a')));
+        CHECK(ds != NULL && strcmp(((spotify_artist_t *)(void *)ds->items)[0].name, "Alpha") == 0 &&
+              strcmp(((spotify_artist_t *)(void *)ds->items)[1].name, "alpha") == 0 &&
+              strcmp(((spotify_artist_t *)(void *)ds->items)[2].name, "bravo") == 0 &&
+              strcmp(((spotify_artist_t *)(void *)ds->items)[3].name, "Zulu") == 0 &&
+              strcmp(((spotify_artist_t *)(void *)ds->items)[4].name, "\xC3\x89lair") == 0);
+        CHECK(press_none(&app, key_char('a')) && strcmp(((spotify_artist_t *)(void *)ds->items)[0].name, "bravo") == 0 &&
+              strcmp(((spotify_artist_t *)(void *)ds->items)[4].name, "Zulu") == 0);
+        tui_app_free(&app);
+    }
+
+    /* The whole list is loaded whichever section is on screen, and every page lands in the chosen order. */
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(press_none(&app, key_char('a')) && app.views.artists_sorted); /* sorted before anything arrived */
+    CHECK(press_none(&app, key_char('p')) && app.section == TUI_SECTION_PLAYLISTS);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, true)); /* answered while Playlists is on screen */
+    CHECK(v43_take(&app.views, TUI_WEB_ARTISTS, "", &req) && req.offset == 12U); /* the next page was asked for at once */
+    app.views.outbox_count = 0U;
+    CHECK(tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "")->inflight_id == req.request_id);
+    {
+        tui_web_result_t res;
+        spotify_page_info_t info;
+        spotify_artist_t more[3];
+        unsigned i;
+
+        for (i = 0U; i < 3U; ++i) {
+            v43_item(TUI_WEB_ARTISTS, &more[i], 12U + i);
+        }
+        memset(&info, 0, sizeof(info));
+        info.count = 3U;
+        info.fetched = 3U;
+        memset(&res, 0, sizeof(res));
+        res.request_id = req.request_id;
+        res.kind = TUI_WEB_ARTISTS;
+        res.status = SPOTIFY_OK;
+        v43_set_page(&res, &info, more);
+        CHECK(tui_views_apply_result(&app.views, app.section, &res, app.now_ms));
+    }
+    vao_names(&app, names, sizeof(names));
+    CHECK_STR(names, "0,1,10,11,12,13,14,2,3,4,5,6,7,8,9");
+    CHECK(app.views.outbox_count == 0U); /* the list ended */
+    CHECK(press_none(&app, key_char('a')) && app.section == TUI_SECTION_ARTISTS && app.views.artists_sorted); /* from elsewhere: only selects */
+    tui_app_free(&app);
+
+    /* Radio shares the list: R already in Radio changes the order for both, and every cursor into the list follows. */
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
+    CHECK(press_none(&app, key_char('r')) && app.section == TUI_SECTION_RADIO && !app.views.artists_sorted);
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN); /* "Artist 4" */
+    CHECK(press_none(&app, key_char('r')) && app.views.artists_sorted && app.section == TUI_SECTION_RADIO);
+    nav = tui_views_nav(&app.views, TUI_SECTION_RADIO);
+    CHECK(nav->cur[0][TUI_FOCUS_LEFT].selected == 6U && nav->cur[0][TUI_FOCUS_RIGHT].selected == 6U);
+    CHECK(tui_views_panel(&app.views, TUI_SECTION_RADIO, TUI_FOCUS_LEFT, &desc) && strcmp(desc.title, "Artists (A-Z)") == 0);
+    CHECK(press_none(&app, key_char('a')) && app.section == TUI_SECTION_ARTISTS && app.views.artists_sorted); /* the order is kept */
+    CHECK(press_none(&app, key_char('r')) && app.section == TUI_SECTION_RADIO && app.views.artists_sorted);
+    tui_app_free(&app);
+
+    /* An artist opened at level 2 stays the opened one, whatever the order. */
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN); /* "Artist 2" */
+    v43_tap(&app, TUI_KEY_ENTER);
+    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+    CHECK(nav->level == 2U && nav->open_idx[0] == 2U);
+    CHECK(tui_views_toggle_artist_order(&app.views, TUI_SECTION_ARTISTS));
+    CHECK(nav->open_idx[0] == 4U && nav->cur[1][TUI_FOCUS_LEFT].selected == 4U); /* 0,1,10,11,2 */
+    {
+        const tui_dataset_t *ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+
+        CHECK(nav->level == 2U && ds != NULL && strcmp(nav->open_id[0], ((const spotify_artist_t *)(const void *)ds->items)[4].id) == 0);
+    }
+    CHECK(tui_views_toggle_artist_order(&app.views, TUI_SECTION_ARTISTS) && nav->open_idx[0] == 2U);
+    /* At level 2 the key A goes up to level 1, as before (nothing is re-sorted). */
+    CHECK(press_none(&app, key_char('a')) && nav->level == 1U && !app.views.artists_sorted);
+    tui_app_free(&app);
+
+    /* The search results take the keys A and R as they always did: they close the search and select the section. */
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
+    tui_search_open(&app.search);
+    app.search.mode = TUI_SEARCH_RESULTS;
+    CHECK(press_none(&app, key_char('a')) && !app.views.artists_sorted && app.search.mode == TUI_SEARCH_OFF);
+    CHECK(press_none(&app, key_char('r')) && app.section == TUI_SECTION_RADIO);
+    tui_search_open(&app.search);
+    app.search.mode = TUI_SEARCH_RESULTS;
+    CHECK(press_none(&app, key_char('r')) && !app.views.artists_sorted && app.search.mode == TUI_SEARCH_OFF);
+    tui_app_free(&app);
+
+    /* In a long list the artist stays on screen after the change, about the middle of the panel. */
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 60U, false));
+    CHECK(press_none(&app, key_char('r')));
+    for (step = 0U; step < 40U; ++step) {
+        v43_tap(&app, TUI_KEY_DOWN);
+    }
+    nav = tui_views_nav(&app.views, TUI_SECTION_RADIO);
+    CHECK(press_none(&app, key_char('r')) && app.views.artists_sorted);
+    {
+        const size_t sel = nav->cur[0][TUI_FOCUS_LEFT].selected;
+        const size_t top = nav->cur[0][TUI_FOCUS_LEFT].scroll_top;
+        const size_t lines = tui_views_viewport_lines(&app.views, TUI_SECTION_RADIO, TUI_FOCUS_LEFT);
+
+        CHECK(sel >= top && sel < top + lines && sel - top == lines / 2U);
+    }
+    tui_app_free(&app);
+
+    /* The Help says how to change the order. */
+    {
+        unsigned found = 0U;
+
+        for (step = 0U; step < tui_help_line_count(); ++step) {
+            found += (strstr(tui_help_line(step), "A-Z") != NULL) ? 1U : 0U;
+        }
+        CHECK(found == 2U);
+    }
+}
+
 static void run_iteration_4_4_tests(void)
 {
     test_v44_editing();
@@ -9380,6 +9588,7 @@ static void run_iteration_4_4_tests(void)
     test_v44_resize_everywhere();
     test_v44_parsers();
     test_v44_web_worker();
+    test_artist_order();
 }
 
 int main(int argc, char **argv)

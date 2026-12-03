@@ -126,6 +126,13 @@ prima di lanciare la skill `release-packager`.
 - Il messaggio di `play` per un URI non valido elenca anche `artist` e le forme radio.
 - Gli elementi `--json` delle tracce contengono anche `album` (stringa vuota fuori dai risultati di ricerca).
 - Il messaggio per `--addr`/`--port` fuori contesto elenca i sei comandi Soloist che li accettano.
+- Artists e Radio: la lista degli artisti seguiti viene scaricata per intero in background (fino a 2000, pagina dopo pagina, in
+  qualunque sezione ci si trovi) e `A` (gia' in Artists, livello 1) o `R` (gia' in Radio) alterna l'ordine alfabetico (`Artists (A-Z)`) e
+  quello di Spotify, che non ha parametri di ordinamento ne' un ordine documentato. L'ordine e' unico per le due sezioni (la lista e'
+  la stessa); il cursore, l'artista aperto e la posizione nel pannello seguono l'artista. Il confronto ignora le maiuscole ASCII; le
+  lettere accentate vengono dopo la `z`. Dal livello 2 o 3 di Artists `A` risale al livello 1, come prima.
+- La riga Now Playing della TUI mostra `Titolo - Artista` (con piu' artisti: `Titolo - A, B`): serve soprattutto nella Radio,
+  dove ogni brano e' di un artista diverso. Se manca la riga e' stretta, si taglia prima l'artista; senza artista resta il solo titolo.
 
 ### Corretto
 - TUI (revisione 4.3): al livello 3 degli artisti, aprire piu' di 32 album dal pannello sinistro espelleva dalla

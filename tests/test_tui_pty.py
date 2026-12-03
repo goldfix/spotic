@@ -231,7 +231,7 @@ async def test_start_shows_the_skeleton_and_quit_restores_the_terminal(sdir: Pat
     assert lines[29].startswith("\u2570") and lines[29].endswith("\u256f")
     assert "(F)ind / Search:" in lines[1] and "(A)rtist - (P)laylist" in lines[2] and "Pod(C)ast - (R)adio" in lines[3]
     assert "Artists" in lines[1].split("\u2502")[2]  # the section title opens the header on the right
-    assert re.search(r"00:00 \| Mock Song \| 03:30 \| \u23f8 \| SHF:OFF \| RPT:OFF", lines[2])
+    assert re.search(r"00:00 \| Mock Song - Mock Artist \| 03:30 \| \u23f8 \| SHF:OFF \| RPT:OFF", lines[2])
     assert "(Space)Play/Pause" in lines[28] or "Play/Pause(Space)" in lines[28]
     assert await until(session, "Artist 14")  # the followed artists arrive from the Web API
     assert "Loading..." not in session.snapshot()
@@ -641,6 +641,33 @@ async def test_artists_other_entries_and_left_panel_choices(sdir: Path, soloist:
     assert len(webapi.requests_to("/v1/me/following")) == 1  # the list came from the cache
 
 
+def artist_rows_in_order(text: str, first: str, second: str) -> bool:
+    """True when the row of `first` comes above the row of `second` (the same list is drawn twice at level 1)."""
+    lines = text.splitlines()
+    rows = {name: next((i for i, line in enumerate(lines) if f"{name} " in line + " " or line.rstrip().endswith(name)), -1) for name in (first, second)}
+    return 0 <= rows[first] < rows[second]
+
+
+async def test_a_and_r_again_switch_between_a_z_and_spotify_order(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    assert await until(session, "Artist 14")
+    assert artist_rows_in_order(session.snapshot(), "Artist 2", "Artist 10")  # Spotify's order first
+
+    session.send(b"a")  # already in Artists: change the order
+    assert await until(session, "Artists (A-Z)")
+    assert await until(session, lambda t: artist_rows_in_order(t, "Artist 10", "Artist 2"))
+    session.send(b"r")  # from another section: only selects, the order is the same list
+    assert await until(session, lambda t: "Radio Artists" in t and "Artists (A-Z)" in t)
+    assert artist_rows_in_order(session.snapshot(), "Artist 10", "Artist 2")
+    session.send(b"R")  # already in Radio: back to Spotify's order
+    assert await until(session, lambda t: "(A-Z)" not in t and artist_rows_in_order(t, "Artist 2", "Artist 10"))
+    session.send(b"a")  # a different section's key: selects Artists, does not change the order
+    assert await until(session, lambda t: "(F)ind / Search:" in t and "Artists" in t)
+    assert "(A-Z)" not in session.snapshot()
+    assert len(webapi.requests_to("/v1/me/following")) == 1  # sorting is local
+    assert await exit_code(session, 0.2) is None
+
+
 async def test_radio_starts_the_station_and_marks_the_artist(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
     session = launch_explicit(sessions, sdir, soloist)
     assert await until(session, "Artist 14")
@@ -664,6 +691,17 @@ async def test_radio_starts_the_station_and_marks_the_artist(sdir: Path, soloist
     session.send(b"\r")
     assert await played(soloist, f"spotify:station:artist:{make_id('artist', 2)}")
     assert await until(session, lambda t: "Radio / Artist 2" in t and t.count("\u25b6 Artist 2") == 2 and "\u25b6 Artist 1" not in t)
+
+    # The radio plays other artists' songs: the Now Playing line names the artist of each one.
+    radio_track = {
+        "uri": OTHER_TRACK["uri"],
+        "decorations": {
+            "identity": {"name": "Radio Tune"},
+            "creators": [{"entity": {"entity_type": "artist", "decorations": {"identity": {"name": "Some Singer"}}}}],
+        },
+    }
+    await soloist.broadcast({"type": "track_changed", "item": radio_track})
+    assert await until(session, lambda t: "Radio Tune - Some Singer" in t)
     assert await exit_code(session, 0.2) is None
 
 
