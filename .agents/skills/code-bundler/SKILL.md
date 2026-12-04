@@ -26,10 +26,10 @@ python -B .agents/skills/code-bundler/scripts/bundle.py --out tmp/altro # altra 
 | `spotify` | `spotify_*` |
 | `soloist` | `soloist_*` |
 | `platform` | `platform*` |
-| `core` | tutto il resto (`main`, `endpoint`, `exit_codes`, `uri_parser`, `ws_client`, `crypto_util`, `http_client`): **copiati uno a uno** con il loro nome, non uniti (`--merge-core` li unisce in `core.txt`) |
+| `other` | tutto il resto (`main`, `endpoint`, `exit_codes`, `uri_parser`, `ws_client`, `crypto_util`, `http_client`) -> `other.txt` |
 
 Per cambiare i gruppi basta modificare la lista `GROUPS` in `scripts/bundle.py`. Ogni file nuovo di `src/` finisce
-da solo nel gruppo giusto per prefisso, o in `core`.
+da solo nel gruppo giusto per prefisso, o in `other`.
 
 ## Note
 

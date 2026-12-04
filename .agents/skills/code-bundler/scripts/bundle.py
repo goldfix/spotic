@@ -17,17 +17,15 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[4]
 
-# Regole in ordine: la prima che combacia vince. Quello che non combacia va in "core".
+# Regole in ordine: la prima che combacia vince. Quello che non combacia va in "other".
 GROUPS: list[tuple[str, list[str]]] = [
     ("tui", ["tui_*"]),
     ("spotify", ["spotify_*"]),
     ("soloist", ["soloist_*"]),
     ("platform", ["platform*"]),
 ]
-DEFAULT_GROUP = "core"
+DEFAULT_GROUP = "other"
 EXTENSIONS = {".c", ".h"}
-# I file senza gruppo di prefisso vengono copiati uno a uno (stesso nome), non uniti; --merge-core li unisce in core.txt.
-COPY_GROUPS = {DEFAULT_GROUP}
 
 
 def group_of(name: str) -> str:
@@ -77,7 +75,6 @@ def main() -> int:
     ap.add_argument("--out", default="tmp/review", help="cartella di output (default: tmp/review)")
     ap.add_argument("--only", nargs="*", metavar="GRUPPO", help="solo questi gruppi (es. tui spotify)")
     ap.add_argument("--max-kb", type=int, default=0, help="divide i gruppi piu' grandi di N KiB (0 = mai)")
-    ap.add_argument("--merge-core", action="store_true", help="unisce anche i file senza prefisso in core.txt invece di copiarli")
     ap.add_argument("--list", action="store_true", help="mostra i gruppi senza scrivere nulla")
     args = ap.parse_args()
 
@@ -110,14 +107,7 @@ def main() -> int:
     out.mkdir(parents=True)
 
     index = ["Indice dei file uniti (ogni file e' introdotto da una riga 'FILE: percorso').", ""]
-    copy_groups = set() if args.merge_core else COPY_GROUPS
     for g, files in groups.items():
-        if g in copy_groups:
-            for f in files:
-                shutil.copyfile(f, out / f.name)
-            index.append(f"{g} (copiati senza unire): " + ", ".join(f.name for f in files))
-            print(f"{g:9} {len(files):3} file copiati uno a uno")
-            continue
         chunks = [(f, render(f, ROOT)) for f in files]
         parts = split_parts(chunks, args.max_kb * 1024)
         for i, part in enumerate(parts, 1):

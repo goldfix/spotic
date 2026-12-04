@@ -143,7 +143,7 @@ spotic/
 
 | Skill | Quando usarla |
 | :--- | :--- |
-| **code-bundler** | Unisce i sorgenti di `src/` in file `.txt` per prefisso (`tui_*` -> `tui.txt`, ecc.; i file senza prefisso copiati tali e quali) in `tmp/review/`, per darli a un altro modello per una verifica. `python -B .agents/skills/code-bundler/scripts/bundle.py [--list] [--only G] [--max-kb N]`. |
+| **code-bundler** | Unisce i sorgenti di `src/` in file `.txt` per prefisso (`tui_*` -> `tui.txt`, ecc.; i file senza prefisso in `other.txt`) in `tmp/review/`, per darli a un altro modello per una verifica. `python -B .agents/skills/code-bundler/scripts/bundle.py [--list] [--only G] [--max-kb N]`. |
 | **docs-mcp** | Documentazione aggiornata tramite il server MCP `docs-mcp-server`, sempre via `codemode`. Indicizzati e rilevanti qui: `spotify_soloist` (protocollo WebSocket, `soloist ctl`, directory dati/cache, scadenza build), `cjson`, `c-language`, `c-run-time-library-reference` (CRT MSVC), `c-cpp-building-reference` (opzioni `cl`/`link`), `spotify_web-api` (contratto di febbraio 2026), `libcurl` (opzioni `curl_easy_setopt`). `cmake` (comandi, proprietà, policy: verificare qui le scelte di `CMakeLists.txt`). **Non indicizzati:** uv, pytest, ruff. Prima di toccare il protocollo Soloist consultare `spotify_soloist`: una specifica di iterazione (quando presente in `tmp/`) non lo sostituisce. |
 | **kroki-diagrams** | Diagrammi e mappe per la documentazione (C4-PlantUML, Mermaid, PlantUML, ecc.) tramite Kroki. Non usarla nel codice dell'applicazione. |
 | **memory-updater** | Dopo modifiche rilevanti ad architettura, moduli o comandi, e obbligatoriamente prima di comprimere la sessione, per allineare `AGENTS.md`, `MEMORY.md` e `README.md`. |
