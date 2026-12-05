@@ -51,6 +51,7 @@ static void tui_dataset_free(tui_dataset_t *ds)
     if (ds != NULL) {
         free(ds->items);
         free(ds->orig);
+        free(ds->stage);
         free(ds);
     }
 }
@@ -401,6 +402,11 @@ static unsigned tui_item_lines(const tui_views_t *v, const tui_panel_desc_t *d, 
     if (panel == TUI_FOCUS_RIGHT && d->kind == TUI_WEB_SHOWS) {
         return tui_panels_row_height(d->kind, ds->items + index * tui_web_item_size(ds->kind), g->width, v->rows);
     }
+    if (panel == TUI_FOCUS_RIGHT && d->kind == TUI_WEB_ARTIST_ALBUMS && index > 0U) { /* a separator line above a new group */
+        const spotify_album_t *list = (const spotify_album_t *)(const void *)ds->items;
+
+        return tui_album_starts_group(&list[index - 1U], &list[index]) ? 2U : 1U;
+    }
     return 1U;
 }
 
@@ -504,6 +510,7 @@ static bool tui_post_page(tui_views_t *v, tui_dataset_t *ds)
     req->kind = ds->kind;
     (void)snprintf(req->id, sizeof(req->id), "%s", ds->id);
     req->offset = ds->next_offset;
+    req->groups = ds->series;
     ds->inflight_id = req->request_id;
     ds->loading_more = (ds->count > 0U);
     return true;
@@ -535,9 +542,23 @@ static tui_dataset_t *tui_ensure(tui_views_t *v, tui_web_kind_t kind, const char
     if (ds != NULL && tui_cache_fresh(ds, now_ms)) {
         return ds;
     }
+    if (ds != NULL && kind == TUI_WEB_ARTIST_ALBUMS && ds->state == TUI_DS_ERROR && ds->series == SPOTIFY_ALBUM_GROUPS_OWN &&
+        ds->inflight_id == 0U) {
+        /* A page of the artist's own albums failed: the pages already staged are kept, go on from the one that failed. */
+        ds->state = TUI_DS_LOADING;
+        ds->error[0] = '\0';
+        if (!tui_post_page(v, ds)) {
+            ds->state = TUI_DS_ERROR;
+            (void)snprintf(ds->error, sizeof(ds->error), "%s", "Too many pending requests.");
+        }
+        return ds;
+    }
     ds = tui_cache_create(&v->cache, kind, id, now_ms);
     if (ds == NULL) {
         return NULL;
+    }
+    if (kind == TUI_WEB_ARTIST_ALBUMS) {
+        ds->series = SPOTIFY_ALBUM_GROUPS_OWN;
     }
     if (!tui_post_page(v, ds)) {
         ds->state = TUI_DS_ERROR;
@@ -591,6 +612,201 @@ static void tui_pump(tui_views_t *v, tui_section_t section)
 {
     tui_pump_panel(v, section, TUI_FOCUS_LEFT);
     tui_pump_panel(v, section, TUI_FOCUS_RIGHT);
+}
+
+/* ------------------------------------------------------------ albums of an artist */
+
+/** Group of an album in the table: 0 albums, 1 singles, 2 compilations, 3 the albums the artist only appears on. */
+static unsigned tui_album_group(const spotify_album_t *a)
+{
+    if (a->appears_on) {
+        return 3U;
+    }
+    if (strcmp(a->album_type, "single") == 0) {
+        return 1U;
+    }
+    if (strcmp(a->album_type, "compilation") == 0) {
+        return 2U;
+    }
+    return 0U; /* "album", and a type Spotify may add later */
+}
+
+bool tui_album_starts_group(const spotify_album_t *prev, const spotify_album_t *cur)
+{
+    return tui_album_group(prev) != tui_album_group(cur);
+}
+
+typedef struct {
+    const spotify_album_t *album;
+    size_t pos; /**< Where Spotify sent it: qsort() is not stable, so this breaks every tie. */
+} tui_album_key_t;
+
+/** Group first, then the release date newest first (Spotify's own text: "2013" or "2013-05-01"). */
+static int tui_album_key_cmp(const void *pa, const void *pb)
+{
+    const tui_album_key_t *a = (const tui_album_key_t *)pa;
+    const tui_album_key_t *b = (const tui_album_key_t *)pb;
+    const unsigned ga = tui_album_group(a->album);
+    const unsigned gb = tui_album_group(b->album);
+    int cmp;
+
+    if (ga != gb) {
+        return (ga < gb) ? -1 : 1;
+    }
+    cmp = strcmp(b->album->release_date, a->album->release_date);
+    if (cmp != 0) {
+        return cmp;
+    }
+    return (a->pos < b->pos) ? -1 : 1;
+}
+
+/** Puts `n` albums in the order of the table. Out of memory leaves them as they are (still usable). */
+static void tui_albums_sort(spotify_album_t *list, size_t n)
+{
+    tui_album_key_t *keys;
+    spotify_album_t *sorted;
+    size_t i;
+
+    if (n < 2U || n > TUI_LIST_MAX_ITEMS) {
+        return;
+    }
+    keys = (tui_album_key_t *)malloc(n * sizeof(*keys));
+    sorted = (spotify_album_t *)malloc(n * sizeof(*sorted));
+    if (keys == NULL || sorted == NULL) {
+        free(keys);
+        free(sorted);
+        return;
+    }
+    for (i = 0U; i < n; ++i) {
+        keys[i].album = &list[i];
+        keys[i].pos = i;
+    }
+    qsort(keys, n, sizeof(*keys), tui_album_key_cmp);
+    for (i = 0U; i < n; ++i) {
+        sorted[i] = *keys[i].album;
+    }
+    memcpy(list, sorted, n * sizeof(*list));
+    free(keys);
+    free(sorted);
+}
+
+/** Adds albums to the stage, at most `max` of them in all. @return 0, or -1 when out of memory. */
+static int tui_stage_append(tui_dataset_t *ds, const void *items, size_t n, size_t max)
+{
+    unsigned char *grown;
+    size_t wanted;
+
+    if (n > max - ds->stage_count) {
+        n = max - ds->stage_count;
+    }
+    if (n == 0U) {
+        return 0;
+    }
+    wanted = ds->stage_count + n;
+    if (wanted > ds->stage_cap) {
+        size_t cap = (ds->stage_cap == 0U) ? 16U : ds->stage_cap * 2U;
+
+        while (cap < wanted) {
+            cap *= 2U;
+        }
+        grown = (unsigned char *)realloc(ds->stage, cap * sizeof(spotify_album_t));
+        if (grown == NULL) {
+            return -1;
+        }
+        ds->stage = grown;
+        ds->stage_cap = cap;
+    }
+    memcpy(ds->stage + ds->stage_count * sizeof(spotify_album_t), items, n * sizeof(spotify_album_t));
+    ds->stage_count += n;
+    return 0;
+}
+
+/** Sorts what the current series staged and appends it to the list shown. @return false when out of memory. */
+static bool tui_albums_commit(tui_dataset_t *ds)
+{
+    spotify_album_t *staged = (spotify_album_t *)(void *)ds->stage;
+    size_t i;
+    int rc;
+
+    if (ds->series == SPOTIFY_ALBUM_GROUPS_APPEARS_ON) {
+        for (i = 0U; i < ds->stage_count; ++i) {
+            staged[i].appears_on = true;
+        }
+    }
+    tui_albums_sort(staged, ds->stage_count);
+    rc = tui_dataset_append(ds, staged, ds->stage_count);
+    free(ds->stage);
+    ds->stage = NULL;
+    ds->stage_count = 0U;
+    ds->stage_cap = 0U;
+    return rc == 0;
+}
+
+/**
+ * A request of the albums list failed. Before the list is shown the state becomes ERROR and the staged pages are
+ * kept: Enter asks for the page that failed and goes on (tui_views_enter()). Once the list is shown only the
+ * "appears on" series can fail: what it staged is added and a notice says it is incomplete.
+ */
+static void tui_albums_fail(tui_views_t *v, tui_dataset_t *ds, const char *text)
+{
+    if (ds->series == SPOTIFY_ALBUM_GROUPS_APPEARS_ON) {
+        (void)tui_albums_commit(ds);
+        ds->series = SPOTIFY_ALBUM_GROUPS_ALL;
+        ds->loading_more = false;
+        if (ds->state != TUI_DS_READY) {
+            ds->state = TUI_DS_READY;
+        }
+        tui_set_notice(v, text);
+        return;
+    }
+    ds->state = TUI_DS_ERROR;
+    (void)snprintf(ds->error, sizeof(ds->error), "%s", text);
+}
+
+/** The current series is complete: its albums join the list, and the "appears on" series starts after the own one. */
+static void tui_albums_series_done(tui_views_t *v, tui_dataset_t *ds)
+{
+    const bool own = (ds->series == SPOTIFY_ALBUM_GROUPS_OWN);
+
+    if (!tui_albums_commit(ds)) {
+        ds->next_offset = 0U; /* the staged pages are gone: a retry starts again */
+        tui_albums_fail(v, ds, "Out of memory.");
+        return;
+    }
+    ds->has_next = false;
+    ds->error[0] = '\0';
+    if (own) {
+        ds->series = SPOTIFY_ALBUM_GROUPS_APPEARS_ON;
+        ds->next_offset = 0U;
+        if (tui_post_page(v, ds)) {
+            if (ds->count > 0U) {
+                ds->state = TUI_DS_READY; /* the artist's own albums are shown while the others load */
+            }
+            return;
+        }
+    }
+    ds->series = SPOTIFY_ALBUM_GROUPS_ALL;
+    ds->state = TUI_DS_READY;
+}
+
+/** A page of the current series arrived. */
+static void tui_albums_page(tui_views_t *v, tui_dataset_t *ds, const spotify_page_info_t *info, const void *items)
+{
+    const size_t max = (ds->series == SPOTIFY_ALBUM_GROUPS_OWN) ? TUI_LIST_MAX_ITEMS : TUI_ALBUMS_APPEARS_MAX;
+
+    if (info->count > 0U && items != NULL && tui_stage_append(ds, items, info->count, max) != 0) {
+        tui_albums_fail(v, ds, "Out of memory.");
+        return;
+    }
+    ds->next_offset = info->next_offset;
+    /* A page without items ends the series whatever it claims: no endless requests. */
+    if (info->has_next && info->count > 0U && ds->stage_count < max) {
+        if (!tui_post_page(v, ds)) {
+            tui_albums_fail(v, ds, "Too many pending requests.");
+        }
+        return;
+    }
+    tui_albums_series_done(v, ds);
 }
 
 /* ------------------------------------------------------------- artist order */
@@ -746,6 +962,10 @@ void tui_views_request_failed(tui_views_t *v, const tui_web_request_t *req)
     }
     ds->inflight_id = 0U;
     ds->loading_more = false;
+    if (ds->kind == TUI_WEB_ARTIST_ALBUMS) {
+        tui_albums_fail(v, ds, "The Web API worker is busy.");
+        return;
+    }
     if (ds->count == 0U) {
         ds->state = TUI_DS_ERROR;
         (void)snprintf(ds->error, sizeof(ds->error), "%s", "The Web API worker is busy.");
@@ -880,6 +1100,19 @@ bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web
     }
     ds->inflight_id = 0U;
     ds->loading_more = false;
+    if (res->kind == TUI_WEB_ARTIST_ALBUMS) {
+        if (tui_web_result_page(res, &info, &items)) {
+            ds->loaded_at_ms = now_ms;
+            tui_albums_page(v, ds, info, items);
+        } else {
+            tui_albums_fail(v, ds, res->error);
+        }
+        tui_resolve_open(v);
+        tui_fix_scroll(v, section, TUI_FOCUS_LEFT);
+        tui_fix_scroll(v, section, TUI_FOCUS_RIGHT);
+        tui_pump(v, section);
+        return true;
+    }
     if (tui_web_result_page(res, &info, &items)) { /* false for every failure */
         const bool first_page = (ds->state != TUI_DS_READY);
 

@@ -24,9 +24,11 @@
 
 /**
  * @brief Column widths of the table of `kind` for a panel `content_w` columns wide.
- * @param widths Receives up to three widths; `*count` receives how many columns the kind has.
+ * @param widths Receives up to four widths; `*count` receives how many columns the kind has. A width of 0 is a
+ *        column left out because the panel is too narrow (only the albums of an artist do that: Tracks, then Type);
+ *        the others are at least 1, and every column that is shown is separated from the next by TUI_TABLE_GAP.
  */
-void tui_panels_columns(tui_web_kind_t kind, unsigned content_w, unsigned widths[3], unsigned *count);
+void tui_panels_columns(tui_web_kind_t kind, unsigned content_w, unsigned widths[4], unsigned *count);
 
 /** @brief Header text of column `col` of the table of `kind` (NULL when out of range). */
 const char *tui_panels_header(tui_web_kind_t kind, unsigned col);

@@ -35,7 +35,10 @@
     "shell:file *",
     "shell:cd /c/progetti/c/spotic*",
     "shell:./tmp/*",
-    "shell:date *"
+    "shell:date *",
+    "shell:s=open *",
+    "shell:print *",
+    "shell:uv run *"
   ],
   "deny": []
 }

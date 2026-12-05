@@ -81,6 +81,8 @@ typedef struct {
     uint32_t total_tracks;
     char artist_id[SPOTIFY_ID_CAP];     /**< Id of the first artist (empty when absent or not Base62). */
     char artist_name[SPOTIFY_NAME_CAP]; /**< Name of that artist. */
+    bool appears_on;                    /**< Set by the TUI views (never by a parser): the album comes from the artist's
+                                             "appears on" series, not from the artist's own albums. */
 } spotify_album_t;
 
 typedef struct {
@@ -310,10 +312,19 @@ spotify_status_t spotify_api_get_album_tracks(const spotify_config_t *cfg, spoti
 spotify_status_t spotify_api_get_playlist_items(const spotify_config_t *cfg, spotify_credentials_t *creds,
                                                 const char *playlist, uint32_t limit, uint32_t offset,
                                                 spotify_playlist_item_page_t *out, char *err, size_t err_cap);
+/** Which `include_groups` the albums of an artist are asked with. Spotify no longer says which group an album
+ *  belongs to (`album_group` was removed in February 2026), so the groups are told apart by asking twice. */
+typedef enum {
+    SPOTIFY_ALBUM_GROUPS_ALL = 0,   /**< No `include_groups`: every group (what the CLI shows). */
+    SPOTIFY_ALBUM_GROUPS_OWN,       /**< `album,single,compilation`: the artist's own discography. */
+    SPOTIFY_ALBUM_GROUPS_APPEARS_ON /**< `appears_on`: albums of other artists the artist appears on. */
+} spotify_album_groups_t;
+
 /** `limit` is capped at SPOTIFY_ARTIST_ALBUMS_MAX_LIMIT (Spotify's 2026 restriction). */
 spotify_status_t spotify_api_get_artist_albums(const spotify_config_t *cfg, spotify_credentials_t *creds,
                                                const char *artist, uint32_t limit, uint32_t offset,
-                                               spotify_album_page_t *out, char *err, size_t err_cap);
+                                               spotify_album_groups_t groups, spotify_album_page_t *out, char *err,
+                                               size_t err_cap);
 spotify_status_t spotify_api_get_show_episodes(const spotify_config_t *cfg, spotify_credentials_t *creds,
                                                const char *show, uint32_t limit, uint32_t offset,
                                                spotify_episode_page_t *out, char *err, size_t err_cap);

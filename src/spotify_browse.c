@@ -639,8 +639,8 @@ int spotify_cmd_artist_albums(const spotify_browse_args_t *args)
         return rc;
     }
     err[0] = '\0';
-    status = spotify_api_get_artist_albums(&cfg, &creds, args->target, args->limit, args->offset, &page, err,
-                                           sizeof(err));
+    status = spotify_api_get_artist_albums(&cfg, &creds, args->target, args->limit, args->offset,
+                                           SPOTIFY_ALBUM_GROUPS_ALL, &page, err, sizeof(err));
     spotify_credentials_wipe(&creds);
     if (status != SPOTIFY_OK) {
         return spotify_fail(status, err);

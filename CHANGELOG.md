@@ -173,6 +173,8 @@ prima di lanciare la skill `release-packager`.
 - `LIBRARY_ADD_*`, `library_store_add_*` e `library_store_remove_*` per `id`.
 
 ### Modificato
+- Gli album di un artista sono raggruppati per tipologia (Album, Single, Compilation e, in fondo, quelli in cui l'artista compare soltanto: al massimo 100) e ordinati dal piu' recente al piu' vecchio dentro ogni gruppo, con una riga di separazione tra i gruppi. Per poterli ordinare si scaricano **tutte** le pagine prima di mostrare la lista (`Loading albums... N`): due serie di richieste, `include_groups=album,single,compilation` e poi `include_groups=appears_on` (Spotify non manda piu' `album_group`); la seconda arriva in coda, a lista gia' visibile. Se una pagina fallisce, Esc e Invio sull'artista riprendono da quella pagina. La CLI `artist-albums` non cambia.
+- Gli album di un artista hanno le colonne `Title | Type | Tracks | Year`: tipologia (`Album`, `Single`, `Compil.`) e numero di tracce (`n/a` se mancano). In un pannello stretto spariscono prima `Tracks` poi `Type` (il titolo ha sempre almeno 10 colonne); `tui_panels_columns()` gestisce fino a 4 colonne, una larghezza 0 e' una colonna nascosta.
 - Playlists e Podcasts sono mostrati in ordine alfabetico (maiuscole ASCII ignorate, lettere accentate dopo la `z`, parita' nell'ordine
   del file): `library_store_sort_names()` ordina la libreria in memoria una sola volta, dopo il caricamento del preflight. Una voce
   aggiunta con `D` compare in fondo e una tolta con `X` sparisce: la lista si rimette in ordine al riavvio, e il file viene

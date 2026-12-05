@@ -3177,11 +3177,11 @@ static void test_spotify_api_error_and_arguments(void)
                                          sizeof(err)) == SPOTIFY_ERR_USAGE);
     CHECK(spotify_api_get_playlist_items(&cfg, &creds, "37i9dQZF1DXcBWIGoYBM5M", 0U, 0U, &entries, err, sizeof(err)) ==
           SPOTIFY_ERR_USAGE);
-    CHECK(spotify_api_get_artist_albums(&cfg, &creds, "0OdUWJ0sBjDrqHygGUXeCF", 11U, 0U, &albums, err, sizeof(err)) ==
-          SPOTIFY_ERR_USAGE);  /* Spotify's 2026 cap for this endpoint */
+    CHECK(spotify_api_get_artist_albums(&cfg, &creds, "0OdUWJ0sBjDrqHygGUXeCF", 11U, 0U, SPOTIFY_ALBUM_GROUPS_ALL, &albums, err,
+                                        sizeof(err)) == SPOTIFY_ERR_USAGE);  /* Spotify's 2026 cap for this endpoint */
     CHECK(strstr(err, "1 and 10") != NULL);
-    CHECK(spotify_api_get_artist_albums(&cfg, &creds, "spotify:album:4aawyAB9vmqN3uQ7FjRGTy", 10U, 0U, &albums, err,
-                                        sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(spotify_api_get_artist_albums(&cfg, &creds, "spotify:album:4aawyAB9vmqN3uQ7FjRGTy", 10U, 0U,
+                                        SPOTIFY_ALBUM_GROUPS_ALL, &albums, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
     CHECK(spotify_api_get_show_episodes(&cfg, &creds, "spotify:episode:512ojhOuo1ktJprKbVcKyQ", 20U, 0U, &episodes, err,
                                         sizeof(err)) == SPOTIFY_ERR_USAGE);
     CHECK(spotify_api_get_show_episodes(&cfg, &creds, "a b", 20U, 0U, &episodes, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
@@ -3192,8 +3192,8 @@ static void test_spotify_api_error_and_arguments(void)
     /* Valid arguments do reach the (uninitialized) HTTP layer, which fails as a network error. */
     CHECK(spotify_api_get_albums(&cfg, &creds, 20U, 0U, &albums, err, sizeof(err)) == SPOTIFY_ERR_NETWORK);
     CHECK(albums.items == NULL);
-    CHECK(spotify_api_get_artist_albums(&cfg, &creds, "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF", 10U, 0U, &albums, err,
-                                        sizeof(err)) == SPOTIFY_ERR_NETWORK);
+    CHECK(spotify_api_get_artist_albums(&cfg, &creds, "spotify:artist:0OdUWJ0sBjDrqHygGUXeCF", 10U, 0U,
+                                        SPOTIFY_ALBUM_GROUPS_OWN, &albums, err, sizeof(err)) == SPOTIFY_ERR_NETWORK);
     spotify_credentials_wipe(&creds);
 }
 
@@ -6622,6 +6622,9 @@ static void v43_id(tui_web_kind_t kind, unsigned index, char *out, size_t cap)
 }
 
 /** Writes item `i` of a generated list of `kind` into `out` (one element). */
+/** 0: albums already in table order (default); 1: shuffled types and years (see v43_item()). */
+static unsigned v43_album_mode;
+
 static void v43_item(tui_web_kind_t kind, void *out, unsigned i)
 {
     char id[SPOTIFY_ID_CAP];
@@ -6647,7 +6650,17 @@ static void v43_item(tui_web_kind_t kind, void *out, unsigned i)
         (void)snprintf(a->id, sizeof(a->id), "%s", id);
         (void)snprintf(a->uri, sizeof(a->uri), "spotify:album:%s", id);
         (void)snprintf(a->name, sizeof(a->name), "Album %u", i);
-        (void)snprintf(a->release_date, sizeof(a->release_date), "20%02u-01-01", 10U + i % 15U);
+        if (v43_album_mode == 0U) {
+            /* Already in the order of the table (every album is an "album", newer first): the list does not move
+             * when its series completes, so the tests may keep naming the albums by their position. */
+            (void)snprintf(a->release_date, sizeof(a->release_date), "%04u-01-01", 3000U - i);
+            (void)snprintf(a->album_type, sizeof(a->album_type), "%s", "album");
+        } else { /* shuffled: the years go up and the types cycle */
+            (void)snprintf(a->release_date, sizeof(a->release_date), "20%02u-01-01", 10U + i % 15U);
+            (void)snprintf(a->album_type, sizeof(a->album_type), "%s",
+                           (i % 3U == 0U) ? "album" : ((i % 3U == 1U) ? "single" : "compilation"));
+        }
+        a->total_tracks = 8U + i;
         break;
     }
     case TUI_WEB_ALBUM_TRACKS: {
@@ -7245,7 +7258,11 @@ static void test_v43_cursor_and_paging(void)
     at = v43_find(&app.views, TUI_WEB_ARTIST_ALBUMS, id);
     CHECK(at >= 0 && app.views.outbox[at].offset == 10U);
     CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, id, 10U, 5U, false));
-    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 16U && app.views.outbox_count == 0U);
+    /* The own albums are complete and shown; the albums the artist appears on are asked next. */
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 16U && app.views.outbox_count == 1U);
+    CHECK(app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_APPEARS_ON && app.views.outbox[0].offset == 0U);
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, id, 0U, 0U, false) && app.views.outbox_count == 0U);
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 16U);
     tui_app_free(&app);
 }
 
@@ -7502,7 +7519,7 @@ static void test_v43_panels_text(void)
     spotify_album_t al;
     spotify_track_t tr;
     char out[48];
-    unsigned widths[3];
+    unsigned widths[4];
     unsigned count;
     unsigned cw;
     unsigned k;
@@ -7540,11 +7557,36 @@ static void test_v43_panels_text(void)
     tui_panels_cell(TUI_WEB_ARTISTS, &ar, 1U, 20U, out, sizeof(out));
     CHECK_STR(out, "rock / pop / jazz");
     v43_item(TUI_WEB_ARTIST_ALBUMS, &al, 3U);
-    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 1U, 4U, out, sizeof(out));
-    CHECK_STR(out, "2013");
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 3U, 4U, out, sizeof(out));
+    CHECK_STR(out, "2997");
     al.release_date[0] = '\0';
-    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 1U, 4U, out, sizeof(out));
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 3U, 4U, out, sizeof(out));
     CHECK_STR(out, "n/a");
+    /* Type and number of tracks (album 3 is an "album" of 11 tracks). */
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 0U, 20U, out, sizeof(out));
+    CHECK_STR(out, "Album 3");
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 1U, 7U, out, sizeof(out));
+    CHECK_STR(out, "Album");
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 2U, 6U, out, sizeof(out));
+    CHECK_STR(out, "11");
+    (void)snprintf(al.album_type, sizeof(al.album_type), "%s", "single");
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 1U, 7U, out, sizeof(out));
+    CHECK_STR(out, "Single");
+    (void)snprintf(al.album_type, sizeof(al.album_type), "%s", "compilation");
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 1U, 7U, out, sizeof(out));
+    CHECK_STR(out, "Compil.");
+    (void)snprintf(al.album_type, sizeof(al.album_type), "%s", "appears_on"); /* a value Spotify may add: shown as it is */
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 1U, 7U, out, sizeof(out));
+    CHECK_STR(out, "appear\xE2\x80\xA6");
+    al.album_type[0] = '\0';
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 1U, 7U, out, sizeof(out));
+    CHECK_STR(out, "n/a");
+    al.total_tracks = 0U;
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 2U, 6U, out, sizeof(out));
+    CHECK_STR(out, "n/a");
+    al.total_tracks = 1234U;
+    tui_panels_cell(TUI_WEB_ARTIST_ALBUMS, &al, 2U, 6U, out, sizeof(out));
+    CHECK_STR(out, "1234");
     v43_item(TUI_WEB_ALBUM_TRACKS, &tr, 0U);
     tui_panels_cell(TUI_WEB_ALBUM_TRACKS, &tr, 1U, 8U, out, sizeof(out));
     CHECK_STR(out, "03:20");
@@ -7553,6 +7595,11 @@ static void test_v43_panels_text(void)
     CHECK_STR(out, "1:02:03");
     CHECK(tui_panels_header(TUI_WEB_ARTISTS, 1U) != NULL && strcmp(tui_panels_header(TUI_WEB_SHOW_EPISODES, 2U), "Duration") == 0);
     CHECK(tui_panels_header(TUI_WEB_ARTISTS, 2U) == NULL && tui_panels_header(TUI_WEB_KIND_COUNT, 0U) == NULL);
+    CHECK_STR(tui_panels_header(TUI_WEB_ARTIST_ALBUMS, 0U), "Title");
+    CHECK_STR(tui_panels_header(TUI_WEB_ARTIST_ALBUMS, 1U), "Type");
+    CHECK_STR(tui_panels_header(TUI_WEB_ARTIST_ALBUMS, 2U), "Tracks");
+    CHECK_STR(tui_panels_header(TUI_WEB_ARTIST_ALBUMS, 3U), "Year");
+    CHECK(tui_panels_header(TUI_WEB_ARTIST_ALBUMS, 4U) == NULL);
 
     /* Columns always fit the panel, whatever the kind and the width. */
     for (k = 0U; k < (unsigned)TUI_WEB_KIND_COUNT; ++k) {
@@ -7560,19 +7607,76 @@ static void test_v43_panels_text(void)
             unsigned used;
             unsigned c;
 
+            unsigned shown = 0U;
+
             tui_panels_columns((tui_web_kind_t)k, cw, widths, &count);
-            CHECK(count == 2U || count == 3U);
-            used = (count - 1U) * TUI_TABLE_GAP;
+            CHECK(count >= 2U && count <= 4U && ((tui_web_kind_t)k == TUI_WEB_ARTIST_ALBUMS) == (count == 4U));
+            used = 0U;
             for (c = 0U; c < count; ++c) {
-                CHECK(widths[c] >= 1U);
-                used += widths[c];
+                /* Only the albums may hide a column (never the title). */
+                CHECK(widths[c] >= 1U || ((tui_web_kind_t)k == TUI_WEB_ARTIST_ALBUMS && c >= 1U && c <= 2U));
+                if (widths[c] > 0U) {
+                    used += widths[c] + ((shown > 0U) ? TUI_TABLE_GAP : 0U);
+                    ++shown;
+                }
             }
             CHECK(used <= cw);
         }
     }
+    /* The albums: all four columns when they fit with a title of 10, then Tracks goes, then Type. */
+    tui_panels_columns(TUI_WEB_ARTIST_ALBUMS, 60U, widths, &count);
+    CHECK(count == 4U && widths[1] == 7U && widths[2] == 6U && widths[3] == 4U && widths[0] == 60U - 23U);
+    tui_panels_columns(TUI_WEB_ARTIST_ALBUMS, 33U, widths, &count);
+    CHECK(widths[0] == 10U && widths[1] == 7U && widths[2] == 6U && widths[3] == 4U);
+    tui_panels_columns(TUI_WEB_ARTIST_ALBUMS, 32U, widths, &count);
+    CHECK(widths[0] == 17U && widths[1] == 7U && widths[2] == 0U && widths[3] == 4U);
+    tui_panels_columns(TUI_WEB_ARTIST_ALBUMS, 25U, widths, &count);
+    CHECK(widths[0] == 10U && widths[1] == 7U && widths[2] == 0U && widths[3] == 4U);
+    tui_panels_columns(TUI_WEB_ARTIST_ALBUMS, 24U, widths, &count);
+    CHECK(widths[0] == 18U && widths[1] == 0U && widths[2] == 0U && widths[3] == 4U);
+    tui_panels_columns(TUI_WEB_ARTIST_ALBUMS, 3U, widths, &count);
+    CHECK(widths[0] == 1U && widths[1] == 0U && widths[2] == 0U);
 }
 
 /* -------------------------------------------------------------------- panels: what is drawn */
+
+/** The albums of an artist at several widths: Tracks goes first, then Type, the Title and the Year stay. */
+static void test_album_columns_render(void)
+{
+    static const unsigned sizes[] = {60U, 70U, 80U, 100U, 120U};
+    size_t s;
+
+    for (s = 0U; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        tui_app_t app;
+        tui_screen_t scr;
+        tui_layout_t lay;
+        char id[SPOTIFY_ID_CAP];
+        unsigned content;
+        unsigned hy;
+
+        v43_album_mode = 1U; /* sorted: Album 3, Album 0 | Album 1 (a single) | Album 2 (a compilation) */
+        app_with_song(&app, sizes[s], 30U, false);
+        CHECK(tui_layout_compute(sizes[s], 30U, &lay) && tui_screen_init(&scr, sizes[s], 30U) == 0);
+        content = lay.right_w - 2U;
+        CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 6U, false));
+        v43_tap(&app, TUI_KEY_DOWN);
+        CHECK(v43_enter_none(&app));
+        v43_id(TUI_WEB_ARTISTS, 1U, id, sizeof(id));
+        CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, id, 0U, 4U, false));
+        tui_render(&app, &scr, 1000U);
+        hy = lay.body_y + 2U;
+        CHECK(row_has(&scr, hy, "Title") && row_has(&scr, hy, "Year") && row_has(&scr, hy + 2U, "2013"));
+        CHECK(row_has(&scr, hy, "Tracks") == (content >= 33U) && row_has(&scr, hy + 2U, "11") == (content >= 33U));
+        CHECK(row_has(&scr, hy, "Type") == (content >= 25U));
+        /* Whatever is hidden, the Year stays flush with the right edge (a hidden column takes no room). */
+        CHECK(cell_is(&scr, lay.right_x + 1U + content - 4U, hy, "Y", 1U) && cell_is(&scr, lay.right_x + 1U + content - 4U, hy + 2U, "2", 1U));
+        CHECK(row_has(&scr, hy + 5U, "Single") == (content >= 25U) && row_has(&scr, hy + 7U, "Compil.") == (content >= 25U));
+        tui_screen_free(&scr);
+        tui_app_free(&app);
+        v43_album_mode = 0U;
+    }
+}
+
 
 static void test_v43_render(void)
 {
@@ -7607,7 +7711,9 @@ static void test_v43_render(void)
     CHECK(row_has(&scr, 1U, "Artist 1 / Albums"));
     CHECK(row_has(&scr, lay.body_y, "Play all \xE2\x96\xB6") && cell_at(&scr, lay.right_x + 1U, lay.body_y)->style.attr == TUI_ATTR_REVERSE);
     CHECK(row_has(&scr, lay.body_y + 2U, "Title") && row_has(&scr, lay.body_y + 2U, "Year"));
-    CHECK(row_has(&scr, lay.body_y + 4U, "Album 0") && row_has(&scr, lay.body_y + 4U, "2010"));
+    CHECK(row_has(&scr, lay.body_y + 4U, "Album 0") && row_has(&scr, lay.body_y + 4U, "3000"));
+    CHECK(row_has(&scr, lay.body_y + 2U, "Type") && row_has(&scr, lay.body_y + 2U, "Tracks"));
+    CHECK(row_has(&scr, lay.body_y + 4U, "8") && row_has(&scr, lay.body_y + 5U, "Album 1") && row_has(&scr, lay.body_y + 5U, "9"));
     CHECK(row_has(&scr, lay.body_y + 3U, "\xE2\x94\x80\xE2\x94\x80"));
     CHECK(row_has(&scr, lay.body_y + 3U, "Artist 1") || row_has(&scr, lay.body_y + 2U, "Artist 1")); /* the opened artist stays listed */
     v43_tap(&app, TUI_KEY_DOWN);
@@ -7724,6 +7830,9 @@ static void test_v43_render(void)
         app_with_song(&app, 100U, 30U, false);
         CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
         CHECK(v43_enter_none(&app));
+        CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist0, 0U, 0U, false));
+        tui_render(&app, &scr, 1000U);
+        CHECK(any_row_has(&scr, "Loading...")); /* no album of its own yet: the ones it appears on are still to come */
         CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist0, 0U, 0U, false));
         tui_render(&app, &scr, 1000U);
         CHECK(any_row_has(&scr, "Nothing here.") && !any_row_has(&scr, "Loading..."));
@@ -10953,6 +11062,7 @@ static void run_iteration_5_1_tests(void)
     test_library_merge();
     test_library_add();
     test_library_sort_names();
+    test_album_columns_render();
     test_library_disk();
     test_v51_library_in_views();
     test_v51_sync_flow();
@@ -12441,6 +12551,379 @@ static void run_iteration_5_2_tests(void)
     test_v52_help_and_footer();
 }
 
+/* -------------------------------------------------------------------- Iteration 5.3: albums grouped by type, newest first */
+
+static void s53_album(spotify_album_t *a, unsigned n, const char *name, const char *type, const char *date)
+{
+    memset(a, 0, sizeof(*a));
+    v43_id(TUI_WEB_ARTIST_ALBUMS, n, a->id, sizeof(a->id));
+    (void)snprintf(a->uri, sizeof(a->uri), "spotify:album:%s", a->id);
+    (void)snprintf(a->name, sizeof(a->name), "%s", name);
+    (void)snprintf(a->album_type, sizeof(a->album_type), "%s", type);
+    (void)snprintf(a->release_date, sizeof(a->release_date), "%s", date);
+    a->total_tracks = 10U;
+}
+
+/** Answers the pending albums request of `artist` with `n` of `items`; `*req_out` (optional) is the request answered. */
+static bool s53_answer(tui_app_t *app, const char *artist, const spotify_album_t *items, unsigned n, bool has_next,
+                       tui_web_request_t *req_out)
+{
+    tui_web_request_t req;
+    tui_web_result_t res;
+    spotify_page_info_t info;
+    spotify_album_t *copy;
+    bool applied;
+
+    if (!v43_take(&app->views, TUI_WEB_ARTIST_ALBUMS, artist, &req)) {
+        return false;
+    }
+    if (req_out != NULL) {
+        *req_out = req;
+    }
+    copy = (spotify_album_t *)calloc((n > 0U) ? n : 1U, sizeof(*copy));
+    if (copy == NULL) {
+        return false;
+    }
+    if (n > 0U) {
+        memcpy(copy, items, (size_t)n * sizeof(*copy));
+    }
+    memset(&info, 0, sizeof(info));
+    info.count = n;
+    info.fetched = n;
+    info.has_next = has_next;
+    info.next_offset = req.offset + n;
+    memset(&res, 0, sizeof(res));
+    res.request_id = req.request_id;
+    res.kind = TUI_WEB_ARTIST_ALBUMS;
+    (void)snprintf(res.id, sizeof(res.id), "%s", artist);
+    res.offset = req.offset;
+    res.status = SPOTIFY_OK;
+    v43_set_page(&res, &info, copy);
+    applied = tui_views_apply_result(&app->views, app->section, &res, app->now_ms);
+    free(copy);
+    return applied;
+}
+
+/** Opens artist 0 of Artists (three followed artists): its first albums request is queued. */
+static void s53_open_artist(tui_app_t *app, unsigned cols, unsigned rows, char *artist, size_t cap)
+{
+    app_with_song(app, cols, rows, false);
+    CHECK(v43_feed(app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
+    CHECK(v43_enter_none(app));
+    v43_id(TUI_WEB_ARTISTS, 0U, artist, cap);
+}
+
+static const tui_dataset_t *s53_ds(const tui_app_t *app, const char *artist)
+{
+    return tui_cache_peek(&app->views.cache, TUI_WEB_ARTIST_ALBUMS, artist);
+}
+
+static const spotify_album_t *s53_list(const tui_dataset_t *ds)
+{
+    return (const spotify_album_t *)(const void *)ds->items;
+}
+
+/** The order of the table: Albums, Singles, Compilations, the ones the artist appears on; newest first inside each. */
+static void test_v53_group_order(void)
+{
+    static const char *const k_expected[] = {"A-new", "A-new2", "A-year", "A-old", "A-nodate",
+                                             "S-new", "S-old",  "C",      "X2",    "X1"};
+    tui_app_t app;
+    tui_screen_t scr;
+    tui_layout_t lay;
+    char artist[SPOTIFY_ID_CAP];
+    spotify_album_t own[8];
+    spotify_album_t on[2];
+    const tui_dataset_t *ds;
+    tui_web_request_t req;
+    unsigned r0;
+    unsigned i;
+
+    s53_open_artist(&app, 100U, 30U, artist, sizeof(artist));
+    CHECK(tui_layout_compute(100U, 30U, &lay) && tui_screen_init(&scr, 100U, 30U) == 0);
+    s53_album(&own[0], 0U, "A-old", "album", "2001-03-04");
+    s53_album(&own[1], 1U, "S-new", "single", "2020-01-01");
+    s53_album(&own[2], 2U, "A-new", "album", "2019-05-01");
+    s53_album(&own[3], 3U, "C", "compilation", "2015-06-06");
+    s53_album(&own[4], 4U, "A-new2", "album", "2019-05-01"); /* the same day as A-new: Spotify's order stays */
+    s53_album(&own[5], 5U, "A-year", "album", "2019");       /* the year alone comes after a full date of that year */
+    s53_album(&own[6], 6U, "S-old", "single", "2005-02-02");
+    s53_album(&own[7], 7U, "A-nodate", "album", "");          /* no date: last of its group */
+    s53_album(&on[0], 8U, "X1", "album", "2022-01-01");
+    s53_album(&on[1], 9U, "X2", "single", "2023-01-01");      /* appears on: one group whatever the type */
+
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_OWN && app.views.outbox[0].offset == 0U);
+    CHECK(s53_answer(&app, artist, own, 8U, false, &req) && req.groups == SPOTIFY_ALBUM_GROUPS_OWN);
+    ds = s53_ds(&app, artist);
+    CHECK(ds != NULL && ds->count == 8U && ds->state == TUI_DS_READY && ds->series == SPOTIFY_ALBUM_GROUPS_APPEARS_ON);
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_APPEARS_ON &&
+          app.views.outbox[0].offset == 0U && strcmp(app.views.outbox[0].id, artist) == 0);
+    for (i = 0U; i < 8U; ++i) {
+        CHECK_STR(s53_list(ds)[i].name, k_expected[i]);
+        CHECK(!s53_list(ds)[i].appears_on);
+    }
+    CHECK(s53_answer(&app, artist, on, 2U, false, &req) && req.groups == SPOTIFY_ALBUM_GROUPS_APPEARS_ON);
+    ds = s53_ds(&app, artist);
+    CHECK(ds != NULL && ds->count == 10U && ds->series == SPOTIFY_ALBUM_GROUPS_ALL && app.views.outbox_count == 0U);
+    for (i = 0U; i < 10U; ++i) {
+        CHECK_STR(s53_list(ds)[i].name, k_expected[i]);
+        CHECK(s53_list(ds)[i].appears_on == (i >= 8U));
+        /* a separator before the first single, the compilation and the first album of the "appears on" series */
+        CHECK(i == 0U || tui_album_starts_group(&s53_list(ds)[i - 1U], &s53_list(ds)[i]) == (i == 5U || i == 7U || i == 8U));
+    }
+
+    /* The table: a line (not an album) between the groups, none at the top and none inside a group. */
+    tui_render(&app, &scr, 1000U);
+    r0 = lay.body_y + 4U;
+    for (i = 0U; i < 5U; ++i) {
+        CHECK(row_has(&scr, r0 + i, k_expected[i]));
+    }
+    CHECK(row_has(&scr, r0 + 5U, "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80") && !row_has(&scr, r0 + 5U, "S-new"));
+    CHECK(row_has(&scr, r0 + 6U, "S-new") && row_has(&scr, r0 + 7U, "S-old"));
+    CHECK(row_has(&scr, r0 + 8U, "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80") && row_has(&scr, r0 + 9U, "Compil."));
+    CHECK(row_has(&scr, r0 + 10U, "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80") && row_has(&scr, r0 + 11U, "X2") && row_has(&scr, r0 + 12U, "X1"));
+    CHECK(!row_has(&scr, r0 + 1U, "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80") && !row_has(&scr, r0, "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80"));
+
+    /* Level 3: the left panel lists the albums in the same order, without separators; Enter opens the first one. */
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    CHECK(app.views.nav[0].level == 3U && app.views.nav[0].open_idx[1] == 0U);
+    {
+        char first[SPOTIFY_ID_CAP];
+
+        v43_id(TUI_WEB_ARTIST_ALBUMS, 2U, first, sizeof(first)); /* A-new */
+        CHECK(strcmp(app.views.nav[0].open_id[1], first) == 0);
+    }
+    tui_render(&app, &scr, 1000U);
+    CHECK(row_has(&scr, lay.body_y + 2U, "A-new") && row_has(&scr, lay.body_y + 7U, "S-new") && row_has(&scr, lay.body_y + 9U, "C"));
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 10U);
+    tui_screen_free(&scr);
+    tui_app_free(&app);
+}
+
+/** Pages are staged: nothing shows until the own albums are complete; Esc and Enter go on after a failure. */
+static void test_v53_series_flow(void)
+{
+    tui_app_t app;
+    tui_screen_t scr;
+    char artist[SPOTIFY_ID_CAP];
+    char text[TUI_VIEWS_NOTICE_CAP];
+    const tui_dataset_t *ds;
+    unsigned p;
+
+    /* Pages of the own series are asked one after the other; the list stays empty (and says how far it got). */
+    s53_open_artist(&app, 100U, 30U, artist, sizeof(artist));
+    CHECK(tui_screen_init(&scr, 100U, 30U) == 0);
+    tui_render(&app, &scr, 1000U);
+    CHECK(any_row_has(&scr, "Loading...") && !any_row_has(&scr, "Loading albums")); /* nothing staged yet: no count */
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 0U, 10U, true));
+    ds = s53_ds(&app, artist);
+    CHECK(ds != NULL && ds->state == TUI_DS_LOADING && ds->count == 0U && ds->stage_count == 10U);
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_OWN && app.views.outbox[0].offset == 10U);
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 1U); /* only "Play all" */
+    tui_render(&app, &scr, 1000U);
+    CHECK(any_row_has(&scr, "Loading albums... 10") && !any_row_has(&scr, "Album 0"));
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 10U, 5U, false));
+    ds = s53_ds(&app, artist);
+    CHECK(ds->state == TUI_DS_READY && ds->count == 15U && ds->stage_count == 0U && ds->stage == NULL);
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 16U);
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_APPEARS_ON);
+    tui_render(&app, &scr, 1000U);
+    CHECK(any_row_has(&scr, "Album 14") && any_row_has(&scr, "Loading...")); /* the rest is still on its way */
+
+    /* The series that the artist appears on stops at TUI_ALBUMS_APPEARS_MAX albums, whatever Spotify says. */
+    for (p = 0U; p < TUI_ALBUMS_APPEARS_MAX / 10U; ++p) {
+        CHECK(app.views.outbox_count == 1U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_APPEARS_ON &&
+              app.views.outbox[0].offset == p * 10U);
+        CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, p * 10U, 10U, true)); /* next_offset = first + 10 */
+    }
+    ds = s53_ds(&app, artist);
+    CHECK(ds->count == 15U + TUI_ALBUMS_APPEARS_MAX && app.views.outbox_count == 0U && ds->series == SPOTIFY_ALBUM_GROUPS_ALL);
+    CHECK(!s53_list(ds)[14].appears_on && s53_list(ds)[15].appears_on && s53_list(ds)[ds->count - 1U].appears_on);
+    /* Albums of its own and albums it appears on are different groups even when both are "album": a line between them. */
+    CHECK(tui_album_starts_group(&s53_list(ds)[14], &s53_list(ds)[15]) && !tui_album_starts_group(&s53_list(ds)[15], &s53_list(ds)[16]));
+    tui_screen_free(&scr);
+    tui_app_free(&app);
+
+    /* A page that fails keeps the pages before it: Esc and Enter ask for the same page again and go on. */
+    s53_open_artist(&app, 100U, 30U, artist, sizeof(artist));
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 0U, 10U, true));
+    CHECK(v43_fail(&app, TUI_WEB_ARTIST_ALBUMS, artist, SPOTIFY_ERR_PROTOCOL, 500L, 0U, "Spotify answered HTTP 500."));
+    ds = s53_ds(&app, artist);
+    CHECK(ds->state == TUI_DS_ERROR && ds->count == 0U && ds->stage_count == 10U && app.views.outbox_count == 0U);
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(v43_enter_none(&app));
+    ds = s53_ds(&app, artist);
+    CHECK(ds->state == TUI_DS_LOADING && ds->stage_count == 10U);
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_OWN && app.views.outbox[0].offset == 10U);
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 10U, 4U, false));
+    ds = s53_ds(&app, artist);
+    CHECK(ds->state == TUI_DS_READY && ds->count == 14U);
+    tui_app_free(&app);
+
+    /* The worker refusing the request (queue full) is a failure of the same kind. */
+    s53_open_artist(&app, 100U, 30U, artist, sizeof(artist));
+    {
+        tui_web_request_t req;
+
+        CHECK(v43_take(&app.views, TUI_WEB_ARTIST_ALBUMS, artist, &req));
+        tui_views_request_failed(&app.views, &req);
+    }
+    ds = s53_ds(&app, artist);
+    CHECK(ds->state == TUI_DS_ERROR && strstr(ds->error, "busy") != NULL && ds->inflight_id == 0U);
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(v43_enter_none(&app));
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].offset == 0U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_OWN);
+    tui_app_free(&app);
+
+    /* The worker refusing the request of the "appears on" series: the list stays, the series ends with a notice. */
+    s53_open_artist(&app, 100U, 30U, artist, sizeof(artist));
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 0U, 15U, false));
+    {
+        tui_web_request_t req;
+
+        CHECK(v43_take(&app.views, TUI_WEB_ARTIST_ALBUMS, artist, &req) && req.groups == SPOTIFY_ALBUM_GROUPS_APPEARS_ON);
+        tui_views_request_failed(&app.views, &req);
+    }
+    ds = s53_ds(&app, artist);
+    CHECK(ds->state == TUI_DS_READY && ds->count == 15U && ds->series == SPOTIFY_ALBUM_GROUPS_ALL && ds->inflight_id == 0U);
+    CHECK(tui_views_take_notice(&app.views, text, sizeof(text)) && strstr(text, "busy") != NULL);
+    tui_app_free(&app);
+
+    /* A failure of the "appears on" series keeps the list and what that series had already brought. */
+    s53_open_artist(&app, 100U, 30U, artist, sizeof(artist));
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 0U, 15U, false));
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 100U, 10U, true));
+    CHECK(v43_fail(&app, TUI_WEB_ARTIST_ALBUMS, artist, SPOTIFY_ERR_NETWORK, 0L, 0U, "network is gone"));
+    ds = s53_ds(&app, artist);
+    CHECK(ds->state == TUI_DS_READY && ds->count == 25U && ds->series == SPOTIFY_ALBUM_GROUPS_ALL && app.views.outbox_count == 0U);
+    CHECK(tui_views_take_notice(&app.views, text, sizeof(text)) && strstr(text, "network is gone") != NULL);
+    tui_app_free(&app);
+
+    /* The own series is cut at TUI_LIST_MAX_ITEMS; a page without items ends a series even when it says "more". */
+    s53_open_artist(&app, 100U, 30U, artist, sizeof(artist));
+    for (p = 0U; p < TUI_LIST_MAX_ITEMS / 10U; ++p) {
+        CHECK(app.views.outbox_count == 1U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_OWN);
+        CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, p * 10U, 10U, true));
+    }
+    ds = s53_ds(&app, artist);
+    CHECK(ds->count == TUI_LIST_MAX_ITEMS && app.views.outbox_count == 1U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_APPEARS_ON);
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 100U, 0U, true));
+    ds = s53_ds(&app, artist);
+    CHECK(ds->count == TUI_LIST_MAX_ITEMS && app.views.outbox_count == 0U && ds->series == SPOTIFY_ALBUM_GROUPS_ALL);
+    tui_app_free(&app);
+
+    s53_open_artist(&app, 100U, 30U, artist, sizeof(artist));
+    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 0U, 0U, true));
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_APPEARS_ON);
+    tui_app_free(&app);
+}
+
+/** With groups in the table the cursor stays on screen: every row is reachable, the separators included in the count. */
+static void test_v53_cursor_with_separators(void)
+{
+    static const unsigned sizes[][2] = {{80U, 24U}, {100U, 30U}, {60U, 16U}};
+    size_t s;
+
+    for (s = 0U; s < sizeof(sizes) / sizeof(sizes[0]); ++s) {
+        tui_app_t app;
+        tui_screen_t scr;
+        tui_layout_t lay;
+        char artist[SPOTIFY_ID_CAP];
+        unsigned step;
+        unsigned y;
+        bool seen;
+
+        v43_album_mode = 1U; /* 14 albums, 13 singles and 13 compilations: two separators */
+        s53_open_artist(&app, sizes[s][0], sizes[s][1], artist, sizeof(artist));
+        CHECK(tui_layout_compute(sizes[s][0], sizes[s][1], &lay) && tui_screen_init(&scr, sizes[s][0], sizes[s][1]) == 0);
+        CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 0U, 40U, false));
+        CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 100U, 0U, false));
+        CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 41U);
+        for (step = 0U; step < 44U; ++step) {
+            const tui_nav_t *nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+
+            if (step > 0U) {
+                v43_tap(&app, (step < 41U) ? TUI_KEY_DOWN : TUI_KEY_UP);
+            }
+            tui_render(&app, &scr, 1000U);
+            seen = false;
+            for (y = lay.body_y; y < lay.body_y + lay.body_h; ++y) { /* the lit row of the right panel (or the "Play all" one) */
+                seen = seen || cell_at(&scr, lay.right_x + 1U, y)->style.attr == TUI_ATTR_REVERSE;
+            }
+            CHECK(seen);
+            CHECK(nav->cur[1][TUI_FOCUS_RIGHT].selected <= 40U);
+            /* "Play all", a blank line, the header and its rule come first: a group line never opens the table. */
+            CHECK(!row_has(&scr, lay.body_y + 4U, "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80"));
+            CHECK(!row_has(&scr, lay.body_y + lay.body_h, "Album")); /* nothing spills over the border below the panels */
+        }
+        CHECK(tui_views_nav(&app.views, TUI_SECTION_ARTISTS)->cur[1][TUI_FOCUS_RIGHT].selected == 37U);
+        /* Page Down and Page Up cross the separators too and land on the first and the last row. */
+        for (step = 0U; step < 60U; ++step) {
+            v43_tap(&app, TUI_KEY_PGDN);
+        }
+        CHECK(tui_views_nav(&app.views, TUI_SECTION_ARTISTS)->cur[1][TUI_FOCUS_RIGHT].selected == 40U);
+        tui_render(&app, &scr, 1000U);
+        seen = false;
+        for (y = lay.body_y; y < lay.body_y + lay.body_h; ++y) {
+            seen = seen || cell_at(&scr, lay.right_x + 1U, y)->style.attr == TUI_ATTR_REVERSE;
+        }
+        CHECK(seen);
+        for (step = 0U; step < 60U; ++step) {
+            v43_tap(&app, TUI_KEY_PGUP);
+        }
+        CHECK(tui_views_nav(&app.views, TUI_SECTION_ARTISTS)->cur[1][TUI_FOCUS_RIGHT].selected == 0U);
+        tui_screen_free(&scr);
+        tui_app_free(&app);
+        v43_album_mode = 0U;
+    }
+}
+
+/** Whatever the height of the terminal, the last album row that is drawn is a whole one (the separator included). */
+static void test_v53_viewport_edge(void)
+{
+    unsigned rows;
+
+    for (rows = 16U; rows <= 40U; ++rows) {
+        tui_app_t app;
+        tui_screen_t scr;
+        tui_layout_t lay;
+        char artist[SPOTIFY_ID_CAP];
+        unsigned step;
+        unsigned y;
+        unsigned albums_seen;
+
+        v43_album_mode = 1U;
+        s53_open_artist(&app, 100U, rows, artist, sizeof(artist));
+        CHECK(tui_layout_compute(100U, rows, &lay) && tui_screen_init(&scr, 100U, rows) == 0);
+        CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 0U, 40U, false));
+        CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist, 100U, 0U, false));
+        for (step = 0U; step < 4U; ++step) {
+            if (step > 0U) {
+                v43_tap(&app, TUI_KEY_PGDN);
+            }
+            tui_render(&app, &scr, 1000U);
+            albums_seen = 0U;
+            for (y = lay.body_y; y < lay.body_y + lay.body_h; ++y) {
+                albums_seen += row_has(&scr, y, "Album ") ? 1U : 0U;
+            }
+            CHECK(albums_seen >= 1U);
+            CHECK(!row_has(&scr, lay.body_y + lay.body_h, "Album ")); /* nothing on the border under the panels */
+        }
+        tui_screen_free(&scr);
+        tui_app_free(&app);
+        v43_album_mode = 0U;
+    }
+}
+
+static void run_iteration_5_3_tests(void)
+{
+    test_v53_viewport_edge();
+    test_v53_group_order();
+    test_v53_series_flow();
+    test_v53_cursor_with_separators();
+}
+
 int main(int argc, char **argv)
 {
     const int child_rc = child_main(argc, argv);
@@ -12456,6 +12939,7 @@ int main(int argc, char **argv)
     run_iteration_4_4_tests();
     run_iteration_5_1_tests();
     run_iteration_5_2_tests();
+    run_iteration_5_3_tests();
     test_uri_valid();
     test_uri_invalid();
     test_uri_length_limits();

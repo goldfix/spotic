@@ -77,6 +77,7 @@ SHOW_TOTAL = 5
 ALBUM_TRACK_TOTAL = 13
 PLAYLIST_ITEM_TOTAL = 7
 ARTIST_ALBUM_TOTAL = 15
+APPEARS_ON_TOTAL = 3  # albums of other artists an artist appears on (include_groups=appears_on)
 EPISODE_TOTAL = 30
 HANG_SECONDS = 4.0
 OVERSIZED_BYTES = 3 * 1024 * 1024
@@ -137,6 +138,7 @@ class MockWebApi:
     artist_total: int = ARTIST_TOTAL  # followed artists, playlists and saved shows the library routes serve
     playlist_total: int = PLAYLIST_TOTAL
     show_total: int = SHOW_TOTAL
+    appears_total: int = APPEARS_ON_TOTAL
     name_suffix: str = ""  # appended to every name served: a "renamed on Spotify" switch for the sync tests
     delay_s: float = 0.0  # pause before every API answer (lets a test look at the sync box)
     _api_calls: int = 0
@@ -346,7 +348,10 @@ class MockWebApi:
         if len(parts) == 3 and parts[0] == "artists" and parts[2] == "albums":
             if limit > 10:
                 return 400, {"error": {"status": 400, "message": "Invalid limit"}}
-            return self._page(f"artists/{parts[1]}/albums", ARTIST_ALBUM_TOTAL, limit, offset, self._album)
+            if query.get("include_groups", [""])[0] == "appears_on":
+                return self._page(f"artists/{parts[1]}/albums", self.appears_total, limit, offset, self._appears_album)
+            make = self._album if "include_groups" not in query else self._artist_album
+            return self._page(f"artists/{parts[1]}/albums", ARTIST_ALBUM_TOTAL, limit, offset, make)
         if len(parts) == 3 and parts[0] == "shows" and parts[2] == "episodes":
             return self._page(f"shows/{parts[1]}/episodes", EPISODE_TOTAL, limit, offset, self._episode)
         if len(parts) == 2 and parts[0] == "episodes":
@@ -484,6 +489,18 @@ class MockWebApi:
             "total_tracks": 10 + index % 5,
             "artists": [{"id": make_id("artist", index % 5), "name": self._name("Artist", index % 5)}],
         }
+
+    def _artist_album(self, index: int) -> dict[str, Any]:
+        """An album in the list of an artist: newest first by index (so Album 0 is the first row of the table), one
+        compilation, and the usual singles; the TUI shows Albums, Singles and Compilations in that order."""
+        return self._album(index) | {
+            "album_type": "compilation" if index == 13 else ("single" if index % 4 == 3 else "album"),
+            "release_date": f"{2024 - index % 15}-01-01",
+        }
+
+    def _appears_album(self, index: int) -> dict[str, Any]:
+        """An album of somebody else that the artist appears on (the id never clashes with the artist's own albums)."""
+        return self._album(500 + index) | {"name": self._name("Appears", index), "album_type": "album", "release_date": "2025-01-01"}
 
     def _saved_album(self, index: int) -> dict[str, Any]:
         return {"added_at": "2026-03-15T10:00:00Z", "album": self._album(index)}

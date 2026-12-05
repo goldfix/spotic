@@ -59,6 +59,7 @@ typedef struct {
     char id[SPOTIFY_ID_CAP];    /**< Entity id (Base62); empty for the three root lists. */
     uint32_t offset;            /**< First item (every kind except TUI_WEB_ARTISTS). */
     char after[SPOTIFY_ID_CAP]; /**< Cursor of TUI_WEB_ARTISTS (empty for the first page). */
+    spotify_album_groups_t groups; /**< TUI_WEB_ARTIST_ALBUMS only: which `include_groups` (0 = none: every group). */
     char query[SPOTIFY_SEARCH_QUERY_MAX + 1U]; /**< TUI_WEB_SEARCH only: the (untrusted) query text. */
 } tui_web_request_t;
 

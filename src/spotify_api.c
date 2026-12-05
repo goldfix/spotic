@@ -1149,10 +1149,12 @@ spotify_status_t spotify_api_get_playlist_items(const spotify_config_t *cfg, spo
 
 spotify_status_t spotify_api_get_artist_albums(const spotify_config_t *cfg, spotify_credentials_t *creds,
                                                const char *artist, uint32_t limit, uint32_t offset,
-                                               spotify_album_page_t *out, char *err, size_t err_cap)
+                                               spotify_album_groups_t groups, spotify_album_page_t *out, char *err,
+                                               size_t err_cap)
 {
+    static const char *const k_groups[] = {"", "&include_groups=album,single,compilation", "&include_groups=appears_on"};
     http_response_t resp;
-    char path[160];
+    char path[220];
     char id[SPOTIFY_ID_CAP];
     spotify_status_t status;
 
@@ -1164,8 +1166,11 @@ spotify_status_t spotify_api_get_artist_albums(const spotify_config_t *cfg, spot
     if (status != SPOTIFY_OK) {
         return status;
     }
-    (void)snprintf(path, sizeof(path), "/v1/artists/%s/albums?limit=%u&offset=%u", id, (unsigned)limit,
-                   (unsigned)offset);
+    if ((unsigned)groups > (unsigned)SPOTIFY_ALBUM_GROUPS_APPEARS_ON) {
+        groups = SPOTIFY_ALBUM_GROUPS_ALL;
+    }
+    (void)snprintf(path, sizeof(path), "/v1/artists/%s/albums?limit=%u&offset=%u%s", id, (unsigned)limit,
+                   (unsigned)offset, k_groups[groups]);
     memset(&resp, 0, sizeof(resp));
     status = spotify_api_get(cfg, creds, path, &resp, NULL, err, err_cap);
     if (status == SPOTIFY_OK) {

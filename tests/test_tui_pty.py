@@ -600,8 +600,12 @@ async def test_artists_drill_down_paginates_and_plays(sdir: Path, soloist: MockS
     assert await until(session, "Album 14")
     text = session.snapshot()
     assert "Play all \u25b6" in text and "Year" in text and "Title" in text
+    assert "Type" in text and "Tracks" in text and "Single" in text and "Album" in text  # album type and number of tracks
     albums = webapi.requests_to(f"/v1/artists/{make_id('artist', 1)}/albums")
-    assert [r.query["offset"][0] for r in albums] == ["0", "10"] and all(r.query["limit"] == ["10"] for r in albums)
+    own = [r for r in albums if r.query["include_groups"] == ["album,single,compilation"]]
+    appears = [r for r in albums if r.query["include_groups"] == ["appears_on"]]
+    assert [r.query["offset"][0] for r in own] == ["0", "10"] and [r.query["offset"][0] for r in appears] == ["0"]
+    assert all(r.query["limit"] == ["10"] for r in albums) and len(albums) == 3  # every page, the whole list is loaded
     session.send(b"\r")  # the cursor starts on "Play all"
     assert await played(soloist, make_uri("artist", 1))
 
@@ -633,7 +637,7 @@ async def test_artists_drill_down_paginates_and_plays(sdir: Path, soloist: MockS
     session.send(b"\r")
     assert await until(session, "Artist 1 / Albums")
     assert await until(session, "Album 14")
-    assert len(webapi.requests_to(f"/v1/artists/{make_id('artist', 1)}/albums")) == 2
+    assert len(webapi.requests_to(f"/v1/artists/{make_id('artist', 1)}/albums")) == 3
     assert INITIAL_ACCESS_TOKEN not in session.raw_text()
 
 
@@ -653,7 +657,7 @@ async def test_artists_other_entries_and_left_panel_choices(sdir: Path, soloist:
     session.send(b"\r")
     assert await until(session, "Artist 3 / Albums")
     assert await until(session, "Album 14")
-    assert len(webapi.requests_to(f"/v1/artists/{make_id('artist', 3)}/albums")) == 2
+    assert len(webapi.requests_to(f"/v1/artists/{make_id('artist', 3)}/albums")) == 3
     # Switching the section drops the levels: coming back shows the artists again.
     session.send(b"p")
     assert await until(session, "Playlists")
@@ -1637,3 +1641,43 @@ async def test_delete_at_level_2_removes_the_left_row_and_goes_back(sdir: Path, 
     assert await until(session, lambda t: "Album 9" not in t)  # the artist that was open is gone: back to the list
     assert [a["name"] for a in read_library(sdir)["artists"]][:2] == ["Artist 0", "Artist 2"]
     assert await exit_code(session, 0.2) is None
+
+
+def _line_of(session: PtySession, pattern: str) -> int:
+    """Row of the panels (below the header) whose text matches the regular expression, or -1."""
+    for y, line in enumerate(session.snapshot().split("\n")):
+        if y >= 5 and re.search(pattern, line):
+            return y
+    return -1
+
+
+async def test_albums_are_grouped_by_type_newest_first_with_a_line_between_the_groups(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi
+) -> None:
+    session = launch_explicit(sessions, sdir, soloist, rows=40)
+    assert await until(session, "Artist 14")
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Artist 1 / Albums")
+    assert await until(session, "Appears 2")  # the albums the artist appears on arrive last
+    assert await until(session, lambda t: "Loading" not in t)
+
+    # Albums (newest first: Album 0 is 2024 and Album 14 is 2010), then the singles, the compilation, and the appears-on series.
+    albums = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 14]
+    rows = [_line_of(session, rf"\bAlbum {n}\b") for n in albums]
+    assert rows == sorted(rows) and rows[0] > 0 and rows[-1] - rows[0] == len(albums) - 1  # one block, no gap inside it
+    singles = [_line_of(session, rf"\bAlbum {n}\b") for n in (3, 7, 11)]
+    compilation = _line_of(session, r"\bAlbum 13\b")
+    appears = [_line_of(session, rf"Appears {n}\b") for n in range(3)]
+    assert singles == [rows[-1] + 2, rows[-1] + 3, rows[-1] + 4]  # a line separates the groups
+    assert compilation == singles[-1] + 2 and appears == [compilation + 2, compilation + 3, compilation + 4]
+    lines = session.snapshot().split("\n")
+    for y in (rows[-1] + 1, singles[-1] + 1, compilation + 1):
+        assert "\u2500\u2500\u2500" in lines[y] and "Album" not in lines[y].split("\u2502")[-1]
+    assert "Single" in lines[singles[0]] and "Compil." in lines[compilation] and "Album" in lines[rows[0]]
+    assert "2024" in lines[rows[0]] and "2010" in lines[rows[-1]] and "2025" in lines[appears[0]]
+    # The cursor goes over the lines: from "Play all" down to the single is eleven albums away, and Enter plays that single only.
+    for _ in range(len(albums) + 1):
+        session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Artist 1 / Album 3 / Tracks")

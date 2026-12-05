@@ -161,8 +161,8 @@ static void tui_web_execute(tui_web_t *w, spotify_credentials_t *creds, const tu
                                          sizeof(res->error));
         break;
     case TUI_WEB_ARTIST_ALBUMS:
-        status = spotify_api_get_artist_albums(&w->config, creds, req->id, limit, req->offset, &res->page.albums,
-                                               res->error, sizeof(res->error));
+        status = spotify_api_get_artist_albums(&w->config, creds, req->id, limit, req->offset, req->groups,
+                                               &res->page.albums, res->error, sizeof(res->error));
         break;
     case TUI_WEB_ALBUM_TRACKS:
         status = spotify_api_get_album_tracks(&w->config, creds, req->id, limit, req->offset, &res->page.tracks,

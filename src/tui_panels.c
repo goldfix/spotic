@@ -23,12 +23,17 @@ static const tui_style_t k_notice = {TUI_COLOR_YELLOW, TUI_COLOR_DEFAULT, TUI_AT
 
 /* ------------------------------------------------------------------ columns */
 
+/* Albums of an artist: the widths of the columns that are not the title ("Compil." is the longest Type text). */
+#define TUI_ALBUM_TITLE_MIN 10U
+#define TUI_ALBUM_TYPE_W 7U
+#define TUI_ALBUM_TRACKS_W 6U
+
 static unsigned tui_floor_sub(unsigned a, unsigned b)
 {
     return (a > b) ? a - b : 0U;
 }
 
-void tui_panels_columns(tui_web_kind_t kind, unsigned content_w, unsigned widths[3], unsigned *count)
+void tui_panels_columns(tui_web_kind_t kind, unsigned content_w, unsigned widths[4], unsigned *count)
 {
     const unsigned g = TUI_TABLE_GAP;
     unsigned i;
@@ -36,6 +41,7 @@ void tui_panels_columns(tui_web_kind_t kind, unsigned content_w, unsigned widths
     widths[0] = 0U;
     widths[1] = 0U;
     widths[2] = 0U;
+    widths[3] = 0U;
     *count = 2U;
     switch (kind) {
     case TUI_WEB_ARTISTS:
@@ -50,9 +56,23 @@ void tui_panels_columns(tui_web_kind_t kind, unsigned content_w, unsigned widths
         widths[1] = tui_floor_sub(content_w, widths[0] + g);
         break;
     case TUI_WEB_ARTIST_ALBUMS:
-        widths[1] = 4U;
-        widths[0] = tui_floor_sub(content_w, widths[1] + g);
-        break;
+        /* Title | Type | Tracks | Year; a narrow panel loses Tracks first, then Type, never the Title (10 columns at least). */
+        *count = 4U;
+        widths[3] = 4U;
+        if (content_w >= TUI_ALBUM_TITLE_MIN + 3U * g + TUI_ALBUM_TYPE_W + TUI_ALBUM_TRACKS_W + 4U) {
+            widths[1] = TUI_ALBUM_TYPE_W;
+            widths[2] = TUI_ALBUM_TRACKS_W;
+            widths[0] = content_w - (3U * g + TUI_ALBUM_TYPE_W + TUI_ALBUM_TRACKS_W + 4U);
+        } else if (content_w >= TUI_ALBUM_TITLE_MIN + 2U * g + TUI_ALBUM_TYPE_W + 4U) {
+            widths[1] = TUI_ALBUM_TYPE_W;
+            widths[0] = content_w - (2U * g + TUI_ALBUM_TYPE_W + 4U);
+        } else {
+            widths[0] = tui_floor_sub(content_w, g + 4U);
+            if (widths[0] == 0U) {
+                widths[0] = 1U;
+            }
+        }
+        return; /* a width of 0 is a hidden column here: the loop below must not turn it into 1 */
     case TUI_WEB_ALBUM_TRACKS:
         widths[1] = 8U;
         widths[0] = tui_floor_sub(content_w, widths[1] + g);
@@ -89,17 +109,17 @@ void tui_panels_columns(tui_web_kind_t kind, unsigned content_w, unsigned widths
 
 const char *tui_panels_header(tui_web_kind_t kind, unsigned col)
 {
-    static const char *const k_headers[TUI_WEB_KIND_COUNT][3] = {
-        {"Artist", "Genre", NULL},
-        {"Title", "Year", NULL},
-        {"Title", "Duration", NULL},
-        {"Playlist", "Owner / Notes", NULL},
-        {"Title", "Artist", "Duration"},
-        {"Title", "Description", NULL},
-        {"Episode", "Released", "Duration"},
+    static const char *const k_headers[TUI_WEB_KIND_COUNT][4] = {
+        {"Artist", "Genre", NULL, NULL},
+        {"Title", "Type", "Tracks", "Year"},
+        {"Title", "Duration", NULL, NULL},
+        {"Playlist", "Owner / Notes", NULL, NULL},
+        {"Title", "Artist", "Duration", NULL},
+        {"Title", "Description", NULL, NULL},
+        {"Episode", "Released", "Duration", NULL},
     };
 
-    if ((unsigned)kind >= (unsigned)TUI_WEB_KIND_COUNT || col >= 3U) {
+    if ((unsigned)kind >= (unsigned)TUI_WEB_KIND_COUNT || col >= 4U) {
         return NULL;
     }
     return k_headers[kind][col];
@@ -130,7 +150,7 @@ const char *tui_panels_item_name(tui_web_kind_t kind, const void *item)
 
 unsigned tui_panels_row_height(tui_web_kind_t kind, const void *item, unsigned content_w, unsigned term_rows)
 {
-    unsigned widths[3];
+    unsigned widths[4];
     unsigned count;
     unsigned lines;
     char wrapped[3][TUI_PANELS_WRAP_CAP];
@@ -211,6 +231,23 @@ void tui_panels_cell(tui_web_kind_t kind, const void *item, unsigned col, unsign
 
         if (col == 0U) {
             base = a->name;
+        } else if (col == 1U) {
+            if (strcmp(a->album_type, "album") == 0) {
+                base = "Album";
+            } else if (strcmp(a->album_type, "single") == 0) {
+                base = "Single";
+            } else if (strcmp(a->album_type, "compilation") == 0) {
+                base = "Compil.";
+            } else {
+                base = (a->album_type[0] != '\0') ? a->album_type : "n/a"; /* a type Spotify may add later */
+            }
+        } else if (col == 2U) {
+            if (a->total_tracks > 0U) {
+                (void)snprintf(scratch, sizeof(scratch), "%u", (unsigned)a->total_tracks);
+                base = scratch;
+            } else {
+                base = "n/a";
+            }
         } else if (strlen(a->release_date) >= 4U) {
             (void)snprintf(scratch, sizeof(scratch), "%.4s", a->release_date);
             base = scratch;
@@ -321,7 +358,12 @@ static void tui_draw_status(tui_screen_t *scr, const tui_rect_t *area, const tui
         return;
     }
     if (ds == NULL || ds->state == TUI_DS_LOADING) {
-        (void)tui_screen_put_text(scr, area->x, area->y, area->w, "Loading...", k_dim, true);
+        char text[32] = "Loading...";
+
+        if (ds != NULL && ds->kind == TUI_WEB_ARTIST_ALBUMS && ds->stage_count > 0U) { /* the albums are shown all at once */
+            (void)snprintf(text, sizeof(text), "Loading albums... %u", (unsigned)ds->stage_count);
+        }
+        (void)tui_screen_put_text(scr, area->x, area->y, area->w, text, k_dim, true);
     } else if (ds->state == TUI_DS_ERROR) {
         const unsigned max_lines = (area->h > 2U) ? ((area->h - 1U > 4U) ? 4U : area->h - 1U) : 1U;
 
@@ -434,7 +476,7 @@ static void tui_draw_row(const tui_app_t *app, tui_screen_t *scr, const tui_rect
                          const tui_dataset_t *ds, size_t index, unsigned height, tui_style_t style, unsigned gutter,
                          bool radio_active)
 {
-    unsigned widths[3];
+    unsigned widths[4];
     unsigned count;
     unsigned col;
     unsigned x = area->x + gutter;
@@ -465,6 +507,9 @@ static void tui_draw_row(const tui_app_t *app, tui_screen_t *scr, const tui_rect
         return;
     }
     for (col = 0U; col < count; ++col) {
+        if (widths[col] == 0U) { /* a column the panel is too narrow for */
+            continue;
+        }
         tui_panels_cell(ds->kind, tui_item(ds, index), col, widths[col], text, sizeof(text));
         (void)tui_screen_put_text(scr, x, y, widths[col], text, style, true);
         x += widths[col] + TUI_TABLE_GAP;
@@ -501,11 +546,12 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
     tui_cursor_t cur;
     const bool focused = (app->focus == TUI_FOCUS_RIGHT);
     const unsigned gutter = (app->section == TUI_SECTION_RADIO) ? 2U : 0U;
-    unsigned widths[3];
+    unsigned widths[4];
     unsigned count;
     unsigned col;
     unsigned x;
     unsigned y = lay->body_y;
+    unsigned table_y;
     const unsigned end = lay->body_y + lay->body_h;
     size_t i;
 
@@ -546,6 +592,9 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
     tui_panels_columns(ds->kind, area.w - gutter, widths, &count);
     x = area.x + gutter;
     for (col = 0U; col < count; ++col) {
+        if (widths[col] == 0U) {
+            continue;
+        }
         (void)tui_screen_put_text(scr, x, y, widths[col], tui_panels_header(ds->kind, col), k_bold, true);
         x += widths[col] + TUI_TABLE_GAP;
     }
@@ -554,15 +603,28 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
     }
     tui_screen_hline(scr, area.x, y + 1U, area.w, k_dim);
     y += 2U;
+    table_y = y;
     for (i = cur.scroll_top; i < ds->count; ++i) {
         tui_style_t style = k_plain;
         const bool radio_active = tui_is_radio_active(app, ds, i);
         const size_t row_index = i + (desc.play_all ? 1U : 0U);
         const unsigned height = tui_panels_row_height(ds->kind, tui_item(ds, i), area.w - gutter, app->rows);
-        const unsigned needed = (ds->kind == TUI_WEB_SHOWS) ? height - 1U : height; /* the blank separator may be cut */
+        /* The albums: a separator line above the first album of a group (views and panels count it the same way). */
+        const unsigned gap = (ds->kind == TUI_WEB_ARTIST_ALBUMS && i > 0U &&
+                              tui_album_starts_group((const spotify_album_t *)(const void *)tui_item(ds, i - 1U),
+                                                     (const spotify_album_t *)(const void *)tui_item(ds, i)))
+                                 ? 1U
+                                 : 0U;
+        const unsigned needed = ((ds->kind == TUI_WEB_SHOWS) ? height - 1U : height) + gap; /* the blank separator may be cut */
 
         if (y + needed > end) {
             break;
+        }
+        if (gap > 0U) {
+            if (y > table_y) { /* at the top of the table the line would only repeat the rule under the header */
+                tui_screen_hline(scr, area.x, y, area.w, k_dim);
+            }
+            y += gap;
         }
         if (row_index == cur.selected && focused) {
             style = k_active;
