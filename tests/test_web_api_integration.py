@@ -62,9 +62,9 @@ from mock_web_api import (
     make_id,
     make_uri,
 )
-from spotic_harness import ROOT, SPOTIC_BIN, clean_env, run_spotic
+from spotic_harness import SPOTIC_BIN, clean_env, run_spotic, scratch_root
 
-WEB_ROOT = ROOT / "tmp" / "webapi"
+WEB_ROOT = scratch_root("webapi")
 CLIENT_ID = "4f8c9d0e1a2b3c4d5e6f7a8b9c0d1e2f"
 IS_WINDOWS = sys.platform == "win32"
 SCOPES = "user-library-read playlist-read-private playlist-read-collaborative user-follow-read user-read-playback-position"

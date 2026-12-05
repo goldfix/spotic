@@ -45,6 +45,7 @@ QUIRK_REFRESH_NO_ROTATE = "refresh_no_rotate"
 QUIRK_REFRESH_REVOKED = "refresh_revoked"
 QUIRK_RATE_LIMITED = "rate_limited_429"
 QUIRK_PLAYLIST_FORBIDDEN = "playlist_forbidden_403"
+QUIRK_PLAYLIST_NOT_FOUND = "playlist_not_found_404"
 QUIRK_BROKEN_NEXT_URL = "broken_next_url"
 QUIRK_PLAYLIST_NULL_AND_MIXED = "playlist_null_and_mixed"
 QUIRK_REDIRECT_302 = "redirect_302"
@@ -129,6 +130,11 @@ class MockWebApi:
     access_token: str = INITIAL_ACCESS_TOKEN
     refresh_token: str = INITIAL_REFRESH_TOKEN
     issued: int = 0
+    artist_total: int = ARTIST_TOTAL  # followed artists, playlists and saved shows the library routes serve
+    playlist_total: int = PLAYLIST_TOTAL
+    show_total: int = SHOW_TOTAL
+    name_suffix: str = ""  # appended to every name served: a "renamed on Spotify" switch for the sync tests
+    delay_s: float = 0.0  # pause before every API answer (lets a test look at the sync box)
     _api_calls: int = 0
     _server: http.server.ThreadingHTTPServer | None = None
     _thread: threading.Thread | None = None
@@ -256,6 +262,8 @@ class MockWebApi:
         headers: dict[str, str],
     ) -> None:
         quirk = self.quirk
+        if self.delay_s > 0.0:
+            time.sleep(self.delay_s)
         if quirk == QUIRK_HANG:
             time.sleep(HANG_SECONDS)
         if quirk == QUIRK_REDIRECT_302:
@@ -324,7 +332,7 @@ class MockWebApi:
         if parts == ["me", "playlists"]:
             return self._playlists(limit, offset)
         if parts == ["me", "shows"]:
-            return self._page("me/shows", SHOW_TOTAL, limit, offset, self._saved_show)
+            return self._page("me/shows", self.show_total, limit, offset, self._saved_show)
         if parts == ["me", "following"]:
             return self._following(limit, query.get("after", [None])[0])
         if len(parts) == 3 and parts[0] == "albums" and parts[2] == "tracks":
@@ -423,8 +431,8 @@ class MockWebApi:
 
     def _name(self, label: str, index: int) -> str:
         if self.quirk == QUIRK_HOSTILE_ANSI_NAMES:
-            return f"{HOSTILE_NAME} {label} {index}"
-        return f"{label} {index}"
+            return f"{HOSTILE_NAME} {label} {index}{self.name_suffix}"
+        return f"{label} {index}{self.name_suffix}"
 
     def _page(self, endpoint: str, total: int, limit: int, offset: int, make: Any) -> dict[str, Any]:
         total = 0 if self.quirk == QUIRK_EMPTY else total
@@ -480,7 +488,7 @@ class MockWebApi:
         }
 
     def _playlists(self, limit: int, offset: int) -> dict[str, Any]:
-        total = 0 if self.quirk == QUIRK_EMPTY else PLAYLIST_TOTAL
+        total = 0 if self.quirk == QUIRK_EMPTY else self.playlist_total
 
         def make(index: int) -> dict[str, Any]:
             playlist: dict[str, Any] = {
@@ -503,7 +511,7 @@ class MockWebApi:
         return page
 
     def _following(self, limit: int, after: str | None) -> dict[str, Any]:
-        total = 0 if self.quirk == QUIRK_EMPTY else ARTIST_TOTAL
+        total = 0 if self.quirk == QUIRK_EMPTY else self.artist_total
         start = 0
         if after is not None:
             start = next((i + 1 for i in range(total) if make_id("artist", i) == after), total)
@@ -523,6 +531,8 @@ class MockWebApi:
     def _playlist_items(self, playlist_id: str, limit: int, offset: int) -> dict[str, Any] | tuple[int, dict[str, Any]]:
         if self.quirk == QUIRK_PLAYLIST_FORBIDDEN:
             return 403, {"error": {"status": 403, "message": "Forbidden"}}
+        if self.quirk == QUIRK_PLAYLIST_NOT_FOUND:
+            return 404, {"error": {"status": 404, "message": "Not found"}}
         if self.quirk == QUIRK_PLAYLIST_NULL_AND_MIXED:
             return {
                 "limit": limit,
@@ -571,3 +581,36 @@ class MockWebApi:
         handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
         handler.wfile.write(body)
+
+
+def library_document(artists: int = ARTIST_TOTAL, playlists: int = PLAYLIST_TOTAL, shows: int = SHOW_TOTAL) -> dict[str, Any]:
+    """What `spotic` would save after syncing from this mock: the same people, playlists and shows (Iteration 5.1).
+
+    Names, owners, the playlists whose items are not readable (every third one) and the show texts match what
+    the mock serves, so a test that seeds ``library.json`` sees the same screen the Web API used to fill.
+    """
+    return {
+        "version": 1,
+        "artists": [{"id": make_id("artist", i), "name": f"Artist {i}", "genres": "indie rock, indie folk" if i % 2 == 0 else ""} for i in range(artists)],
+        "playlists": [
+            {
+                "id": make_id("playlist", i),
+                "name": f"Playlist {i}",
+                "owner": "Spotify" if i % 3 == 2 else "Me",
+                "total_items": 0 if i % 3 == 2 else 5 + i,
+                "play_only": i % 3 == 2,
+                "public": i % 2 == 0,
+                "collaborative": False,
+            }
+            for i in range(playlists)
+        ],
+        "podcasts": [
+            {
+                "id": make_id("show", i),
+                "name": f"Show {i}",
+                "total_episodes": 10 + i,
+                "description": f"Description of show {i}",
+            }
+            for i in range(shows)
+        ],
+    }

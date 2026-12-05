@@ -9,6 +9,7 @@ dependencies = [
     "ruff>=0.16.5",
     "pytest>=8.0.0",
     "pytest-asyncio>=0.23.0",
+    "pytest-xdist>=3.5.0",
     "cmake>=3.16",
     "ninja>=1.11"
 ]

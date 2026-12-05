@@ -5,6 +5,7 @@
 #include "tui_preflight.h"
 
 #include "exit_codes.h"
+#include "platform.h"
 #include "soloist_install.h"
 #include "spotify_auth.h"
 #include "ws_client.h"
@@ -24,6 +25,29 @@ static int tui_preflight_web_status_exit(spotify_status_t status)
     default:
         return SPOTIC_EXIT_PROTOCOL;
     }
+}
+
+/** Step 1b: the local library. Absent is fine; damaged is a clear message and exit 3 (the file is not touched). */
+static int tui_preflight_library(const tui_preflight_config_t *cfg, library_store_t *library)
+{
+    char err[SPOTIFY_ERR_CAP];
+    char path[SPOTIC_PATH_CAP];
+    spotify_status_t status;
+
+    err[0] = '\0';
+    status = library_store_load(cfg->spotic_dir, library, NULL, err, sizeof(err));
+    if (status == SPOTIFY_OK) {
+        return SPOTIC_EXIT_OK;
+    }
+    if (status == SPOTIFY_ERR_USAGE) {
+        fprintf(stderr, "spotic: %s\n", err);
+        return SPOTIC_EXIT_USAGE;
+    }
+    if (platform_path_join(path, sizeof(path), cfg->spotic_dir, LIBRARY_FILE_NAME) != 0) {
+        (void)snprintf(path, sizeof(path), "%s", LIBRARY_FILE_NAME);
+    }
+    fprintf(stderr, "spotic: %s is corrupted (%s). Fix it or restore %s.bak before starting.\n", path, err, path);
+    return SPOTIC_EXIT_PROTOCOL;
 }
 
 /** Step 2: a usable Web API login. */
@@ -89,18 +113,21 @@ static int tui_preflight_session(const tui_preflight_config_t *cfg, tui_prefligh
     return tui_preflight_check_login(&auth, res);
 }
 
-int tui_preflight_run(const tui_preflight_config_t *cfg, tui_preflight_result_t *res)
+static int tui_preflight_steps(const tui_preflight_config_t *cfg, tui_preflight_result_t *res)
 {
     soloist_auth_state_t auth;
     int rc;
 
-    memset(res, 0, sizeof(*res));
     memset(&auth, 0, sizeof(auth));
     if (!cfg->have_endpoint) {
         rc = soloist_require_binary(cfg->spotic_dir, NULL, 0U);
         if (rc != 0) {
             return rc;
         }
+    }
+    rc = tui_preflight_library(cfg, &res->library);
+    if (rc != 0) {
+        return rc;
     }
     rc = tui_preflight_web(cfg);
     if (rc != 0) {
@@ -140,8 +167,23 @@ int tui_preflight_run(const tui_preflight_config_t *cfg, tui_preflight_result_t 
     return rc;
 }
 
+int tui_preflight_run(const tui_preflight_config_t *cfg, tui_preflight_result_t *res)
+{
+    int rc;
+
+    memset(res, 0, sizeof(*res));
+    library_store_init(&res->library);
+    rc = tui_preflight_steps(cfg, res);
+    if (rc != 0 || res->interrupted) {
+        library_store_free(&res->library); /* nothing will use it */
+        library_store_init(&res->library);
+    }
+    return rc;
+}
+
 void tui_preflight_release(tui_preflight_result_t *res)
 {
+    library_store_free(&res->library);
     if (res->owns_soloist) {
         soloist_supervisor_stop(&res->supervisor);
         res->owns_soloist = false;

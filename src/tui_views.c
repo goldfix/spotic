@@ -114,6 +114,9 @@ tui_dataset_t *tui_cache_create(tui_cache_t *cache, tui_web_kind_t kind, const c
 
 bool tui_cache_fresh(const tui_dataset_t *ds, uint64_t now_ms)
 {
+    if (tui_kind_is_root(ds->kind)) {
+        return true; /* the root lists come from library.json: they never expire */
+    }
     if (ds->state == TUI_DS_LOADING) {
         return true;
     }
@@ -501,17 +504,34 @@ static bool tui_post_page(tui_views_t *v, tui_dataset_t *ds)
     req->kind = ds->kind;
     (void)snprintf(req->id, sizeof(req->id), "%s", ds->id);
     req->offset = ds->next_offset;
-    (void)snprintf(req->after, sizeof(req->after), "%s", ds->next_after);
     ds->inflight_id = req->request_id;
     ds->loading_more = (ds->count > 0U);
     return true;
 }
 
+/** A root list (artists, playlists, shows): it is the local library and is never requested from Spotify. */
+static tui_dataset_t *tui_root_ensure(tui_views_t *v, tui_web_kind_t kind, uint64_t now_ms)
+{
+    tui_dataset_t *ds = tui_cache_get(&v->cache, kind, "");
+
+    if (ds == NULL) {
+        ds = tui_cache_create(&v->cache, kind, "", now_ms);
+        if (ds != NULL) {
+            ds->state = TUI_DS_READY;
+        }
+    }
+    return ds;
+}
+
 /** The dataset to show: the cached one when it is still good, otherwise a new one with its first page requested. */
 static tui_dataset_t *tui_ensure(tui_views_t *v, tui_web_kind_t kind, const char *id, uint64_t now_ms)
 {
-    tui_dataset_t *ds = tui_cache_get(&v->cache, kind, id);
+    tui_dataset_t *ds;
 
+    if (tui_kind_is_root(kind)) {
+        return tui_root_ensure(v, kind, now_ms);
+    }
+    ds = tui_cache_get(&v->cache, kind, id);
     if (ds != NULL && tui_cache_fresh(ds, now_ms)) {
         return ds;
     }
@@ -543,7 +563,7 @@ static void tui_pump_panel(tui_views_t *v, tui_section_t section, tui_focus_t pa
     }
     ds = tui_cache_peek(&v->cache, desc.kind, desc.id);
     if (ds == NULL || ds->state != TUI_DS_READY || !ds->has_next || ds->inflight_id != 0U ||
-        ds->count >= TUI_LIST_MAX_ITEMS || ds->restricted_403) {
+        ds->count >= TUI_LIST_MAX_ITEMS || ds->play_only) {
         return;
     }
     cur = &nav->cur[nav->level - 1U][panel];
@@ -567,22 +587,10 @@ static void tui_pump_panel(tui_views_t *v, tui_section_t section, tui_focus_t pa
     }
 }
 
-/** The artists list is loaded to its end whichever section is on screen: the A-Z order needs all of it. */
-static void tui_pump_artists(tui_views_t *v)
-{
-    tui_dataset_t *ds = tui_cache_peek(&v->cache, TUI_WEB_ARTISTS, "");
-
-    if (ds != NULL && ds->state == TUI_DS_READY && ds->has_next && ds->inflight_id == 0U &&
-        ds->count < TUI_LIST_MAX_ITEMS) {
-        (void)tui_post_page(v, ds);
-    }
-}
-
 static void tui_pump(tui_views_t *v, tui_section_t section)
 {
     tui_pump_panel(v, section, TUI_FOCUS_LEFT);
     tui_pump_panel(v, section, TUI_FOCUS_RIGHT);
-    tui_pump_artists(v);
 }
 
 /* ------------------------------------------------------------- artist order */
@@ -907,13 +915,11 @@ bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web
         /* A page without items ends the list whatever it claims: no endless requests. */
         ds->has_next = info->has_next && info->count > 0U && ds->count < TUI_LIST_MAX_ITEMS;
         ds->next_offset = info->next_offset;
-        (void)snprintf(ds->next_after, sizeof(ds->next_after), "%s", info->next_after);
-        if (res->kind == TUI_WEB_ARTISTS && v->artists_sorted) {
-            tui_artists_reorder(v); /* the new page takes its place among the others */
-        }
-    } else if (res->http_status == 403L && res->kind == TUI_WEB_PLAYLIST_ITEMS) {
+    } else if ((res->http_status == 403L || res->http_status == 404L) && res->kind == TUI_WEB_PLAYLIST_ITEMS) {
+        /* 403: another user's playlist (Development Mode); 404: usually a playlist made by Spotify. Either
+         * way the items cannot be listed, but "Play all" still plays the playlist through Soloist. */
         ds->state = TUI_DS_READY;
-        ds->restricted_403 = true;
+        ds->play_only = true;
         ds->has_next = false;
         return true;
     } else {
@@ -959,7 +965,58 @@ void tui_views_init(tui_views_t *v, unsigned cols, unsigned rows, uint64_t now_m
         v->nav[i].open_idx[0] = TUI_IDX_NONE;
         v->nav[i].open_idx[1] = TUI_IDX_NONE;
     }
-    (void)tui_ensure(v, TUI_WEB_ARTISTS, "", now_ms); /* the default section */
+    /* The root lists are the local library: empty until tui_views_load_library(), and never fetched. */
+    (void)tui_root_ensure(v, TUI_WEB_ARTISTS, now_ms);
+    (void)tui_root_ensure(v, TUI_WEB_PLAYLISTS, now_ms);
+    (void)tui_root_ensure(v, TUI_WEB_SHOWS, now_ms);
+}
+
+/** Brings one root list in line with `count` library entries (see tui_views_load_library()). */
+static void tui_load_root(tui_views_t *v, tui_web_kind_t kind, const void *src, size_t count, uint64_t now_ms)
+{
+    tui_dataset_t *ds = tui_root_ensure(v, kind, now_ms);
+    const size_t elem = tui_web_item_size(kind);
+    const unsigned char *from_lib = (const unsigned char *)src;
+    size_t known;
+    size_t i;
+
+    if (ds == NULL || elem == 0U) {
+        return;
+    }
+    /* Entries already shown are refreshed where they stand (the artists may have been sorted: `orig` is the
+     * library position of each). The library only grows in this iteration, so those positions still hold. */
+    known = (ds->count < count) ? ds->count : count;
+    for (i = 0U; i < known; ++i) {
+        const size_t at = (kind == TUI_WEB_ARTISTS && ds->orig != NULL) ? ds->orig[i] : i;
+
+        if (at < count) {
+            memcpy(ds->items + i * elem, from_lib + at * elem, elem);
+        }
+    }
+    if (count > ds->count) {
+        (void)tui_dataset_append(ds, from_lib + ds->count * elem, count - ds->count);
+    }
+    ds->state = TUI_DS_READY;
+    ds->has_next = false;
+    ds->inflight_id = 0U;
+    ds->error[0] = '\0';
+}
+
+void tui_views_load_library(tui_views_t *v, const library_store_t *lib, uint64_t now_ms)
+{
+    unsigned s;
+
+    tui_load_root(v, TUI_WEB_ARTISTS, lib->artists, lib->artist_count, now_ms);
+    tui_load_root(v, TUI_WEB_PLAYLISTS, lib->playlists, lib->playlist_count, now_ms);
+    tui_load_root(v, TUI_WEB_SHOWS, lib->podcasts, lib->podcast_count, now_ms);
+    if (v->artists_sorted) {
+        tui_artists_reorder(v); /* new artists take their place; every cursor follows its artist */
+    }
+    tui_resolve_open(v); /* an entity opened from the search may be in the library now */
+    for (s = 0U; s < 4U; ++s) {
+        tui_fix_scroll(v, (tui_section_t)s, TUI_FOCUS_LEFT);
+        tui_fix_scroll(v, (tui_section_t)s, TUI_FOCUS_RIGHT);
+    }
 }
 
 void tui_views_free(tui_views_t *v)
@@ -1106,7 +1163,7 @@ bool tui_views_enter(tui_views_t *v, tui_section_t section, tui_focus_t *focus, 
         }
         return true;
     }
-    if (desc.kind == TUI_WEB_PLAYLIST_ITEMS && (nav->open_restricted || (ds != NULL && ds->restricted_403))) {
+    if (desc.kind == TUI_WEB_PLAYLIST_ITEMS && (nav->open_restricted || (ds != NULL && ds->play_only))) {
         return false;
     }
     if (ds == NULL || ds->state == TUI_DS_ERROR) { /* retry */

@@ -25,11 +25,20 @@
  * returns to the box, Esc closes, A/P/C/R close and choose a section, and Space, Left/Right, S, T, H, F1, Q
  * keep working. Esc always leaves the focus on the left panel of the section underneath.
  *
+ * Library sync (Iteration 5.1): Y starts a manual, additive sync of the followed artists, the playlists and the
+ * saved podcasts from the Web API into the local library (library.json, see library_store.h) behind a modal
+ * "Syncing Library" box. Pages are fetched one at a time (artists, playlists, podcasts); only when all of
+ * them arrived is the library merged and written, so a failure at any point (network, 429, ...) changes
+ * nothing. While it runs only Q / Ctrl+C (quit; nothing is written) and a resize are taken. Y in the search
+ * box is text; Y with results open closes the search and syncs.
+ *
  * What the panels show (Iteration 4.3) lives in tui_views_t: tui_app_handle_key() moves its cursors and
  * queues Web API requests in its outbox; tui_app_pump_web() forwards them to the worker and merges the
  * answers. Nothing here blocks.
  */
 
+#include "library_store.h"
+#include "platform.h"
 #include "platform_tui.h"
 #include "soloist_proc.h"
 #include "tui_search.h"
@@ -44,11 +53,31 @@
 /** How long a toast stays visible. */
 #define TUI_TOAST_MS 4000U
 
+/** Where a library sync stands (TUI_SYNC_IDLE: no sync, no modal). */
+typedef enum {
+    TUI_SYNC_IDLE = 0,
+    TUI_SYNC_ARTISTS,
+    TUI_SYNC_PLAYLISTS,
+    TUI_SYNC_PODCASTS
+} tui_sync_phase_t;
+
+/** State of a library sync: what has been fetched so far lives in `staged`, apart from the library. */
+typedef struct {
+    tui_sync_phase_t phase;
+    uint64_t inflight_id;              /**< request_id awaited; an answer with another id is not ours. */
+    uint32_t next_offset;              /**< Where the next page of an offset-paged list starts. */
+    char next_after[SPOTIFY_ID_CAP];   /**< Cursor of the next page of the artists. */
+    library_store_t staged;            /**< Remote items received (valid while `phase` is not IDLE). */
+} tui_sync_t;
+
 /** UI state. Initialise with tui_app_init(). */
 typedef struct {
     tui_section_t section; /**< The section shown (also the one underneath an open search). */
     tui_focus_t focus;
     tui_views_t views;     /**< Cache and navigation of the four sections. */
+    library_store_t library; /**< The local library the three root lists show (see tui_app_set_library()). */
+    char spotic_dir[SPOTIC_PATH_CAP]; /**< Where library.json is saved; empty = never written (unit tests). */
+    tui_sync_t sync;       /**< The manual library sync (phase IDLE when none runs). */
     tui_search_t search;   /**< The search box and its results (mode OFF when closed). */
     uint64_t now_ms;       /**< Clock of the loop, refreshed before every key (the views age their cache by it). */
     bool help_open;
@@ -71,6 +100,9 @@ typedef struct {
     tui_soloist_t *worker;              /**< Started worker (the caller stops it afterwards). */
     tui_web_t *web;                     /**< Started Web API worker (the caller stops it afterwards). */
     soloist_supervisor_t *supervisor;   /**< Soloist owned by spotic, or NULL when it is somebody else's. */
+    library_store_t *library;           /**< The library loaded by the preflight: the app takes it over (it is left
+                                             empty), or NULL for an empty one. */
+    const char *spotic_dir;             /**< Directory of library.json (the app keeps a copy). */
 } tui_app_env_t;
 
 /**
@@ -81,6 +113,29 @@ void tui_app_init(tui_app_t *app, unsigned cols, unsigned rows, bool ascii);
 
 /** @brief Frees what tui_app_init() allocated (the cache of the views and the search results). Idempotent. */
 void tui_app_free(tui_app_t *app);
+
+/**
+ * @brief Gives the app its library: `*lib` is moved in (it is left empty, the previous one is freed), the
+ *        three root lists show it and `spotic_dir` (copied; NULL or "" = never written to disk) is where a
+ *        sync saves it.
+ */
+void tui_app_set_library(tui_app_t *app, library_store_t *lib, const char *spotic_dir);
+
+/** @brief True while a library sync runs (the modal is shown and the keys are ignored). */
+bool tui_library_sync_active(const tui_app_t *app);
+
+/** @brief Text of the modal: "Fetching Artists... (50 loaded)" for the phase running (empty when idle). */
+void tui_library_sync_text(const tui_app_t *app, char *out, size_t cap);
+
+/**
+ * @brief Routes one finished Web API answer: to the library sync when it is the page it waits for, otherwise to
+ *        the search or the views. The caller frees `res` (tui_web_result_free()). Used by tui_app_pump_web().
+ * @return true when the picture may have changed.
+ */
+bool tui_app_apply_result(tui_app_t *app, const tui_web_result_t *res);
+
+/** @brief The worker could not take `req`: the sync it belonged to ends, or its panel shows an error. */
+void tui_app_request_not_sent(tui_app_t *app, const tui_web_request_t *req);
 
 /**
  * @brief Moves Web API traffic between the views and the worker: merges every finished answer and sends

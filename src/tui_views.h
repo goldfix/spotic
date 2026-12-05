@@ -20,8 +20,9 @@
  * with a "Play all" row (index 0) where the section has one.
  *
  * Cache: datasets keyed by (kind, id), every page appended as it arrives. At most TUI_CACHE_DETAIL_CAP
- * detail lists are kept (the least recently used is evicted first) plus the three root lists, each valid
- * for TUI_CACHE_TTL_MS. The TTL is checked only when a view is (re)opened, so a list that expires
+ * detail lists are kept (the least recently used is evicted first), each valid for TUI_CACHE_TTL_MS. The three
+ * root lists (artists, playlists, shows) are not fetched: they are the local library (library_store.h), loaded
+ * by tui_views_load_library(), never evicted and never expired. The TTL is checked only when a view is (re)opened, so a list that expires
  * while it is on screen stays visible. Views refer to datasets by key, never by pointer, so an eviction
  * can never leave a dangling reference. A list on screen is never the least recently used one: Enter
  * marks the list it was pressed on as used before it creates the next one.
@@ -30,6 +31,7 @@
  * not match (dataset reset, evicted, requested again) is dropped.
  */
 
+#include "library_store.h"
 #include "spotify_api.h"
 #include "tui_web.h"
 
@@ -89,8 +91,7 @@ typedef struct {
     size_t capacity;
     bool has_next;
     uint32_t next_offset;
-    char next_after[SPOTIFY_ID_CAP];
-    bool restricted_403;      /**< The items of a playlist are not readable (HTTP 403): play-only. */
+    bool play_only;      /**< The items of a playlist are not readable (HTTP 403 or 404): play-only. */
     bool loading_more;        /**< A page after the first one is in flight. */
     uint64_t inflight_id;     /**< request_id awaited, 0 when none. */
     uint32_t *orig;           /**< Artists list only: where each item stood in the order Spotify sent it (capacity >= `count`). */
@@ -182,7 +183,8 @@ tui_dataset_t *tui_cache_get(tui_cache_t *cache, tui_web_kind_t kind, const char
  */
 tui_dataset_t *tui_cache_create(tui_cache_t *cache, tui_web_kind_t kind, const char *id, uint64_t now_ms);
 
-/** @brief True when `ds` may be shown again without a new request: LOADING, or READY and younger than the TTL. */
+/** @brief True when `ds` may be shown again without a new request: LOADING, or READY and younger than the TTL
+ *         (a root list, the local library, is always fresh). */
 bool tui_cache_fresh(const tui_dataset_t *ds, uint64_t now_ms);
 
 /**
@@ -200,8 +202,20 @@ size_t tui_cache_count(const tui_cache_t *cache);
 
 /* ------------------------------------------------------------------- views */
 
-/** @brief Resets `v` for a terminal of `cols` x `rows` and queues the request of the Artists list. */
+/**
+ * @brief Resets `v` for a terminal of `cols` x `rows`. The three root lists start empty and READY (they are the
+ *        local library, see tui_views_load_library()): nothing is requested from the Web API.
+ */
 void tui_views_init(tui_views_t *v, unsigned cols, unsigned rows, uint64_t now_ms);
+
+/**
+ * @brief Fills (or, after a sync, refreshes) the Artists, Playlists and Podcasts lists from the library.
+ *
+ * The lists shown are updated where they stand and new library entries are appended, so every cursor and every
+ * opened entity keeps pointing at the same item; the A-Z order is applied again when it is on. The library may
+ * only have grown since the last call (additive sync). It is copied: `lib` need not outlive the call.
+ */
+void tui_views_load_library(tui_views_t *v, const library_store_t *lib, uint64_t now_ms);
 
 /** @brief Frees the cache. */
 void tui_views_free(tui_views_t *v);
@@ -224,9 +238,8 @@ size_t tui_views_rows(const tui_views_t *v, tui_section_t section, tui_focus_t p
 void tui_views_title(const tui_views_t *v, tui_section_t section, char *out, size_t cap);
 
 /**
- * @brief Switches to level 1 of `section` (cursors of level 1 are kept) and requests its root list when
- *        it is not cached or too old. The artists list is always loaded to its end (up to TUI_LIST_MAX_ITEMS),
- *        page after page, whichever section is on screen, so that the A-Z order is complete.
+ * @brief Switches to level 1 of `section` (cursors of level 1 are kept). The root lists are the local library:
+ *        nothing is requested.
  * @return true when the picture changed.
  */
 bool tui_views_select_section(tui_views_t *v, tui_section_t section, uint64_t now_ms);

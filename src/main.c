@@ -960,7 +960,7 @@ static int spotic_run_tui(const spotic_cli_options_t *options, const spotic_dirs
         fputs("spotic: interactive terminal required for TUI (run 'spotic --help' for CLI commands)\n", stderr);
         return SPOTIC_EXIT_USAGE;
     }
-    if (!have_data || (!explicit_endpoint && !have_root)) {
+    if (!have_data || !have_root) { /* the library lives in the spotic directory, with or without an endpoint */
         fputs("spotic: cannot determine the spotic directory: set HOME, SPOTIC_HOME or --spotic-dir\n", stderr);
         return SPOTIC_EXIT_USAGE;
     }
@@ -1014,6 +1014,8 @@ static int spotic_run_tui(const spotic_cli_options_t *options, const spotic_dirs
                 env.worker = &worker;
                 env.web = &web;
                 env.supervisor = result.owns_soloist ? &result.supervisor : NULL;
+                env.library = &result.library; /* moved into the UI */
+                env.spotic_dir = dirs->root;
                 exit_code = tui_app_run(&env);
                 tui_soloist_stop(&worker);
                 tui_web_stop(&web); /* aborts a request in flight; the credentials are wiped by the thread */

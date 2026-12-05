@@ -31,6 +31,8 @@ Coverage map (spec 4.2 sections 2.3, 2.4, 2.5, 3 and 4.3; spec 4.3 sections 2 an
 * Search: paging, Esc, Help over the box, resize                                  test_search_paging_*, test_search_esc_*
 * Search: API quirks (nulls, missing sections, hostile names, a failing lookup)   test_search_quirks_*
 * Search: rate limit                                                              test_search_rate_limit_*
+* Local library and manual sync (spec 5.1): empty start, no request at start,
+  sync additive + backup, 404/403 play-only, corrupt file, keys while syncing   test_library_*, test_sync_*
 """
 
 from __future__ import annotations
@@ -52,12 +54,14 @@ from mock_web_api import (
     QUIRK_HANG,
     QUIRK_HOSTILE_ANSI_NAMES,
     QUIRK_PLAYLIST_FORBIDDEN,
+    QUIRK_PLAYLIST_NOT_FOUND,
     QUIRK_RATE_LIMITED,
     QUIRK_SEARCH_NULLS,
     QUIRK_SEARCH_OMITS_SECTIONS,
     QUIRK_SERVER_ERROR,
     MockWebApi,
     RecordedRequest,
+    library_document,
     make_id,
     make_uri,
 )
@@ -76,7 +80,6 @@ from pty_harness import (
     PtySession,
 )
 from spotic_harness import (
-    ROOT,
     SPOTIC_BIN,
     clean_env,
     install_mock_soloist,
@@ -84,13 +87,14 @@ from spotic_harness import (
     mock_soloist_env,
     pid_alive,
     run_spotic,
+    scratch_root,
     store_api_key,
     wait_until,
 )
 
 pytestmark = pytest.mark.skipif(not PTY_AVAILABLE, reason="needs a pseudo console (Windows ConPTY harness)")
 
-PTY_ROOT = ROOT / "tmp" / "tui-pty"
+PTY_ROOT = scratch_root("tui-pty")
 TRACK = {
     "uri": "spotify:track:2JRo0gjbX4GrCqBYdRohoo",
     "entity_type": "track",
@@ -112,7 +116,7 @@ OTHER_TRACK = {
 
 @pytest.fixture
 def sdir(request: pytest.FixtureRequest) -> Iterator[Path]:
-    """An isolated spotic directory holding a valid Web API login."""
+    """An isolated spotic directory holding a valid Web API login and the library a sync of the mock would save."""
     path = PTY_ROOT / re.sub(r"[^A-Za-z0-9_-]", "_", request.node.name)[:60]
     shutil.rmtree(path, ignore_errors=True)
     (path / "data").mkdir(parents=True)
@@ -129,11 +133,19 @@ def sdir(request: pytest.FixtureRequest) -> Iterator[Path]:
         ),
         encoding="utf-8",
     )
+    write_library(path)
     yield path
     record = path / "data" / "pid.record"
     if record.exists():
         kill_pid(int(record.read_text(encoding="utf-8").strip()))
     shutil.rmtree(path, ignore_errors=True)
+
+
+def write_library(directory: Path, document: dict[str, object] | None = None) -> Path:
+    """Seed ``<spotic-dir>/library.json`` (the default is what the mock Web API would give a sync)."""
+    path = directory / "library.json"
+    path.write_text(json.dumps(library_document() if document is None else document, indent=2), encoding="utf-8")
+    return path
 
 
 WEB_API: list[MockWebApi] = []
@@ -568,8 +580,7 @@ async def test_artists_drill_down_paginates_and_plays(sdir: Path, soloist: MockS
     text = session.snapshot()
     assert "Genre" in text and "indie rock / indie folk" in text and "n/a" in text
     assert "Artists" in row(session, 1) and "Loading..." not in text
-    followed = webapi.requests_to("/v1/me/following")
-    assert len(followed) == 1 and followed[0].query["limit"] == ["50"] and followed[0].headers["authorization"] == f"Bearer {INITIAL_ACCESS_TOKEN}"
+    assert webapi.requests_to("/v1/me/following") == []  # the list is the local library: the start asks Spotify for nothing
     assert INITIAL_ACCESS_TOKEN not in session.raw_text()  # a token never reaches the screen
 
     # Level 2: Enter opens the albums; the second page (10 per page) fills the panel by itself.
@@ -638,7 +649,7 @@ async def test_artists_other_entries_and_left_panel_choices(sdir: Path, soloist:
     assert await until(session, "Playlists")
     session.send(b"a")
     assert await until(session, lambda t: "Artist 3 /" not in t and "Artist 14" in t)
-    assert len(webapi.requests_to("/v1/me/following")) == 1  # the list came from the cache
+    assert webapi.requests_to("/v1/me/following") == []  # the list is the library, never fetched
 
 
 def artist_rows_in_order(text: str, first: str, second: str) -> bool:
@@ -664,7 +675,7 @@ async def test_a_and_r_again_switch_between_a_z_and_spotify_order(sdir: Path, so
     session.send(b"a")  # a different section's key: selects Artists, does not change the order
     assert await until(session, lambda t: "(F)ind / Search:" in t and "Artists" in t)
     assert "(A-Z)" not in session.snapshot()
-    assert len(webapi.requests_to("/v1/me/following")) == 1  # sorting is local
+    assert webapi.requests_to("/v1/me/following") == []  # sorting is local and the list is the library
     assert await exit_code(session, 0.2) is None
 
 
@@ -674,7 +685,7 @@ async def test_radio_starts_the_station_and_marks_the_artist(sdir: Path, soloist
 
     session.send(b"r")
     assert await until(session, "Radio Artists")
-    assert len(webapi.requests_to("/v1/me/following")) == 1  # the artists list is shared with Artists
+    assert webapi.requests_to("/v1/me/following") == []  # the artists list is the library, shared with Artists
     session.send(KEY_DOWN)
     session.send(b"\r")
     assert await played(soloist, f"spotify:station:artist:{make_id('artist', 1)}")
@@ -719,7 +730,7 @@ async def test_playlists_restricted_notice_and_local_choices(sdir: Path, soloist
         session.send(KEY_DOWN)
     session.send(b"\r")
     assert await until(session, "Playlist 2 / Tracks")
-    assert await until(session, "Track list not available for other users")
+    assert await until(session, "Track list not available for this playlist")
     assert 'Select "Play all" and press Enter' in session.snapshot()
     session.send(b"\r")
     assert await played(soloist, make_uri("playlist", PLAYLIST_RESTRICTED))
@@ -746,7 +757,7 @@ async def test_playlist_items_forbidden_shows_the_courtesy_notice(sdir: Path, so
         session.send(b"p")
         assert await until(session, "Playlist 11")
         session.send(b"\r")  # playlist 0 is readable according to the list, but Spotify answers 403
-        assert await until(session, "Track list not available for other users")
+        assert await until(session, "Track list not available for this playlist")
         assert "(HTTP 403)" not in session.snapshot()  # a courtesy text, not an error
         session.send(b"\r")
         assert await played(soloist, make_uri("playlist", 0))
@@ -778,28 +789,39 @@ async def test_podcasts_descriptions_and_episodes(sdir: Path, soloist: MockSoloi
 async def test_web_api_rate_limit_is_reported_and_enter_retries_locally(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
     with MockWebApi(quirk=QUIRK_RATE_LIMITED) as limited:
         session = launch_explicit(sessions, sdir, soloist, env=web_env(limited))
-        assert await until(session, "Mock Song")
-        assert await until(session, "Press Enter to retry")
-        assert "rate limit exceeded" in session.snapshot() and "Retry after 17s" in session.snapshot()
+        assert await until(session, "Artist 14")  # the library is local: nothing was asked yet
+        assert limited.requests == []
+        before = (sdir / "library.json").read_text(encoding="utf-8")
+
+        # A sync meets the 429: the reason and the wait are shown, and nothing is written.
+        session.send(b"y")
+        assert await until(session, "Retry after 17s")
+        assert "rate limit exceeded" in session.snapshot() and "Syncing Library" not in session.snapshot()
         assert len(limited.requests_to("/v1/me/following")) == 1
+        assert (sdir / "library.json").read_text(encoding="utf-8") == before
+        assert not (sdir / "library.json.bak").exists()
 
         # The playback keys are not affected by a failing Web API.
         session.send(b" ")
         assert await commands(soloist, 1) == ["play"]
 
-        # Retrying inside the Retry-After window is refused locally, without a request to Spotify.
-        session.send(b"\r")
+        # Syncing again inside the Retry-After window is refused locally, without a request to Spotify.
+        session.send(b"y")
         assert await until(session, "waiting")
         await asyncio.sleep(0.3)
         assert len(limited.requests_to("/v1/me/following")) == 1
+        assert (sdir / "library.json").read_text(encoding="utf-8") == before
         assert await exit_code(session, 0.2) is None
 
 
 async def test_web_api_server_error_is_shown_without_closing_the_ui(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
     with MockWebApi(quirk=QUIRK_SERVER_ERROR) as broken:
         session = launch_explicit(sessions, sdir, soloist, env=web_env(broken))
-        assert await until(session, "Press Enter to retry")
-        assert "unavailable (HTTP 500)" in session.snapshot()
+        assert await until(session, "Artist 14")
+        before = (sdir / "library.json").read_text(encoding="utf-8")
+        session.send(b"y")
+        assert await until(session, "unavailable (HTTP 500)")
+        assert (sdir / "library.json").read_text(encoding="utf-8") == before
         session.send(b"s")
         assert await until(session, "SHF:ON")
         session.send(b"q")
@@ -809,8 +831,9 @@ async def test_web_api_server_error_is_shown_without_closing_the_ui(sdir: Path, 
 async def test_web_api_quit_does_not_wait_for_a_slow_request(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
     with MockWebApi(quirk=QUIRK_HANG) as slow:  # every answer takes 4 s
         session = launch_explicit(sessions, sdir, soloist, env=web_env(slow))
-        assert await until(session, "Mock Song")
-        assert await until(session, "Loading...")
+        assert await until(session, "Artist 14")
+        session.send(b"y")
+        assert await until(session, "Fetching Artists... (0 loaded)")  # the box stays up while Spotify is slow
         started = time.monotonic()
         session.send(b"q")
         assert await exit_code(session, 3.5) == 0
@@ -1060,18 +1083,213 @@ async def test_search_episode_without_its_show_reports_and_stays(sdir: Path, sol
 async def test_search_rate_limit_is_reported_and_enter_retries_locally(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
     with MockWebApi(quirk=QUIRK_RATE_LIMITED) as limited:
         session = launch_explicit(sessions, sdir, soloist, env=web_env(limited))
-        assert await until(session, "Press Enter to retry")  # the Artists list met the 429 first
+        assert await until(session, "Artist 14")
         session.send(b"f")
         session.send(b"jazz\r")
-        assert await until(session, lambda t: "waiting" in t and "Search: [ jazz" in t)
-        assert not search_requests(limited)  # the worker answered locally: nothing reached Spotify
+        assert await until(session, lambda t: "Retry after 17s" in t and "Search: [ jazz" in t)
+        assert len(search_requests(limited)) == 1
         assert await until(session, "Press Enter to retry")
         session.send(b"\r")
         assert await until(session, "waiting")
-        assert not search_requests(limited)
+        assert len(search_requests(limited)) == 1  # the retry was answered locally: nothing more reached Spotify
         # The playback keys still work from the results; Esc leaves.
         session.send(b" ")
         assert await commands(soloist, 1) == ["play"]
         session.send(KEY_ESC)
         assert await until(session, lambda t: "Search: [" not in t)
         assert await exit_code(session, 0.2) is None
+
+
+# ============================================== Local library and manual sync (Iteration 5.1)
+
+
+def read_library(directory: Path) -> dict[str, list[dict[str, object]]]:
+    return json.loads((directory / "library.json").read_text(encoding="utf-8"))  # type: ignore[no-any-return]
+
+
+async def test_library_empty_start_shows_the_hint_and_asks_spotify_nothing(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi
+) -> None:
+    """Spec 10.3: no library.json -> every list says how to fill it, nothing is created and no request is made."""
+    (sdir / "library.json").unlink()
+    session = launch_explicit(sessions, sdir, soloist)
+
+    assert await until(session, "Mock Song")
+    assert await until(session, "No items in local library.")
+    assert "Press Y to sync from Spotify." in session.snapshot() and "Loading..." not in session.snapshot()
+    for key, title in ((b"p", "Playlists"), (b"c", "Podcasts"), (b"r", "Radio"), (b"a", "Artists")):
+        session.send(key)
+        assert await until(session, lambda t, title=title: title in t.split("\n")[1] and "No items in local library." in t)
+    await asyncio.sleep(0.3)
+    assert webapi.requests == []
+    assert not (sdir / "library.json").exists()
+    assert await exit_code(session, 0.2) is None
+
+
+async def test_library_is_shown_at_start_with_local_only_items_and_no_request(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi
+) -> None:
+    """Spec 10.3: what is in library.json shows at once, even entries Spotify has never heard of."""
+    document = library_document()
+    document["artists"].append({"id": make_id("artist", 900), "name": "Only Here Artist", "genres": ""})  # type: ignore[union-attr]
+    document["playlists"].append({"id": make_id("playlist", 900), "name": "Only Here List", "owner": "Me", "total_items": 3})  # type: ignore[union-attr]
+    write_library(sdir, document)
+    session = launch_explicit(sessions, sdir, soloist)
+
+    assert await until(session, "Only Here Artist")
+    session.send(b"p")
+    assert await until(session, "Only Here List")
+    assert "Playlist 11" in session.snapshot()
+    await asyncio.sleep(0.3)
+    assert webapi.requests == []
+
+
+async def test_library_duplicates_show_twice(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    document = library_document(artists=3)
+    document["artists"].append(dict(document["artists"][1]))  # type: ignore[arg-type, index]
+    write_library(sdir, document)
+    session = launch_explicit(sessions, sdir, soloist)
+
+    assert await until(session, "Artist 2")
+    assert await until(session, lambda t: sum(1 for line in t.split("\n") if "Artist 1" in line) == 2)  # two rows, not one
+
+
+async def test_library_playlist_items_404_degrade_to_play_only_and_play_all_works(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    """Spec 6.1: a 404 on the items (a playlist made by Spotify) is not an error: the notice shows and Play all plays it."""
+    with MockWebApi(quirk=QUIRK_PLAYLIST_NOT_FOUND) as missing:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(missing))
+        assert await until(session, "Artist 14")
+        session.send(b"p")
+        assert await until(session, "Playlist 0")
+        session.send(b"\r")  # Playlist 0 is readable according to the library: its items are asked and answered 404
+        assert await until(session, "Track list not available for this playlist")
+        assert "Press Enter to retry" not in session.snapshot() and "Not found" not in session.snapshot()
+        assert len(missing.requests_to(f"/v1/playlists/{make_id('playlist', 0)}/items")) == 1
+        session.send(b"\r")  # the cursor is on "Play all"
+        assert await played(soloist, make_uri("playlist", 0))
+        assert await exit_code(session, 0.2) is None
+
+
+async def test_library_play_only_playlist_asks_nothing_and_plays(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
+    session = launch_explicit(sessions, sdir, soloist)
+    assert await until(session, "Artist 14")
+    session.send(b"p")
+    assert await until(session, "Playlist 2")
+    session.send(KEY_DOWN)
+    session.send(KEY_DOWN)
+    session.send(b"\r")  # Playlist 2 has play_only in the library
+    assert await until(session, "Track list not available for this playlist")
+    session.send(b"\r")
+    assert await played(soloist, make_uri("playlist", 2))
+    assert not [r for r in webapi.requests if "/items" in r.path]
+
+
+async def test_library_corrupt_file_exits_3_before_the_alternate_screen(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    (sdir / "library.json").write_text('{"version": 2}', encoding="utf-8")
+    session = launch_explicit(sessions, sdir, soloist)
+
+    assert await exit_code(session) == 3
+    assert not session.screen.alt_screen_entered
+    assert "library.json is corrupted" in session.raw_text()
+    assert (sdir / "library.json").read_text(encoding="utf-8") == '{"version": 2}'
+
+
+async def test_sync_adds_updates_keeps_local_items_and_rotates_the_backup(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    """Spec 10.3: multi-page sync, additive merge, renamed items refreshed, .bak = the previous library.json."""
+    document = library_document()
+    document["artists"].append({"id": make_id("artist", 900), "name": "Only Here Artist", "genres": "keep me"})  # type: ignore[union-attr]
+    document["artists"][3]["name"] = "Old Name"  # type: ignore[index]
+    document["playlists"].append({"id": make_id("playlist", 900), "name": "Only Here List", "owner": "Me", "total_items": 3})  # type: ignore[union-attr]
+    document["playlists"][1]["total_items"] = 999  # type: ignore[index]
+    write_library(sdir, document)
+    seeded = (sdir / "library.json").read_text(encoding="utf-8")
+    with MockWebApi() as api:
+        api.artist_total, api.playlist_total, api.show_total = 120, 55, 5  # three, two and one pages
+        api.delay_s = 0.15
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(api))
+        assert await until(session, "Artist 14")
+
+        session.send(b"y")
+        assert await until(session, "Syncing Library")
+        assert "Fetching Artists..." in session.snapshot() and "Press Q or Ctrl+C to quit" in session.snapshot()
+        # Everything but Q / Ctrl+C waits: no section change, no Help, nothing is written before the end.
+        session.send(b"p")
+        session.send(b"h")
+        session.send(b"y")
+        assert (sdir / "library.json").read_text(encoding="utf-8") == seeded
+        assert await until(session, "Sync complete", 20.0)
+        assert "+105 artists, +43 playlists, 2 updated" in session.snapshot()
+        assert "Syncing Library" not in session.snapshot() and "Sections" not in session.snapshot()
+        assert "Artists" in row(session, 1)  # the keys pressed meanwhile did nothing
+
+        assert len(api.requests_to("/v1/me/following")) == 3
+        assert len(api.requests_to("/v1/me/playlists")) == 2
+        assert len(api.requests_to("/v1/me/shows")) == 1
+        after_first = read_library(sdir)
+        assert len(after_first["artists"]) == 121 and len(after_first["playlists"]) == 56 and len(after_first["podcasts"]) == 5
+        names = {str(a["name"]) for a in after_first["artists"]}
+        assert "Only Here Artist" in names and "Old Name" not in names and "Artist 119" in names
+        assert after_first["playlists"][1]["total_items"] == 6
+        assert any(p["name"] == "Only Here List" for p in after_first["playlists"])
+        assert next(a for a in after_first["artists"] if a["name"] == "Only Here Artist")["genres"] == "keep me"
+        assert (sdir / "library.json.bak").read_text(encoding="utf-8") == seeded
+        first_text = (sdir / "library.json").read_text(encoding="utf-8")
+
+        # The new artists are on screen without leaving the program.
+        session.send(KEY_PGDN * 20)
+        assert await until(session, "Artist 119")
+
+        # Everything renamed on Spotify: the next sync refreshes the names and rotates the backup again.
+        api.name_suffix = " v2"
+        session.send(b"y")
+        assert await until(session, "180 updated", 20.0)
+        second = read_library(sdir)
+        assert any(a["name"] == "Artist 3 v2" for a in second["artists"])
+        assert any(a["name"] == "Only Here Artist" for a in second["artists"])  # not on Spotify, not touched
+        assert (sdir / "library.json.bak").read_text(encoding="utf-8") == first_text
+
+        # Nothing changed: the file and its backup are not written again.
+        before = (sdir / "library.json").read_text(encoding="utf-8")
+        backup = (sdir / "library.json.bak").read_text(encoding="utf-8")
+        session.send(b"y")
+        assert await until(session, "library is up to date", 20.0)
+        assert (sdir / "library.json").read_text(encoding="utf-8") == before
+        assert (sdir / "library.json.bak").read_text(encoding="utf-8") == backup
+        assert await exit_code(session, 0.2) is None
+
+
+async def test_sync_works_from_every_section_and_closes_the_search(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi() as api:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(api))
+        assert await until(session, "Artist 14")
+        session.send(b"c")
+        assert await until(session, "Description of show 4")
+        session.send(b"y")
+        assert await until(session, "library is up to date")
+        # Y in the box is a letter...
+        session.send(b"f")
+        assert await until(session, "Search: [")
+        session.send(b"yes")
+        assert await until(session, "Search: [ yes")
+        assert len(api.requests_to("/v1/me/following")) == 1
+        # ...and with the results open it closes the search and syncs.
+        session.send(b"\r")
+        assert await until(session, "Duration")
+        session.send(b"y")
+        assert await until(session, lambda t: "Search: [" not in t and len(api.requests_to("/v1/me/following")) == 2)
+        assert await until(session, "library is up to date")
+
+
+async def test_sync_quit_while_it_runs_writes_nothing(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    before = (sdir / "library.json").read_text(encoding="utf-8")
+    with MockWebApi() as api:
+        api.artist_total = 200
+        api.delay_s = 0.4
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(api))
+        assert await until(session, "Artist 14")
+        session.send(b"y")
+        assert await until(session, "Syncing Library")
+        session.send(b"q")
+        assert await exit_code(session, 5.0) == 0
+    assert (sdir / "library.json").read_text(encoding="utf-8") == before
+    assert not (sdir / "library.json.bak").exists()

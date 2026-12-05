@@ -15,6 +15,7 @@
 #include "crypto_util.h"
 #include "endpoint.h"
 #include "http_client.h"
+#include "library_store.h"
 #include "platform.h"
 #include "soloist_install.h"
 #include "soloist_proto.h"
@@ -5638,7 +5639,7 @@ static void test_tui_layout_text_and_now_playing(void)
     }
 
     /* Footer: three tiers, each fits the inside of a terminal of that width. */
-    CHECK(strstr(tui_footer_text(104U), "Play/Pause(Space)") != NULL && strstr(tui_footer_text(104U), "(S)huffle") != NULL);
+    CHECK(strstr(tui_footer_text(104U), "Play/Pause(Space)") != NULL && strstr(tui_footer_text(104U), "(Y)Sync") != NULL);
     /* Left/Right change the track in every tier (they are not a back/forward navigation). */
     CHECK(strstr(tui_footer_text(104U), "(\xE2\x86\x90/\xE2\x86\x92)Track") != NULL && strstr(tui_footer_text(104U), "Back") == NULL);
     CHECK(strstr(tui_footer_text(80U), "(Space)Play/Pause") != NULL && strstr(tui_footer_text(103U), "(Q)uit") != NULL);
@@ -5781,7 +5782,7 @@ static void test_tui_render(void)
         CHECK(cell_is(&scr, lay.divider_x, 0U, "\xE2\x94\xAC", 1U) && cell_is(&scr, lay.divider_x, lay.header_sep_y, "\xE2\x94\xBC", 1U));
         CHECK(cell_is(&scr, lay.divider_x, lay.footer_sep_y, "\xE2\x94\xB4", 1U) && cell_is(&scr, lay.divider_x, 2U, "\xE2\x94\x82", 1U));
         /* Nothing arrived yet: the left title and a loading note in each panel. */
-        CHECK(row_has(&scr, lay.body_y, "Artists") && row_has(&scr, lay.body_y, "Loading..."));
+        CHECK(row_has(&scr, lay.body_y, "Artists") && row_has(&scr, lay.body_y, "No items in local library."));
         /* The Now Playing line never leaves the right-hand column. */
         CHECK(cell_is(&scr, lay.divider_x, 2U, "\xE2\x94\x82", 1U) && cell_is(&scr, cols - 1U, 2U, "\xE2\x94\x82", 1U));
         CHECK(tui_screen_build_diff(&scr) == 0 && scr.out_len > 0U);
@@ -5792,7 +5793,7 @@ static void test_tui_render(void)
     app_with_song(&app, 104U, 20U, false);
     CHECK(tui_screen_init(&scr, 104U, 20U) == 0);
     tui_render(&app, &scr, 1000U);
-    CHECK(row_has(&scr, 18U, "Play/Pause(Space)") && row_has(&scr, 18U, "Repea(T)"));
+    CHECK(row_has(&scr, 18U, "Play/Pause(Space)") && row_has(&scr, 18U, "Rpt(T)") && row_has(&scr, 18U, "(Y)Sync"));
     tui_screen_free(&scr);
     app_with_song(&app, 80U, 24U, false);
     CHECK(tui_screen_init(&scr, 80U, 24U) == 0);
@@ -5909,7 +5910,7 @@ static void test_tui_render_ascii(void)
     app.help_open = false;
     tui_render(&app, &scr, 1000U);
     CHECK(tui_layout_compute(80U, 24U, &lay));
-    CHECK(row_has(&scr, 2U, " > | SHF:ON") && row_has(&scr, lay.footer_y, "(^/v)Nav") && row_has(&scr, lay.footer_y, "(</>)Track"));
+    CHECK(row_has(&scr, 2U, " > | SHF:ON") && row_has(&scr, lay.footer_y, "(Y)Sync") && row_has(&scr, lay.footer_y, "(</>)Track"));
     app_set_state(&app, "paused", true, SOLOIST_REPEAT_CONTEXT);
     tui_render(&app, &scr, 1000U);
     CHECK(row_has(&scr, 2U, " || | SHF:ON"));
@@ -5919,7 +5920,7 @@ static void test_tui_render_ascii(void)
     app.ascii = false;
     CHECK(tui_screen_init(&scr, 80U, 24U) == 0);
     tui_render(&app, &scr, 1000U);
-    CHECK(!scr.ascii_borders && row_has(&scr, 2U, "\xE2\x8F\xB8") && row_has(&scr, lay.footer_y, "(\xE2\x86\x91/\xE2\x86\x93)Nav"));
+    CHECK(!scr.ascii_borders && row_has(&scr, 2U, "\xE2\x8F\xB8") && row_has(&scr, lay.footer_y, "(Space)Play/Pause"));
     tui_screen_free(&scr);
 }
 
@@ -6784,7 +6785,33 @@ static void v43_set_page(tui_web_result_t *res, const spotify_page_info_t *info,
     }
 }
 
-/** Answers the pending request of (kind, id) with items first .. first + n - 1. */
+/**
+ * Puts generated items first .. first + n - 1 into the local library (the root lists are the library since
+ * Iteration 5.1) and shows them, the way a finished sync does.
+ */
+static bool v43_feed_library(tui_app_t *app, tui_web_kind_t kind, unsigned first, unsigned n)
+{
+    unsigned i;
+
+    for (i = 0U; i < n; ++i) {
+        union {
+            spotify_artist_t a;
+            spotify_playlist_t p;
+            spotify_show_t s;
+        } item;
+
+        v43_item(kind, &item, first + i);
+        if ((kind == TUI_WEB_ARTISTS && library_store_upsert_artist(&app->library, &item.a, NULL) != 0) ||
+            (kind == TUI_WEB_PLAYLISTS && library_store_upsert_playlist(&app->library, &item.p, NULL) != 0) ||
+            (kind == TUI_WEB_SHOWS && library_store_upsert_podcast(&app->library, &item.s, NULL) != 0)) {
+            return false;
+        }
+    }
+    tui_views_load_library(&app->views, &app->library, app->now_ms);
+    return true;
+}
+
+/** Answers the pending request of (kind, id) with items first .. first + n - 1 (the root lists: see above). */
 static bool v43_feed(tui_app_t *app, tui_web_kind_t kind, const char *id, unsigned first, unsigned n, bool has_next)
 {
     tui_web_request_t req;
@@ -6795,6 +6822,9 @@ static bool v43_feed(tui_app_t *app, tui_web_kind_t kind, const char *id, unsign
     unsigned i;
     bool applied;
 
+    if ((kind == TUI_WEB_ARTISTS || kind == TUI_WEB_PLAYLISTS || kind == TUI_WEB_SHOWS) && id[0] == '\0') {
+        return v43_feed_library(app, kind, first, n);
+    }
     if (!v43_take(&app->views, kind, id, &req)) {
         return false;
     }
@@ -6960,7 +6990,7 @@ static void test_v43_cache(void)
     CHECK(tui_cache_create(&cache, TUI_WEB_ALBUM_TRACKS, "an-id-that-is-far-too-long-for-a-spotify-identifier-0123456789012345678901234", 0U) == NULL);
 
     /* A list is fresh while loading, and for the TTL once ready; a failed one never is. */
-    ds = tui_cache_peek(&cache, TUI_WEB_ARTISTS, "");
+    ds = tui_cache_peek(&cache, TUI_WEB_ALBUM_TRACKS, id_a);
     CHECK(tui_cache_fresh(ds, 123456789U)); /* LOADING */
     ds->state = TUI_DS_READY;
     ds->loaded_at_ms = 1000U;
@@ -6969,6 +6999,12 @@ static void test_v43_cache(void)
     CHECK(tui_cache_fresh(ds, 5U)); /* a clock that went backwards never expires anything */
     ds->state = TUI_DS_ERROR;
     CHECK(!tui_cache_fresh(ds, 1000U));
+    /* A root list is the local library: fresh whatever its state and age. */
+    ds = tui_cache_peek(&cache, TUI_WEB_ARTISTS, "");
+    ds->state = TUI_DS_READY;
+    ds->loaded_at_ms = 1000U;
+    CHECK(tui_cache_fresh(ds, 1000U) && tui_cache_fresh(ds, 1000U + TUI_CACHE_TTL_MS) &&
+          tui_cache_fresh(ds, 1000U + 100U * TUI_CACHE_TTL_MS));
 
     /* Appending grows the list and stops at TUI_LIST_MAX_ITEMS. */
     many = (spotify_artist_t *)calloc(1500U, sizeof(*many));
@@ -6999,7 +7035,6 @@ static void test_v43_artists_drill_down(void)
     char a3[SPOTIFY_ID_CAP];
     char al0[SPOTIFY_ID_CAP];
     char al1[SPOTIFY_ID_CAP];
-    int at;
 
     tui_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
@@ -7007,10 +7042,8 @@ static void test_v43_artists_drill_down(void)
     v43_id(TUI_WEB_ARTIST_ALBUMS, 0U, al0, sizeof(al0));
     v43_id(TUI_WEB_ARTIST_ALBUMS, 1U, al1, sizeof(al1));
 
-    /* The app starts on Artists and asks for the first page at once. */
-    at = v43_find(&app.views, TUI_WEB_ARTISTS, "");
-    CHECK(app.views.outbox_count == 1U && at == 0 && app.views.outbox[0].after[0] == '\0' && app.views.outbox[0].offset == 0U);
-    CHECK(app.views.outbox[0].request_id >= 1U);
+    /* The app starts on Artists with the (empty) local library: nothing is requested from Spotify. */
+    CHECK(app.views.outbox_count == 0U && v43_find(&app.views, TUI_WEB_ARTISTS, "") < 0);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 5U, false));
     CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 5U && tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 5U);
     tui_views_title(&app.views, app.section, title, sizeof(title));
@@ -7202,28 +7235,6 @@ static void test_v43_cursor_and_paging(void)
     CHECK(nav->cur[0][TUI_FOCUS_LEFT].selected == 0U);
     tui_app_free(&app);
 
-    /* Cursor pagination: a short first page that does not fill the panel asks for the next one at once. */
-    tui_app_init(&app, 80U, 24U, false);
-    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
-    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 10U, true));
-    at = v43_find(&app.views, TUI_WEB_ARTISTS, "");
-    v43_id(TUI_WEB_ARTISTS, 9U, id, sizeof(id));
-    CHECK(at >= 0 && strcmp(app.views.outbox[at].after, id) == 0);
-    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 10U, 50U, true));
-    CHECK(app.views.outbox_count == 1U); /* the artists list is loaded to its end, page after page, cursor or not */
-    for (i = 0U; i < 56U; ++i) {
-        v43_tap(&app, TUI_KEY_DOWN);
-    }
-    CHECK(app.views.outbox_count == 1U && nav->cur[0][TUI_FOCUS_LEFT].selected == 56U);
-    v43_tap(&app, TUI_KEY_DOWN); /* near the end: still the one request in flight, never a second one */
-    CHECK(app.views.outbox_count == 1U);
-    v43_tap(&app, TUI_KEY_DOWN);
-    CHECK(app.views.outbox_count == 1U);
-    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 60U, 20U, false));
-    CHECK(tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "")->count == 80U && !tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "")->has_next);
-    CHECK(app.views.outbox_count == 0U && nav->cur[0][TUI_FOCUS_LEFT].selected == 58U); /* the cursor did not move */
-    tui_app_free(&app);
-
     /* Offset pagination (artist albums, 10 per page) fills the right panel too. */
     tui_app_init(&app, 80U, 24U, false);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
@@ -7239,6 +7250,16 @@ static void test_v43_cursor_and_paging(void)
 
 /* --------------------------------------------------- stale answers, expiry, errors and retries */
 
+/** Opens level 2 of the first show: its episodes are requested (and pending). `id` receives the show id. */
+static void v43_open_first_show(tui_app_t *app, char *id, size_t cap)
+{
+    tui_app_init(app, 80U, 24U, false);
+    v43_ch(app, 'c');
+    CHECK(v43_feed(app, TUI_WEB_SHOWS, "", 0U, 3U, false));
+    CHECK(v43_enter_none(app));
+    v43_id(TUI_WEB_SHOWS, 0U, id, cap);
+}
+
 static void test_v43_stale_expiry_and_errors(void)
 {
     tui_app_t app;
@@ -7247,18 +7268,20 @@ static void test_v43_stale_expiry_and_errors(void)
     const tui_dataset_t *ds;
     uint64_t first_id;
     char text[TUI_VIEWS_NOTICE_CAP];
+    char id[SPOTIFY_ID_CAP];
     int at;
 
     /* An answer with an unknown request_id is dropped; the right one is applied. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_open_first_show(&app, id, sizeof(id));
     CHECK(tui_views_take_request(&app.views, &req));
     first_id = req.request_id;
     memset(&res, 0, sizeof(res));
-    res.kind = TUI_WEB_ARTISTS;
+    res.kind = TUI_WEB_SHOW_EPISODES;
+    (void)snprintf(res.id, sizeof(res.id), "%s", id);
     res.status = SPOTIFY_OK;
     res.request_id = first_id + 50U;
     CHECK(!tui_views_apply_result(&app.views, app.section, &res, 0U));
-    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_SHOW_EPISODES, id);
     CHECK(ds != NULL && ds->state == TUI_DS_LOADING && ds->inflight_id == first_id);
     res.request_id = first_id;
     CHECK(tui_views_apply_result(&app.views, app.section, &res, 0U));
@@ -7267,69 +7290,79 @@ static void test_v43_stale_expiry_and_errors(void)
     tui_app_free(&app);
 
     /* Cached lists are reused within the TTL and requested again after it; the old answer is then ignored. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_open_first_show(&app, id, sizeof(id));
     first_id = app.views.outbox[0].request_id;
-    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
+    CHECK(v43_feed(&app, TUI_WEB_SHOW_EPISODES, id, 0U, 3U, false));
     app.now_ms = TUI_CACHE_TTL_MS - 1U;
-    v43_ch(&app, 'p');
+    v43_tap(&app, TUI_KEY_ESC);
     app.views.outbox_count = 0U;
-    v43_ch(&app, 'a');
-    CHECK(v43_find(&app.views, TUI_WEB_ARTISTS, "") < 0); /* a hit: no network */
-    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 3U); /* shown at once */
+    CHECK(v43_enter_none(&app));
+    CHECK(v43_find(&app.views, TUI_WEB_SHOW_EPISODES, id) < 0); /* a hit: no network */
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_PODCASTS, TUI_FOCUS_RIGHT) == 3U); /* shown at once */
     app.now_ms = TUI_CACHE_TTL_MS;
-    v43_ch(&app, 'p');
+    v43_tap(&app, TUI_KEY_ESC);
     app.views.outbox_count = 0U;
-    v43_ch(&app, 'a');
-    at = v43_find(&app.views, TUI_WEB_ARTISTS, "");
+    CHECK(v43_enter_none(&app));
+    at = v43_find(&app.views, TUI_WEB_SHOW_EPISODES, id);
     CHECK(at >= 0 && app.views.outbox[at].request_id > first_id);
-    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_SHOW_EPISODES, id);
     CHECK(ds->state == TUI_DS_LOADING && ds->count == 0U);
     memset(&res, 0, sizeof(res));
-    res.kind = TUI_WEB_ARTISTS;
+    res.kind = TUI_WEB_SHOW_EPISODES;
+    (void)snprintf(res.id, sizeof(res.id), "%s", id);
     res.status = SPOTIFY_OK;
     res.request_id = first_id;
     CHECK(!tui_views_apply_result(&app.views, app.section, &res, app.now_ms));
     tui_app_free(&app);
 
-    /* A failed first page shows the error; Enter asks again (new request id, error cleared). */
+    /* The root lists are the library: they never expire and are never requested. */
     tui_app_init(&app, 80U, 24U, false);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
+    app.now_ms = 10U * TUI_CACHE_TTL_MS;
+    v43_ch(&app, 'p');
+    v43_ch(&app, 'a');
+    CHECK(app.views.outbox_count == 0U && tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 3U);
+    tui_app_free(&app);
+
+    /* A failed first page shows the error; Enter asks again (new request id, error cleared). */
+    v43_open_first_show(&app, id, sizeof(id));
     first_id = app.views.outbox[0].request_id;
-    CHECK(v43_fail(&app, TUI_WEB_ARTISTS, "", SPOTIFY_ERR_PROTOCOL, 429L, 7U, "Spotify Web API rate limit exceeded (HTTP 429). Retry after 7s."));
-    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+    CHECK(v43_fail(&app, TUI_WEB_SHOW_EPISODES, id, SPOTIFY_ERR_PROTOCOL, 429L, 7U, "Spotify Web API rate limit exceeded (HTTP 429). Retry after 7s."));
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_SHOW_EPISODES, id);
     CHECK(ds->state == TUI_DS_ERROR && strstr(ds->error, "Retry after 7s") != NULL);
     CHECK(app.views.outbox_count == 0U); /* a failure never re-requests by itself */
     CHECK(v43_enter_none(&app));
-    at = v43_find(&app.views, TUI_WEB_ARTISTS, "");
-    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+    at = v43_find(&app.views, TUI_WEB_SHOW_EPISODES, id);
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_SHOW_EPISODES, id);
     CHECK(at >= 0 && app.views.outbox[at].request_id > first_id && ds->state == TUI_DS_LOADING && ds->error[0] == '\0');
     tui_app_free(&app);
 
     /* A later page that fails keeps what is loaded, tells the user, and is retried on the next move. */
-    tui_app_init(&app, 80U, 24U, false);
-    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 10U, true));
-    CHECK(v43_find(&app.views, TUI_WEB_ARTISTS, "") >= 0);
-    CHECK(v43_fail(&app, TUI_WEB_ARTISTS, "", SPOTIFY_ERR_NETWORK, 0L, 0U, "cannot reach the Spotify Web API: timeout"));
-    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
-    CHECK(ds->state == TUI_DS_READY && ds->count == 10U && ds->has_next && ds->inflight_id == 0U && !ds->loading_more);
+    v43_open_first_show(&app, id, sizeof(id));
+    CHECK(v43_feed(&app, TUI_WEB_SHOW_EPISODES, id, 0U, 4U, true));
+    CHECK(v43_find(&app.views, TUI_WEB_SHOW_EPISODES, id) >= 0);
+    CHECK(v43_fail(&app, TUI_WEB_SHOW_EPISODES, id, SPOTIFY_ERR_NETWORK, 0L, 0U, "cannot reach the Spotify Web API: timeout"));
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_SHOW_EPISODES, id);
+    CHECK(ds->state == TUI_DS_READY && ds->count == 4U && ds->has_next && ds->inflight_id == 0U && !ds->loading_more);
     CHECK(app.views.outbox_count == 0U);
     CHECK(tui_views_take_notice(&app.views, text, sizeof(text)) && strstr(text, "timeout") != NULL);
     CHECK(!tui_views_take_notice(&app.views, text, sizeof(text)));
     v43_tap(&app, TUI_KEY_DOWN);
-    CHECK(v43_find(&app.views, TUI_WEB_ARTISTS, "") >= 0);
+    CHECK(v43_find(&app.views, TUI_WEB_SHOW_EPISODES, id) >= 0);
     tui_app_free(&app);
 
     /* A page without items ends the list, even when it claims there is more (no endless requests). */
-    tui_app_init(&app, 80U, 24U, false);
-    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 0U, true));
-    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+    v43_open_first_show(&app, id, sizeof(id));
+    CHECK(v43_feed(&app, TUI_WEB_SHOW_EPISODES, id, 0U, 0U, true));
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_SHOW_EPISODES, id);
     CHECK(ds->state == TUI_DS_READY && !ds->has_next && app.views.outbox_count == 0U);
     tui_app_free(&app);
 
     /* A request the worker cannot take turns into an error in its panel. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_open_first_show(&app, id, sizeof(id));
     CHECK(tui_views_take_request(&app.views, &req));
     tui_views_request_failed(&app.views, &req);
-    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_SHOW_EPISODES, id);
     CHECK(ds->state == TUI_DS_ERROR && strstr(ds->error, "busy") != NULL && ds->inflight_id == 0U);
     tui_app_free(&app);
 }
@@ -7348,7 +7381,7 @@ static void test_v43_playlists(void)
     tui_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_PLAYLISTS);
     v43_ch(&app, 'p');
-    CHECK(app.section == TUI_SECTION_PLAYLISTS && v43_find(&app.views, TUI_WEB_PLAYLISTS, "") >= 0);
+    CHECK(app.section == TUI_SECTION_PLAYLISTS && v43_find(&app.views, TUI_WEB_PLAYLISTS, "") < 0); /* the library: no request */
     CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 6U, false)); /* every third one (2 and 5) is not readable */
 
     /* A restricted playlist: no items are requested, "Play all" is still there and plays the playlist. */
@@ -7390,7 +7423,7 @@ static void test_v43_playlists(void)
     v43_id(TUI_WEB_PLAYLISTS, 1U, id, sizeof(id));
     CHECK(v43_fail(&app, TUI_WEB_PLAYLIST_ITEMS, id, SPOTIFY_ERR_PROTOCOL, 403L, 0U, "Spotify Web API denied access to this playlist's items (HTTP 403)."));
     ds = tui_cache_peek(&app.views.cache, TUI_WEB_PLAYLIST_ITEMS, id);
-    CHECK(ds->restricted_403 && ds->state == TUI_DS_READY && ds->error[0] == '\0' && !ds->has_next);
+    CHECK(ds->play_only && ds->state == TUI_DS_READY && ds->error[0] == '\0' && !ds->has_next);
     CHECK(tui_views_rows(&app.views, TUI_SECTION_PLAYLISTS, TUI_FOCUS_RIGHT) == 1U);
     CHECK(v43_uri_is(v43_enter(&app), "spotify:playlist:", TUI_WEB_PLAYLISTS, 1U));
     tui_app_free(&app);
@@ -7430,7 +7463,7 @@ static void test_v43_podcasts_and_radio(void)
     /* Radio: Enter starts the station of the artist and stays on the list. */
     v43_ch(&app, 'r');
     nav = tui_views_nav(&app.views, TUI_SECTION_RADIO);
-    CHECK(app.section == TUI_SECTION_RADIO && v43_find(&app.views, TUI_WEB_ARTISTS, "") >= 0); /* nothing cached for artists yet */
+    CHECK(app.section == TUI_SECTION_RADIO && v43_find(&app.views, TUI_WEB_ARTISTS, "") < 0); /* the library: no request */
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 5U, false));
     tui_views_title(&app.views, app.section, title, sizeof(title));
     CHECK_STR(title, "Radio Artists");
@@ -7603,7 +7636,7 @@ static void test_v43_render(void)
     CHECK(v43_enter_none(&app));
     tui_render(&app, &scr, 1000U);
     CHECK(row_has(&scr, 1U, "Playlist 2 / Tracks") && row_has(&scr, lay.body_y, "Play all"));
-    CHECK(any_row_has(&scr, "Track list not available for other users'") && any_row_has(&scr, "Select \"Play all\" and press Enter"));
+    CHECK(any_row_has(&scr, "Track list not available for this playlist") && any_row_has(&scr, "Select \"Play all\" and press Enter"));
     CHECK(!any_row_has(&scr, "Loading..."));
     tui_screen_free(&scr);
 
@@ -7667,19 +7700,33 @@ static void test_v43_render(void)
     CHECK(row_has(&scr, lay.body_y, "Play all >") && !any_row_has(&scr, "\xE2\x96\xB6"));
     tui_screen_free(&scr);
 
-    /* Status texts: loading, an error with its hint, an empty list. */
+    /* Status texts: an empty library (it was never synced), loading, an error with its hint, an empty list. */
     app_with_song(&app, 100U, 30U, false);
     CHECK(tui_screen_init(&scr, 100U, 30U) == 0);
     tui_render(&app, &scr, 1000U);
-    CHECK(row_has(&scr, lay.body_y + 2U, "Loading...") && row_has(&scr, lay.body_y, "Loading..."));
-    CHECK(v43_fail(&app, TUI_WEB_ARTISTS, "", SPOTIFY_ERR_PROTOCOL, 429L, 9U, "Spotify Web API rate limit exceeded (HTTP 429). Retry after 9s."));
-    tui_render(&app, &scr, 1000U);
-    CHECK(any_row_has(&scr, "rate limit exceeded") && any_row_has(&scr, "Press Enter to retry") && !any_row_has(&scr, "Loading..."));
+    CHECK(row_has(&scr, lay.body_y + 2U, "No items in") && !any_row_has(&scr, "Nothing here."));
+    CHECK(row_has(&scr, lay.body_y, "No items in local library.") && row_has(&scr, lay.body_y + 1U, "Press Y to sync from Spotify."));
     tui_app_free(&app);
     app_with_song(&app, 100U, 30U, false);
-    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 0U, false));
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
+    CHECK(v43_enter_none(&app)); /* level 2: the albums of the first artist are requested */
     tui_render(&app, &scr, 1000U);
-    CHECK(any_row_has(&scr, "Nothing here.") && !any_row_has(&scr, "Loading..."));
+    CHECK(any_row_has(&scr, "Loading...") && !any_row_has(&scr, "No items in local library."));
+    {
+        char artist0[SPOTIFY_ID_CAP];
+
+        v43_id(TUI_WEB_ARTISTS, 0U, artist0, sizeof(artist0));
+        CHECK(v43_fail(&app, TUI_WEB_ARTIST_ALBUMS, artist0, SPOTIFY_ERR_PROTOCOL, 429L, 9U, "Spotify Web API rate limit exceeded (HTTP 429). Retry after 9s."));
+        tui_render(&app, &scr, 1000U);
+        CHECK(any_row_has(&scr, "rate limit exceeded") && any_row_has(&scr, "Press Enter to retry") && !any_row_has(&scr, "Loading..."));
+        tui_app_free(&app);
+        app_with_song(&app, 100U, 30U, false);
+        CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
+        CHECK(v43_enter_none(&app));
+        CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, artist0, 0U, 0U, false));
+        tui_render(&app, &scr, 1000U);
+        CHECK(any_row_has(&scr, "Nothing here.") && !any_row_has(&scr, "Loading..."));
+    }
 
     /* Whatever a hostile name contains, no control character reaches the screen. */
     tui_app_free(&app);
@@ -8388,7 +8435,6 @@ static void test_v44_typing_keys(void)
 static void test_v44_results_navigation(void)
 {
     tui_app_t app;
-    tui_web_request_t req;
     tui_search_t *s;
     size_t line;
     size_t last_row;
@@ -8397,7 +8443,6 @@ static void test_v44_results_navigation(void)
 
     tui_app_init(&app, 80U, 24U, false);
     s = &app.search;
-    CHECK(v43_take(&app.views, TUI_WEB_ARTISTS, "", &req)); /* the start list is not what this test is about */
     v44_search(&app, "daft punk");
     CHECK(s->mode == TUI_SEARCH_RESULTS && s->state == TUI_SEARCH_LOADING && s->inflight_id != 0U);
     CHECK(v43_find(&app.views, TUI_WEB_SEARCH, "") == 0);
@@ -8780,7 +8825,7 @@ static void test_v44_open_results(void)
     CHECK(v43_enter_none(&app));
     nav = v44_nav(&app, TUI_SECTION_PLAYLISTS);
     CHECK(app.section == TUI_SECTION_PLAYLISTS && nav->level == 2U && nav->open_restricted && app.search.mode == TUI_SEARCH_OFF);
-    CHECK(v43_find(&app.views, TUI_WEB_PLAYLIST_ITEMS, nav->open_id[0]) < 0 && v43_find(&app.views, TUI_WEB_PLAYLISTS, "") >= 0);
+    CHECK(v43_find(&app.views, TUI_WEB_PLAYLIST_ITEMS, nav->open_id[0]) < 0);
     CHECK(v43_uri_is(v43_enter(&app), "spotify:playlist:", TUI_WEB_PLAYLISTS, 2U));
     tui_app_free(&app);
 
@@ -9409,7 +9454,6 @@ static void test_artist_order(void)
     char names[256];
     const tui_nav_t *nav;
     tui_panel_desc_t desc;
-    tui_web_request_t req;
     unsigned step;
 
     /* The first press of A (already in Artists) sorts A-Z, the cursor follows its artist, the second restores Spotify's order. */
@@ -9465,36 +9509,15 @@ static void test_artist_order(void)
         tui_app_free(&app);
     }
 
-    /* The whole list is loaded whichever section is on screen, and every page lands in the chosen order. */
+    /* Artists added later (a sync) land in the chosen order, whichever section is on screen, with no request. */
     tui_app_init(&app, 80U, 24U, false);
     CHECK(press_none(&app, key_char('a')) && app.views.artists_sorted); /* sorted before anything arrived */
     CHECK(press_none(&app, key_char('p')) && app.section == TUI_SECTION_PLAYLISTS);
-    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, true)); /* answered while Playlists is on screen */
-    CHECK(v43_take(&app.views, TUI_WEB_ARTISTS, "", &req) && req.offset == 12U); /* the next page was asked for at once */
-    app.views.outbox_count = 0U;
-    CHECK(tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "")->inflight_id == req.request_id);
-    {
-        tui_web_result_t res;
-        spotify_page_info_t info;
-        spotify_artist_t more[3];
-        unsigned i;
-
-        for (i = 0U; i < 3U; ++i) {
-            v43_item(TUI_WEB_ARTISTS, &more[i], 12U + i);
-        }
-        memset(&info, 0, sizeof(info));
-        info.count = 3U;
-        info.fetched = 3U;
-        memset(&res, 0, sizeof(res));
-        res.request_id = req.request_id;
-        res.kind = TUI_WEB_ARTISTS;
-        res.status = SPOTIFY_OK;
-        v43_set_page(&res, &info, more);
-        CHECK(tui_views_apply_result(&app.views, app.section, &res, app.now_ms));
-    }
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false)); /* the library grows while Playlists is on screen */
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 12U, 3U, false));
     vao_names(&app, names, sizeof(names));
     CHECK_STR(names, "0,1,10,11,12,13,14,2,3,4,5,6,7,8,9");
-    CHECK(app.views.outbox_count == 0U); /* the list ended */
+    CHECK(app.views.outbox_count == 0U);
     CHECK(press_none(&app, key_char('a')) && app.section == TUI_SECTION_ARTISTS && app.views.artists_sorted); /* from elsewhere: only selects */
     tui_app_free(&app);
 
@@ -9591,6 +9614,1314 @@ static void run_iteration_4_4_tests(void)
     test_artist_order();
 }
 
+/* ------------------------------------------------- Iteration 5.1: library_store */
+
+#define LIB51_ARTIST_A "4tZwfgrHOc3mvqYlEYSvVi"
+#define LIB51_ARTIST_B "1uNFoZAHBGtllmzznpCI3s"
+#define LIB51_PLAYLIST_A "37i9dQZF1DXcBWIGoYBM5M"
+#define LIB51_PLAYLIST_B "37i9dQZEVXbMDoHDwVN2tF"
+#define LIB51_SHOW_A "4rOoJ6Egrf8K2IrywzwOMk"
+#define LIB51_SHOW_B "2MAi0BvDc6GTFvKFPXnkCL"
+
+static spotify_artist_t lib51_artist(const char *id, const char *name, const char *genres)
+{
+    spotify_artist_t a;
+
+    memset(&a, 0, sizeof(a));
+    (void)snprintf(a.id, sizeof(a.id), "%s", id);
+    (void)snprintf(a.uri, sizeof(a.uri), "spotify:artist:%s", id);
+    (void)snprintf(a.name, sizeof(a.name), "%s", name);
+    (void)snprintf(a.genres, sizeof(a.genres), "%s", genres);
+    return a;
+}
+
+static spotify_playlist_t lib51_playlist(const char *id, const char *name, const char *owner, uint32_t total)
+{
+    spotify_playlist_t p;
+
+    memset(&p, 0, sizeof(p));
+    (void)snprintf(p.id, sizeof(p.id), "%s", id);
+    (void)snprintf(p.uri, sizeof(p.uri), "spotify:playlist:%s", id);
+    (void)snprintf(p.name, sizeof(p.name), "%s", name);
+    (void)snprintf(p.owner, sizeof(p.owner), "%s", owner);
+    p.total_items = total;
+    return p;
+}
+
+static spotify_show_t lib51_show(const char *id, const char *name, uint32_t episodes, const char *description)
+{
+    spotify_show_t s;
+
+    memset(&s, 0, sizeof(s));
+    (void)snprintf(s.id, sizeof(s.id), "%s", id);
+    (void)snprintf(s.uri, sizeof(s.uri), "spotify:show:%s", id);
+    (void)snprintf(s.name, sizeof(s.name), "%s", name);
+    s.total_episodes = episodes;
+    (void)snprintf(s.description, sizeof(s.description), "%s", description);
+    return s;
+}
+
+/** Parses a document made of the three arrays; returns the status and leaves the library in `lib`. */
+static spotify_status_t lib51_parse(const char *artists, const char *playlists, const char *podcasts,
+                                    library_store_t *lib, char *err, size_t err_cap)
+{
+    char doc[8192];
+
+    (void)snprintf(doc, sizeof(doc), "{\"version\":1,\"artists\":%s,\"playlists\":%s,\"podcasts\":%s}", artists,
+                   playlists, podcasts);
+    return library_store_from_json(doc, strlen(doc), lib, err, err_cap);
+}
+
+static void test_library_codec(void)
+{
+    library_store_t lib;
+    library_store_t again;
+    char err[SPOTIFY_ERR_CAP];
+    char *json;
+    size_t len = 0U;
+
+    library_store_init(&again);
+    /* A complete document: every field, the defaults of the optional ones, the URI rebuilt from the id. */
+    CHECK(lib51_parse("[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"Daft Punk\",\"genres\":\"electro, french house\"},"
+                      "{\"id\":\"" LIB51_ARTIST_B "\",\"name\":\"Plain\",\"uri\":\"spotify:artist:evil\"}]",
+                      "[{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"Hits\",\"owner\":\"Spotify\",\"total_items\":50,"
+                      "\"play_only\":true,\"public\":true,\"collaborative\":false},"
+                      "{\"id\":\"" LIB51_PLAYLIST_B "\",\"name\":\"Bare\"}]",
+                      "[{\"id\":\"" LIB51_SHOW_A "\",\"name\":\"Pod\",\"total_episodes\":120,\"description\":\"Weekly\"}]",
+                      &lib, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(lib.artist_count == 2U && lib.playlist_count == 2U && lib.podcast_count == 1U);
+    CHECK_STR(lib.artists[0].name, "Daft Punk");
+    CHECK_STR(lib.artists[0].genres, "electro, french house");
+    CHECK_STR(lib.artists[0].uri, "spotify:artist:" LIB51_ARTIST_A);
+    CHECK_STR(lib.artists[1].uri, "spotify:artist:" LIB51_ARTIST_B); /* the uri on disk is never trusted */
+    CHECK_STR(lib.artists[1].genres, "");
+    CHECK_STR(lib.playlists[0].owner, "Spotify");
+    CHECK(lib.playlists[0].total_items == 50U && lib.playlists[0].items_restricted && lib.playlists[0].is_public);
+    CHECK(!lib.playlists[0].collaborative);
+    CHECK_STR(lib.playlists[1].owner, "");
+    CHECK(lib.playlists[1].total_items == 0U && !lib.playlists[1].items_restricted && !lib.playlists[1].is_public);
+    CHECK_STR(lib.playlists[0].uri, "spotify:playlist:" LIB51_PLAYLIST_A);
+    CHECK(lib.podcasts[0].total_episodes == 120U);
+    CHECK_STR(lib.podcasts[0].description, "Weekly");
+    CHECK_STR(lib.podcasts[0].uri, "spotify:show:" LIB51_SHOW_A);
+
+    /* Serialize -> parse keeps everything, and the text is indented for a human. */
+    json = library_store_to_json(&lib, &len);
+    CHECK(json != NULL && len == strlen(json));
+    CHECK(json != NULL && strstr(json, "\n\t") != NULL && strstr(json, "\"version\":") != NULL);
+    CHECK(json != NULL && strstr(json, "\"uri\"") == NULL && strstr(json, "uid") == NULL);
+    CHECK(json != NULL && library_store_from_json(json, len, &again, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(again.artist_count == 2U && again.playlist_count == 2U && again.podcast_count == 1U);
+    CHECK_STR(again.artists[0].genres, "electro, french house");
+    CHECK(again.playlists[0].items_restricted && again.playlists[0].is_public && !again.playlists[0].collaborative);
+    CHECK(again.playlists[0].total_items == 50U && again.podcasts[0].total_episodes == 120U);
+    CHECK_STR(again.podcasts[0].description, "Weekly");
+    library_store_free(&again);
+    free(json);
+    library_store_free(&lib);
+    library_store_free(&lib); /* idempotent */
+
+    /* Empty lists are a valid library. */
+    CHECK(lib51_parse("[]", "[]", "[]", &lib, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(lib.artist_count == 0U && lib.playlist_count == 0U && lib.podcast_count == 0U);
+    json = library_store_to_json(&lib, &len);
+    CHECK(json != NULL && library_store_from_json(json, len, &again, err, sizeof(err)) == SPOTIFY_OK);
+    library_store_free(&again);
+    free(json);
+    library_store_free(&lib);
+}
+
+static void test_library_rejects_corrupt(void)
+{
+    static const char *const bad_artists[] = {
+        "[1]",                                                      /* not an object */
+        "[\"" LIB51_ARTIST_A "\"]",                                 /* a bare string */
+        "[{\"name\":\"No id\"}]",                                   /* no id */
+        "[{\"id\":\"\",\"name\":\"Empty id\"}]",                    /* empty id */
+        "[{\"id\":5,\"name\":\"Number id\"}]",                      /* id of another type */
+        "[{\"id\":\"a b\",\"name\":\"Space\"}]",                    /* not Base62 */
+        "[{\"id\":\"../me\",\"name\":\"Path\"}]",                   /* path traversal */
+        "[{\"id\":\"spotify:artist:" LIB51_ARTIST_A "\",\"name\":\"Uri\"}]", /* a URI instead of the bare id */
+        "[{\"id\":\"" LIB51_ARTIST_A "?x=1\",\"name\":\"Query\"}]", /* a query */
+        "[{\"id\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"name\":\"Long\"}]", /* 65 */
+        "[{\"id\":\"" LIB51_ARTIST_A "\"}]",                        /* no name */
+        "[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"\"}]",          /* empty name */
+        "[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":7}]",             /* name of another type */
+        "[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"X\",\"genres\":5}]", /* optional member of another type */
+        "[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"Fine\"},{\"id\":\"!\",\"name\":\"Second is bad\"}]",
+        "{}",                                                       /* not an array */
+        "null",
+    };
+    static const char *const bad_playlists[] = {
+        "[{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"P\",\"total_items\":\"abc\"}]",
+        "[{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"P\",\"total_items\":-1}]",
+        "[{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"P\",\"play_only\":\"yes\"}]",
+        "[{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"P\",\"public\":1}]",
+        "[{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"P\",\"owner\":[]}]",
+    };
+    static const char *const bad_documents[] = {
+        "",
+        "{",
+        "[]",
+        "null",
+        "\"text\"",
+        "{\"artists\":[],\"playlists\":[],\"podcasts\":[]}",                            /* no version */
+        "{\"version\":0,\"artists\":[],\"playlists\":[],\"podcasts\":[]}",
+        "{\"version\":2,\"artists\":[],\"playlists\":[],\"podcasts\":[]}",
+        "{\"version\":\"1\",\"artists\":[],\"playlists\":[],\"podcasts\":[]}",
+        "{\"version\":1,\"playlists\":[],\"podcasts\":[]}",                             /* no artists */
+        "{\"version\":1,\"artists\":[],\"podcasts\":[]}",                               /* no playlists */
+        "{\"version\":1,\"artists\":[],\"playlists\":[]}",                              /* no podcasts */
+        "{\"version\":1,\"artists\":{},\"playlists\":[],\"podcasts\":[]}",
+    };
+    library_store_t lib;
+    char err[SPOTIFY_ERR_CAP];
+    char deep[256];
+    size_t i;
+
+    for (i = 0U; i < sizeof(bad_artists) / sizeof(bad_artists[0]); ++i) {
+        err[0] = '\0';
+        CHECK(lib51_parse(bad_artists[i], "[]", "[]", &lib, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+        CHECK(lib.artist_count == 0U && lib.artists == NULL && err[0] != '\0');
+    }
+    for (i = 0U; i < sizeof(bad_playlists) / sizeof(bad_playlists[0]); ++i) {
+        CHECK(lib51_parse("[]", bad_playlists[i], "[]", &lib, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+        CHECK(lib.playlist_count == 0U && lib.playlists == NULL);
+    }
+    /* The same rules hold for the podcasts (and a show id is checked as a show id). */
+    CHECK(lib51_parse("[]", "[]", "[{\"id\":\"x y\",\"name\":\"S\"}]", &lib, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(lib51_parse("[]", "[]", "[{\"id\":\"" LIB51_SHOW_A "\",\"name\":\"S\",\"total_episodes\":\"7\"}]", &lib, err,
+                      sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(lib51_parse("[]", "[]", "[{\"id\":\"" LIB51_SHOW_A "\",\"name\":\"S\",\"description\":{}}]", &lib, err,
+                      sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    for (i = 0U; i < sizeof(bad_documents) / sizeof(bad_documents[0]); ++i) {
+        CHECK(library_store_from_json(bad_documents[i], strlen(bad_documents[i]), &lib, err, sizeof(err)) ==
+              SPOTIFY_ERR_PROTOCOL);
+        CHECK(lib.artists == NULL && lib.artist_count == 0U);
+    }
+    CHECK(library_store_from_json(NULL, 0U, &lib, NULL, 0U) == SPOTIFY_ERR_PROTOCOL); /* no err buffer at all */
+
+    /* The message says where: the array and the index. */
+    CHECK(lib51_parse("[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"Fine\"},{\"id\":\"!\",\"name\":\"Bad\"}]", "[]", "[]",
+                      &lib, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(strstr(err, "artists[1]") != NULL);
+
+    /* Nesting beyond the JSON limit is refused by the bounded parser. */
+    memset(deep, '[', 40U);
+    memset(deep + 40, ']', 40U);
+    deep[80] = '\0';
+    CHECK(lib51_parse(deep, "[]", "[]", &lib, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+}
+
+/** A document with `count` artists of ids `a0`, `a1`... (heap, the caller frees it). */
+static char *lib51_many(size_t count, size_t *len)
+{
+    const size_t cap = count * 48U + 128U;
+    char *doc = (char *)malloc(cap);
+    size_t used;
+    size_t i;
+
+    if (doc == NULL) {
+        return NULL;
+    }
+    used = (size_t)snprintf(doc, cap, "{\"version\":1,\"artists\":[");
+    for (i = 0U; i < count; ++i) {
+        used += (size_t)snprintf(doc + used, cap - used, "%s{\"id\":\"a%u\",\"name\":\"n%u\"}", i > 0U ? "," : "",
+                                 (unsigned)i, (unsigned)i);
+    }
+    used += (size_t)snprintf(doc + used, cap - used, "],\"playlists\":[],\"podcasts\":[]}");
+    *len = used;
+    return doc;
+}
+
+static void test_library_limits_and_text(void)
+{
+    library_store_t lib;
+    char err[SPOTIFY_ERR_CAP];
+    size_t len = 0U;
+    char *doc = lib51_many(LIBRARY_MAX_ITEMS, &len);
+
+    library_store_init(&lib);
+    /* Exactly the cap is fine, one more is refused (no silent truncation of the user's data). */
+    CHECK(doc != NULL && library_store_from_json(doc, len, &lib, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(lib.artist_count == LIBRARY_MAX_ITEMS);
+    library_store_free(&lib);
+    free(doc);
+    doc = lib51_many(LIBRARY_MAX_ITEMS + 1U, &len);
+    CHECK(doc != NULL && library_store_from_json(doc, len, &lib, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(lib.artist_count == 0U && strstr(err, "more than") != NULL);
+    free(doc);
+
+    /* Terminal control characters in any text field never reach the screen. */
+    CHECK(lib51_parse("[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"\\u001b[31mRed\\u0007\",\"genres\":\"g\\u009bx\"}]",
+                      "[{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"a\\nb\",\"owner\":\"\\u001b]0;t\\u0007\"}]",
+                      "[{\"id\":\"" LIB51_SHOW_A "\",\"name\":\"S\",\"description\":\"d\\r\\u007fe\"}]", &lib, err,
+                      sizeof(err)) == SPOTIFY_OK);
+    CHECK_STR(lib.artists[0].name, "?[31mRed?");
+    CHECK_STR(lib.artists[0].genres, "g?x");
+    CHECK_STR(lib.playlists[0].name, "a?b");
+    CHECK_STR(lib.playlists[0].owner, "?]0;t?");
+    CHECK_STR(lib.podcasts[0].description, "d??e");
+    library_store_free(&lib);
+}
+
+static void test_library_uids_and_duplicates(void)
+{
+    library_store_t lib;
+    library_store_t copy;
+    char err[SPOTIFY_ERR_CAP];
+    spotify_artist_t extra = lib51_artist(LIB51_ARTIST_B, "Extra", "");
+
+    /* The same id twice is the user's business: both entries load, each with its own uid. */
+    CHECK(lib51_parse("[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"One\"},{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"Two\"}]",
+                      "[{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"P\"},{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"P\"}]",
+                      "[{\"id\":\"" LIB51_SHOW_A "\",\"name\":\"S\"}]", &lib, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(lib.artist_count == 2U && lib.playlist_count == 2U && lib.podcast_count == 1U);
+    CHECK(lib.artist_uid[0] == 1U && lib.artist_uid[1] == 2U);
+    CHECK(lib.playlist_uid[0] == 3U && lib.playlist_uid[1] == 4U && lib.podcast_uid[0] == 5U);
+    CHECK(lib.next_uid == 6U);
+
+    /* A copy keeps the uids and does not share memory. */
+    CHECK(library_store_clone(&copy, &lib));
+    CHECK(copy.artist_count == 2U && copy.artist_uid[1] == 2U && copy.next_uid == 6U);
+    CHECK(copy.artists != lib.artists && copy.artist_uid != lib.artist_uid);
+    (void)snprintf(copy.artists[0].name, sizeof(copy.artists[0].name), "%s", "Changed");
+    CHECK_STR(lib.artists[0].name, "One");
+
+    /* Removing by uid takes out one copy only, keeps the order and never reuses a uid. */
+    CHECK(!library_store_remove_artist(&lib, 99U));
+    CHECK(!library_store_remove_artist(&lib, 0U));
+    CHECK(library_store_remove_artist(&lib, 1U));
+    CHECK(lib.artist_count == 1U && lib.artist_uid[0] == 2U);
+    CHECK_STR(lib.artists[0].name, "Two");
+    CHECK(library_store_upsert_artist(&lib, &extra, NULL) == 0);
+    CHECK(lib.artist_count == 2U && lib.artist_uid[1] == 6U && lib.next_uid == 7U);
+    CHECK(library_store_remove_artist(&lib, 6U) && lib.artist_count == 1U);
+    CHECK(library_store_upsert_artist(&lib, &extra, NULL) == 0 && lib.artist_uid[1] == 7U);
+    CHECK(library_store_remove_playlist(&lib, 4U) && lib.playlist_count == 1U && lib.playlist_uid[0] == 3U);
+    CHECK(!library_store_remove_playlist(&lib, 4U));
+    CHECK(library_store_remove_podcast(&lib, 5U) && lib.podcast_count == 0U);
+    CHECK(!library_store_remove_podcast(&lib, 5U));
+    CHECK(copy.artist_count == 2U && copy.playlist_count == 2U); /* the copy is untouched */
+
+    library_store_free(&copy);
+    library_store_free(&lib);
+}
+
+static void test_library_merge(void)
+{
+    library_store_t lib;
+    library_merge_stats_t stats;
+    spotify_artist_t artists[3];
+    spotify_playlist_t playlists[2];
+    spotify_show_t shows[2];
+    spotify_artist_t dup[2];
+    char err[SPOTIFY_ERR_CAP];
+    size_t i;
+
+    CHECK(lib51_parse("[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"Local name\",\"genres\":\"jazz\"}]",
+                      "[{\"id\":\"" LIB51_PLAYLIST_A "\",\"name\":\"Old\",\"owner\":\"me\",\"total_items\":5}]",
+                      "[{\"id\":\"" LIB51_SHOW_A "\",\"name\":\"Old show\",\"total_episodes\":3,\"description\":\"old\"}]",
+                      &lib, err, sizeof(err)) == SPOTIFY_OK);
+
+    /* New ids are appended in the order given; the local-only entry stays; a changed name is refreshed;
+     * an empty remote `genres` never wipes the local one. */
+    artists[0] = lib51_artist(LIB51_ARTIST_A, "Remote name", "");
+    artists[1] = lib51_artist(LIB51_ARTIST_B, "Second", "pop");
+    artists[2] = lib51_artist("zzzz", "Third", "");
+    memset(&stats, 0, sizeof(stats));
+    CHECK(library_store_merge_artists(&lib, artists, 3U, &stats));
+    CHECK(stats.artists_added == 2U && stats.artists_updated == 1U && stats.artists_skipped == 0U);
+    CHECK(lib.artist_count == 3U);
+    CHECK_STR(lib.artists[0].name, "Remote name");
+    CHECK_STR(lib.artists[0].genres, "jazz");
+    CHECK_STR(lib.artists[1].id, LIB51_ARTIST_B);
+    CHECK_STR(lib.artists[2].id, "zzzz");
+    CHECK(lib.artist_uid[0] == 1U && lib.artist_uid[1] == 4U && lib.artist_uid[2] == 5U);
+
+    /* The same data again changes nothing: no add, no update, so no write to disk. */
+    memset(&stats, 0, sizeof(stats));
+    CHECK(!library_store_merge_artists(&lib, artists, 3U, &stats));
+    CHECK(stats.artists_added == 0U && stats.artists_updated == 0U && lib.artist_count == 3U);
+    CHECK(!library_store_merge_artists(&lib, artists, 0U, NULL));
+
+    /* A real genre replaces the old one. */
+    artists[0] = lib51_artist(LIB51_ARTIST_A, "Remote name", "bebop");
+    CHECK(library_store_merge_artists(&lib, artists, 1U, NULL));
+    CHECK_STR(lib.artists[0].genres, "bebop");
+
+    /* Playlists: numbers and flags follow the remote value, an empty owner does not wipe. */
+    playlists[0] = lib51_playlist(LIB51_PLAYLIST_A, "New", "", 9U);
+    playlists[0].items_restricted = true;
+    playlists[0].collaborative = true;
+    playlists[1] = lib51_playlist(LIB51_PLAYLIST_B, "Other", "Spotify", 1U);
+    memset(&stats, 0, sizeof(stats));
+    CHECK(library_store_merge_playlists(&lib, playlists, 2U, &stats));
+    CHECK(stats.playlists_added == 1U && stats.playlists_updated == 1U);
+    CHECK_STR(lib.playlists[0].name, "New");
+    CHECK_STR(lib.playlists[0].owner, "me");
+    CHECK(lib.playlists[0].total_items == 9U && lib.playlists[0].items_restricted && lib.playlists[0].collaborative);
+    CHECK(!library_store_merge_playlists(&lib, playlists, 2U, NULL));
+    playlists[0].total_items = 10U; /* only the count changed */
+    CHECK(library_store_merge_playlists(&lib, playlists, 1U, NULL) && lib.playlists[0].total_items == 10U);
+
+    /* Podcasts. */
+    shows[0] = lib51_show(LIB51_SHOW_A, "Old show", 4U, "");
+    shows[1] = lib51_show(LIB51_SHOW_B, "Fresh", 1U, "text");
+    memset(&stats, 0, sizeof(stats));
+    CHECK(library_store_merge_podcasts(&lib, shows, 2U, &stats));
+    CHECK(stats.podcasts_added == 1U && stats.podcasts_updated == 1U);
+    CHECK(lib.podcasts[0].total_episodes == 4U);
+    CHECK_STR(lib.podcasts[0].description, "old");
+    CHECK(!library_store_merge_podcasts(&lib, shows, 2U, NULL));
+
+    /* An id listed twice is refreshed in both copies and not added a third time. */
+    library_store_free(&lib);
+    CHECK(lib51_parse("[{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"A\"},{\"id\":\"" LIB51_ARTIST_A "\",\"name\":\"A\"}]", "[]",
+                      "[]", &lib, err, sizeof(err)) == SPOTIFY_OK);
+    artists[0] = lib51_artist(LIB51_ARTIST_A, "Renamed", "");
+    memset(&stats, 0, sizeof(stats));
+    CHECK(library_store_merge_artists(&lib, artists, 1U, &stats));
+    CHECK(stats.artists_updated == 2U && stats.artists_added == 0U && lib.artist_count == 2U);
+    CHECK_STR(lib.artists[0].name, "Renamed");
+    CHECK_STR(lib.artists[1].name, "Renamed");
+
+    /* The same new id twice in one batch is added once; an item without id is ignored. */
+    dup[0] = lib51_artist(LIB51_ARTIST_B, "B", "");
+    dup[1] = lib51_artist(LIB51_ARTIST_B, "B", "");
+    memset(&stats, 0, sizeof(stats));
+    CHECK(library_store_merge_artists(&lib, dup, 2U, &stats) && stats.artists_added == 1U && lib.artist_count == 3U);
+    dup[0] = lib51_artist("", "No id", "");
+    CHECK(!library_store_merge_artists(&lib, dup, 1U, NULL) && lib.artist_count == 3U);
+
+    /* The cap: the excess is counted, never silently lost, and nothing existing is dropped. */
+    library_store_free(&lib);
+    library_store_init(&lib);
+    for (i = 0U; i < LIBRARY_MAX_ITEMS; ++i) {
+        char id[16];
+
+        (void)snprintf(id, sizeof(id), "id%u", (unsigned)i);
+        dup[0] = lib51_artist(id, "n", "");
+        CHECK(library_store_upsert_artist(&lib, &dup[0], NULL) == 0);
+    }
+    CHECK(lib.artist_count == LIBRARY_MAX_ITEMS);
+    dup[0] = lib51_artist("overflow1", "x", "");
+    dup[1] = lib51_artist("id0", "renamed", "");
+    memset(&stats, 0, sizeof(stats));
+    CHECK(library_store_merge_artists(&lib, dup, 2U, &stats));
+    CHECK(stats.artists_skipped == 1U && stats.artists_updated == 1U && stats.artists_added == 0U);
+    CHECK(lib.artist_count == LIBRARY_MAX_ITEMS && strcmp(lib.artists[0].name, "renamed") == 0);
+    CHECK(library_store_upsert_artist(&lib, &dup[0], NULL) == -1);
+    library_store_free(&lib);
+}
+
+static void test_library_upsert(void)
+{
+    library_store_t lib;
+    bool updated = true;
+    spotify_playlist_t p = lib51_playlist(LIB51_PLAYLIST_A, "P", "o", 1U);
+    spotify_show_t s = lib51_show(LIB51_SHOW_A, "S", 1U, "d");
+    spotify_artist_t a = lib51_artist(LIB51_ARTIST_A, "A", "g");
+
+    library_store_init(&lib);
+    CHECK(library_store_upsert_artist(&lib, &a, &updated) == 0 && !updated && lib.artist_count == 1U);
+    CHECK(library_store_upsert_artist(&lib, &a, &updated) == 0 && !updated && lib.artist_count == 1U);
+    (void)snprintf(a.name, sizeof(a.name), "%s", "A2");
+    CHECK(library_store_upsert_artist(&lib, &a, &updated) == 0 && updated && lib.artist_count == 1U);
+    CHECK_STR(lib.artists[0].name, "A2");
+    CHECK(library_store_upsert_playlist(&lib, &p, &updated) == 0 && !updated && lib.playlist_count == 1U);
+    p.total_items = 2U;
+    CHECK(library_store_upsert_playlist(&lib, &p, &updated) == 0 && updated && lib.playlists[0].total_items == 2U);
+    CHECK(library_store_upsert_podcast(&lib, &s, &updated) == 0 && !updated && lib.podcast_count == 1U);
+    s.total_episodes = 9U;
+    CHECK(library_store_upsert_podcast(&lib, &s, NULL) == 0 && lib.podcasts[0].total_episodes == 9U);
+    a.id[0] = '\0';
+    CHECK(library_store_upsert_artist(&lib, &a, &updated) == -1 && lib.artist_count == 1U);
+    library_store_free(&lib);
+}
+
+static bool lib51_read(const char *path, char *buf, size_t cap, size_t *len)
+{
+    return platform_read_file(path, buf, cap, len) == 0;
+}
+
+static void test_library_disk(void)
+{
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    char base[512];
+    char dir[512];
+    char lib_path[512];
+    char bak_path[512];
+    char long_dir[SPOTIC_PATH_CAP + 16U];
+    char first[4096];
+    char second[4096];
+    char read_back[4096];
+    size_t first_len = 0U;
+    size_t second_len = 0U;
+    size_t len = 0U;
+    library_store_t lib;
+    library_store_t loaded;
+    char err[SPOTIFY_ERR_CAP];
+    bool existed = true;
+    spotify_artist_t a = lib51_artist(LIB51_ARTIST_A, "First", "");
+    spotify_artist_t b = lib51_artist(LIB51_ARTIST_B, "Second", "");
+
+    make_path(base, sizeof(base), root, "lib51");
+    make_path(dir, sizeof(dir), base, "spotic");
+    make_path(lib_path, sizeof(lib_path), dir, "library.json");
+    make_path(bak_path, sizeof(bak_path), dir, "library.json.bak");
+    (void)platform_remove_dir_recursive(base);
+
+    /* No file (not even the directory): a valid empty library, and nothing is created by the load. */
+    CHECK(library_store_load(dir, &loaded, &existed, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(!existed && loaded.artist_count == 0U && loaded.playlist_count == 0U && loaded.podcast_count == 0U);
+    CHECK(!platform_file_exists(lib_path) && !platform_file_exists(dir));
+    library_store_free(&loaded);
+
+    /* The first save creates the directory and the file, and there is nothing to back up yet. */
+    library_store_init(&lib);
+    CHECK(library_store_upsert_artist(&lib, &a, NULL) == 0);
+    CHECK(library_store_save(dir, &lib, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(platform_file_exists(lib_path) && !platform_file_exists(bak_path));
+    CHECK(lib51_read(lib_path, first, sizeof(first), &first_len) && first_len > 0U);
+    CHECK(library_store_load(dir, &loaded, &existed, err, sizeof(err)) == SPOTIFY_OK && existed);
+    CHECK(loaded.artist_count == 1U && strcmp(loaded.artists[0].name, "First") == 0);
+    library_store_free(&loaded);
+
+    /* The second save keeps the previous content, byte for byte, in .bak. */
+    CHECK(library_store_upsert_artist(&lib, &b, NULL) == 0);
+    CHECK(library_store_save(dir, &lib, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(lib51_read(bak_path, read_back, sizeof(read_back), &len) && len == first_len && memcmp(read_back, first, len) == 0);
+    CHECK(lib51_read(lib_path, second, sizeof(second) - 1U, &second_len) && second_len > first_len);
+    second[second_len] = '\0';
+    CHECK(strstr(second, "Second") != NULL);
+    {
+        char tmp_path[520];
+
+        (void)snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", lib_path);
+        CHECK(!platform_file_exists(tmp_path)); /* nothing is left behind by the atomic write */
+    }
+
+    /* A third save moves the second content into .bak. */
+    CHECK(library_store_remove_artist(&lib, lib.artist_uid[0]));
+    CHECK(library_store_save(dir, &lib, err, sizeof(err)) == SPOTIFY_OK);
+    CHECK(lib51_read(bak_path, read_back, sizeof(read_back), &len) && len == second_len && memcmp(read_back, second, len) == 0);
+    library_store_free(&lib);
+
+    /* A damaged file is an error and is left alone (the load never rewrites). */
+    CHECK(write_file(lib_path, "{\"version\":1,\"artists\":[{\"id\":\"bad id\",\"name\":\"x\"}],\"playlists\":[],\"podcasts\":[]}"));
+    CHECK(library_store_load(dir, &loaded, &existed, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+    CHECK(existed && loaded.artist_count == 0U && strstr(err, "artists[0]") != NULL);
+    CHECK(lib51_read(lib_path, read_back, sizeof(read_back), &len) && len == strlen("{\"version\":1,\"artists\":[{\"id\":\"bad id\",\"name\":\"x\"}],\"playlists\":[],\"podcasts\":[]}"));
+    CHECK(write_file(lib_path, ""));
+    CHECK(library_store_load(dir, &loaded, &existed, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+
+    /* A file over the 4 MiB cap is corrupt, not read. */
+    {
+        char *big = (char *)malloc(LIBRARY_FILE_MAX_BYTES + 2U);
+
+        CHECK(big != NULL);
+        if (big != NULL) {
+            memset(big, ' ', LIBRARY_FILE_MAX_BYTES + 1U);
+            big[LIBRARY_FILE_MAX_BYTES + 1U] = '\0';
+            CHECK(write_file(lib_path, big));
+            CHECK(library_store_load(dir, &loaded, &existed, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL);
+            free(big);
+        }
+    }
+
+    /* A save whose backup cannot be written leaves library.json exactly as it was. */
+    library_store_init(&lib);
+    CHECK(library_store_upsert_artist(&lib, &a, NULL) == 0);
+    CHECK(write_file(lib_path, "keep me"));
+    CHECK(platform_remove_file(bak_path) == 0);
+    CHECK(platform_ensure_dir(bak_path) == 0); /* a directory where the backup file should go */
+    CHECK(library_store_save(dir, &lib, err, sizeof(err)) == SPOTIFY_ERR_PROTOCOL && strstr(err, ".bak") != NULL);
+    CHECK(lib51_read(lib_path, read_back, sizeof(read_back), &len) && len == 7U && memcmp(read_back, "keep me", 7U) == 0);
+    library_store_free(&lib);
+
+    /* Bad directories. */
+    memset(long_dir, 'd', sizeof(long_dir) - 1U);
+    long_dir[sizeof(long_dir) - 1U] = '\0';
+    library_store_init(&lib);
+    CHECK(library_store_save(long_dir, &lib, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(library_store_save("", &lib, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(library_store_save(NULL, &lib, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(library_store_load(long_dir, &loaded, &existed, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    CHECK(library_store_load("", &loaded, NULL, err, sizeof(err)) == SPOTIFY_ERR_USAGE);
+    library_store_free(&lib);
+
+    (void)platform_remove_dir_recursive(base);
+}
+
+/* ---- 5.1 tests end ---- */
+
+/* ------------------------------------------- Iteration 5.1: library in the views, sync, modal */
+
+#define S51_BUF_CAP (256U * 1024U)
+
+/** Answers the pending request (it must be of kind `expect`) with items first .. first + n - 1 of that kind. */
+static bool s51_answer(tui_app_t *app, tui_web_kind_t expect, unsigned first, unsigned n, bool has_next,
+                       const char *suffix)
+{
+    tui_web_request_t req;
+    tui_web_result_t res;
+    spotify_page_info_t info;
+    const size_t elem = tui_web_item_size(expect);
+    unsigned char *items;
+    unsigned i;
+    bool applied;
+
+    if (!tui_views_take_request(&app->views, &req)) {
+        return false;
+    }
+    CHECK(req.kind == expect);
+    items = (unsigned char *)calloc((n > 0U) ? n : 1U, elem);
+    if (items == NULL) {
+        return false;
+    }
+    for (i = 0U; i < n; ++i) {
+        void *item = items + (size_t)i * elem;
+        char *name = (expect == TUI_WEB_ARTISTS)     ? ((spotify_artist_t *)item)->name
+                     : (expect == TUI_WEB_PLAYLISTS) ? ((spotify_playlist_t *)item)->name
+                                                     : ((spotify_show_t *)item)->name;
+        char renamed[SPOTIFY_NAME_CAP];
+
+        v43_item(expect, item, first + i);
+        if (suffix != NULL) {
+            (void)snprintf(renamed, sizeof(renamed), "%s%s", name, suffix);
+            (void)snprintf(name, SPOTIFY_NAME_CAP, "%s", renamed);
+        }
+    }
+    memset(&info, 0, sizeof(info));
+    info.count = n;
+    info.fetched = n;
+    info.has_next = has_next;
+    info.next_offset = first + n;
+    if (expect == TUI_WEB_ARTISTS && has_next) {
+        v43_id(TUI_WEB_ARTISTS, first + n - 1U, info.next_after, sizeof(info.next_after));
+    }
+    memset(&res, 0, sizeof(res));
+    res.request_id = req.request_id;
+    res.kind = expect;
+    res.status = SPOTIFY_OK;
+    v43_set_page(&res, &info, items);
+    applied = tui_app_apply_result(app, &res);
+    free(items);
+    return applied;
+}
+
+/** Answers the pending request with a failure. */
+static bool s51_fail(tui_app_t *app, spotify_status_t status, long http, uint32_t retry_after, const char *message)
+{
+    tui_web_request_t req;
+    tui_web_result_t res;
+
+    if (!tui_views_take_request(&app->views, &req)) {
+        return false;
+    }
+    memset(&res, 0, sizeof(res));
+    res.request_id = req.request_id;
+    res.kind = req.kind;
+    res.status = status;
+    res.http_status = http;
+    res.retry_after_s = retry_after;
+    (void)snprintf(res.error, sizeof(res.error), "%s", message);
+    return tui_app_apply_result(app, &res);
+}
+
+static bool s51_y(tui_app_t *app)
+{
+    return press_none(app, key_char('y'));
+}
+
+/** Empty scratch directory `name` under the test root. */
+static void s51_dir(char *out, size_t cap, const char *name)
+{
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    char base[512];
+
+    make_path(base, sizeof(base), root, "sync51");
+    make_path(out, cap, base, name);
+    (void)platform_remove_dir_recursive(out);
+}
+
+/** Reads a file into a freshly allocated, terminated buffer (NULL when absent). */
+static char *s51_read(const char *path, size_t *len)
+{
+    char *buf = (char *)malloc(S51_BUF_CAP);
+    size_t got = 0U;
+
+    if (buf == NULL || platform_read_file(path, buf, S51_BUF_CAP - 1U, &got) != 0) {
+        free(buf);
+        return NULL;
+    }
+    buf[got] = '\0';
+    if (len != NULL) {
+        *len = got;
+    }
+    return buf;
+}
+
+static void s51_set_empty_library(tui_app_t *app, const char *dir)
+{
+    library_store_t lib;
+
+    library_store_init(&lib);
+    tui_app_set_library(app, &lib, dir);
+}
+
+static void test_v51_library_in_views(void)
+{
+    tui_app_t app;
+    library_store_t lib;
+    const tui_dataset_t *ds;
+    spotify_artist_t a;
+    size_t k;
+
+    /* The start screen asks for nothing and every root list is ready, empty and never requested. */
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(app.views.outbox_count == 0U);
+    for (k = 0U; k < 3U; ++k) {
+        static const tui_web_kind_t kinds[3] = {TUI_WEB_ARTISTS, TUI_WEB_PLAYLISTS, TUI_WEB_SHOWS};
+
+        ds = tui_cache_peek(&app.views.cache, kinds[k], "");
+        CHECK(ds != NULL && ds->state == TUI_DS_READY && ds->count == 0U && !ds->has_next && ds->inflight_id == 0U);
+    }
+    v43_ch(&app, 'p');
+    v43_ch(&app, 'c');
+    v43_ch(&app, 'r');
+    v43_ch(&app, 'a');
+    CHECK(app.views.outbox_count == 0U); /* choosing a section never fetches a root list */
+    tui_app_free(&app);
+
+    /* A loaded library shows at once, with the fields the panels need; the local library is the source. */
+    tui_app_init(&app, 80U, 24U, false);
+    library_store_init(&lib);
+    a = lib51_artist("Ar00000000000000000000", "Local", "g");
+    CHECK(library_store_upsert_artist(&lib, &a, NULL) == 0);
+    {
+        spotify_playlist_t p = lib51_playlist("Pl00000000000000000007", "Mix", "me", 12U);
+
+        p.items_restricted = true;
+        CHECK(library_store_upsert_playlist(&lib, &p, NULL) == 0);
+    }
+    tui_app_set_library(&app, &lib, NULL);
+    CHECK(lib.artist_count == 0U && lib.artists == NULL); /* moved: the caller's copy is empty */
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 1U);
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_PLAYLISTS, TUI_FOCUS_LEFT) == 1U);
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_PODCASTS, TUI_FOCUS_LEFT) == 0U);
+    CHECK(app.views.outbox_count == 0U && app.dirty);
+    /* Whatever the age of the clock, the root lists stay (no TTL) and nothing is requested. */
+    app.now_ms = 1000U * TUI_CACHE_TTL_MS;
+    v43_ch(&app, 'p');
+    v43_ch(&app, 'a');
+    CHECK(app.views.outbox_count == 0U && tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 1U);
+    /* Handing over a second library frees the first. */
+    library_store_init(&lib);
+    tui_app_set_library(&app, &lib, NULL);
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_PLAYLISTS, TUI_FOCUS_LEFT) == 1U); /* the lists follow what sync loads */
+    tui_app_free(&app);
+
+    /* The same id twice (the user's own doing) shows twice, in the order of the library. */
+    tui_app_init(&app, 80U, 24U, false);
+    library_store_init(&lib);
+    {
+        char err[SPOTIFY_ERR_CAP];
+        const char *text =
+            "{\"version\":1,\"artists\":[{\"id\":\"Ar00000000000000000001\",\"name\":\"One\"},"
+            "{\"id\":\"Ar00000000000000000001\",\"name\":\"One again\"}],\"playlists\":[],\"podcasts\":[]}";
+
+        CHECK(library_store_from_json(text, strlen(text), &lib, err, sizeof(err)) == SPOTIFY_OK);
+    }
+    tui_app_set_library(&app, &lib, NULL);
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 2U);
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+    CHECK(ds != NULL && strcmp(((const spotify_artist_t *)(const void *)ds->items)[1].name, "One again") == 0);
+    tui_app_free(&app);
+}
+
+static void test_v51_sync_flow(void)
+{
+    tui_app_t app;
+    char dir[512];
+    char lib_path[512];
+    char bak_path[512];
+    char *first_text;
+    char *bak_text;
+    char *later_text;
+    library_store_t disk;
+    char err[SPOTIFY_ERR_CAP];
+    spotify_artist_t local_only = lib51_artist("Local0000000000000000", "Local only", "keep");
+    size_t first_len = 0U;
+
+    s51_dir(dir, sizeof(dir), "flow");
+    make_path(lib_path, sizeof(lib_path), dir, "library.json");
+    make_path(bak_path, sizeof(bak_path), dir, "library.json.bak");
+    tui_app_init(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, dir);
+    CHECK(library_store_upsert_artist(&app.library, &local_only, NULL) == 0);
+    tui_views_load_library(&app.views, &app.library, 0U);
+
+    /* Y asks for the artists first, one page at a time; the modal is up. */
+    CHECK(!tui_library_sync_active(&app) && s51_y(&app));
+    CHECK(tui_library_sync_active(&app) && app.views.outbox_count == 1U);
+    CHECK(app.views.outbox[0].kind == TUI_WEB_ARTISTS && app.views.outbox[0].offset == 0U && app.views.outbox[0].after[0] == '\0');
+    CHECK(app.views.outbox[0].request_id == app.sync.inflight_id);
+    {
+        char text[96];
+
+        tui_library_sync_text(&app, text, sizeof(text));
+        CHECK_STR(text, "Fetching Artists... (0 loaded)");
+    }
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 50U, true, NULL));
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].kind == TUI_WEB_ARTISTS);
+    {
+        char last[SPOTIFY_ID_CAP];
+        char text[96];
+
+        v43_id(TUI_WEB_ARTISTS, 49U, last, sizeof(last));
+        CHECK_STR(app.views.outbox[0].after, last); /* the cursor of the next page */
+        tui_library_sync_text(&app, text, sizeof(text));
+        CHECK_STR(text, "Fetching Artists... (50 loaded)");
+    }
+    CHECK(tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "")->count == 1U); /* nothing is shown before the end */
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 50U, 10U, false, NULL));
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].kind == TUI_WEB_PLAYLISTS && app.views.outbox[0].offset == 0U &&
+          app.views.outbox[0].after[0] == '\0');
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 50U, true, NULL));
+    CHECK(app.views.outbox[0].kind == TUI_WEB_PLAYLISTS && app.views.outbox[0].offset == 50U);
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 50U, 5U, false, NULL));
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].kind == TUI_WEB_SHOWS && app.views.outbox[0].offset == 0U);
+    CHECK(!platform_file_exists(lib_path)); /* still nothing on disk */
+    CHECK(s51_answer(&app, TUI_WEB_SHOWS, 0U, 3U, false, NULL));
+
+    /* The last page commits: merged, saved, shown, summarised; the local-only entry is kept. */
+    CHECK(!tui_library_sync_active(&app) && app.views.outbox_count == 0U);
+    CHECK(app.library.artist_count == 61U && app.library.playlist_count == 55U && app.library.podcast_count == 3U);
+    CHECK_STR(app.library.artists[0].name, "Local only");
+    CHECK_STR(app.toast, "Sync complete: +60 artists, +55 playlists, +3 podcasts");
+    CHECK(tui_app_toast_active(&app, app.now_ms));
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 61U &&
+          tui_views_rows(&app.views, TUI_SECTION_PLAYLISTS, TUI_FOCUS_LEFT) == 55U &&
+          tui_views_rows(&app.views, TUI_SECTION_PODCASTS, TUI_FOCUS_LEFT) == 3U);
+    CHECK(platform_file_exists(lib_path) && !platform_file_exists(bak_path)); /* the first write has nothing to back up */
+    CHECK(library_store_load(dir, &disk, NULL, err, sizeof(err)) == SPOTIFY_OK && disk.artist_count == 61U &&
+          disk.playlist_count == 55U && disk.podcast_count == 3U);
+    library_store_free(&disk);
+    first_text = s51_read(lib_path, &first_len);
+    CHECK(first_text != NULL && first_len > 0U);
+
+    /* A second sync with a renamed artist rewrites the file and keeps the previous one as .bak. */
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 3U, false, " (renamed)"));
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 0U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_SHOWS, 0U, 0U, false, NULL));
+    CHECK(!tui_library_sync_active(&app) && app.library.artist_count == 61U);
+    CHECK_STR(app.toast, "Sync complete: 3 updated");
+    bak_text = s51_read(bak_path, NULL);
+    CHECK(bak_text != NULL && first_text != NULL && strcmp(bak_text, first_text) == 0);
+    later_text = s51_read(lib_path, NULL);
+    CHECK(later_text != NULL && first_text != NULL && strcmp(later_text, first_text) != 0 && strstr(later_text, "(renamed)") != NULL);
+    {
+        const tui_dataset_t *ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+
+        CHECK(ds != NULL && ds->count == 61U && strcmp(((const spotify_artist_t *)(const void *)ds->items)[1].name, "Artist 0 (renamed)") == 0);
+    }
+
+    /* Nothing new: no write at all (the file and its backup stay as they are). */
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 3U, false, " (renamed)"));
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 0U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_SHOWS, 0U, 0U, false, NULL));
+    CHECK_STR(app.toast, "Sync complete: library is up to date");
+    free(bak_text);
+    bak_text = s51_read(bak_path, NULL);
+    CHECK(bak_text != NULL && first_text != NULL && strcmp(bak_text, first_text) == 0); /* not rotated again */
+    free(first_text);
+    free(bak_text);
+    free(later_text);
+    tui_app_free(&app);
+    (void)platform_remove_dir_recursive(dir);
+}
+
+static void test_v51_sync_failures(void)
+{
+    tui_app_t app;
+    char dir[512];
+    char lib_path[512];
+    char *before;
+    char *after;
+    spotify_artist_t a = lib51_artist("Local0000000000000000", "Local only", "keep");
+
+    s51_dir(dir, sizeof(dir), "fail");
+    make_path(lib_path, sizeof(lib_path), dir, "library.json");
+    tui_app_init(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, dir);
+    CHECK(library_store_upsert_artist(&app.library, &a, NULL) == 0);
+    CHECK(library_store_save(dir, &app.library, NULL, 0U) == SPOTIFY_OK);
+    tui_views_load_library(&app.views, &app.library, 0U);
+    before = s51_read(lib_path, NULL);
+    CHECK(before != NULL);
+
+    /* A 429 while the playlists are fetched: nothing changes anywhere, the message says when to retry. */
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 5U, false, NULL));
+    CHECK(s51_fail(&app, SPOTIFY_ERR_PROTOCOL, 429L, 7U, "Spotify Web API rate limit exceeded (HTTP 429). Retry after 7s."));
+    CHECK(!tui_library_sync_active(&app) && app.views.outbox_count == 0U);
+    CHECK(strstr(app.toast, "Retry after 7s") != NULL && app.library.artist_count == 1U);
+    CHECK(app.sync.staged.artist_count == 0U && app.sync.staged.artists == NULL); /* what was fetched is dropped */
+    after = s51_read(lib_path, NULL);
+    CHECK(after != NULL && before != NULL && strcmp(before, after) == 0);
+    free(after);
+    CHECK(!tui_library_sync_active(&app) && tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 1U);
+
+    /* A failure in the last phase (the podcasts) must not write the artists and playlists that did arrive. */
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 5U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 5U, false, NULL));
+    CHECK(s51_fail(&app, SPOTIFY_ERR_NETWORK, 0L, 0U, "cannot reach the Spotify Web API: timeout"));
+    CHECK(!tui_library_sync_active(&app) && strstr(app.toast, "timeout") != NULL);
+    CHECK(app.library.artist_count == 1U && app.library.playlist_count == 0U);
+    after = s51_read(lib_path, NULL);
+    CHECK(after != NULL && before != NULL && strcmp(before, after) == 0);
+    free(after);
+
+    /* The worker could not take the request, and a full outbox: the sync ends with a message. */
+    CHECK(s51_y(&app));
+    {
+        tui_web_request_t req;
+
+        CHECK(tui_views_take_request(&app.views, &req));
+        tui_app_request_not_sent(&app, &req);
+    }
+    CHECK(!tui_library_sync_active(&app) && strstr(app.toast, "busy") != NULL);
+    {
+        unsigned i;
+
+        for (i = 0U; i < TUI_VIEWS_OUTBOX_CAP; ++i) {
+            tui_web_request_t filler;
+
+            memset(&filler, 0, sizeof(filler));
+            filler.kind = TUI_WEB_ARTIST_ALBUMS;
+            CHECK(tui_views_push_request(&app.views, &filler));
+        }
+    }
+    CHECK(s51_y(&app));
+    CHECK(!tui_library_sync_active(&app) && strstr(app.toast, "Too many") != NULL);
+    app.views.outbox_count = 0U;
+
+    /* An answer that is not the awaited page is not taken by the sync. */
+    CHECK(s51_y(&app));
+    {
+        tui_web_result_t res;
+
+        memset(&res, 0, sizeof(res));
+        res.kind = TUI_WEB_ARTISTS;
+        res.status = SPOTIFY_OK;
+        res.request_id = app.sync.inflight_id + 99U;
+        CHECK(!tui_app_apply_result(&app, &res) && tui_library_sync_active(&app) && app.sync.staged.artist_count == 0U);
+    }
+    tui_app_free(&app); /* quitting in the middle frees what was fetched; nothing is written */
+    after = s51_read(lib_path, NULL);
+    CHECK(after != NULL && before != NULL && strcmp(before, after) == 0);
+    free(after);
+    free(before);
+
+    /* A library that cannot be saved is neither replaced in memory nor on screen. */
+    tui_app_init(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, lib_path); /* "directory" is the library file itself: creating it fails */
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 2U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 0U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_SHOWS, 0U, 0U, false, NULL));
+    CHECK(!tui_library_sync_active(&app) && strstr(app.toast, "Sync failed") != NULL);
+    CHECK(app.library.artist_count == 0U && tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 0U);
+    tui_app_free(&app);
+
+    /* No directory at all (unit tests, never the real program): the merge works in memory only. */
+    tui_app_init(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, NULL);
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 2U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 0U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_SHOWS, 0U, 0U, false, NULL));
+    CHECK(app.library.artist_count == 2U && tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT) == 2U);
+    tui_app_free(&app);
+
+    /* A page without items ends its list even when it claims there is more (no endless requests). */
+    tui_app_init(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, NULL);
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 0U, true, NULL));
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].kind == TUI_WEB_PLAYLISTS);
+    tui_app_free(&app);
+    (void)platform_remove_dir_recursive(dir);
+}
+
+static void test_v51_sync_cap(void)
+{
+    tui_app_t app;
+    unsigned i;
+    spotify_artist_t a;
+
+    tui_app_init(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, NULL);
+    for (i = 0U; i < LIBRARY_MAX_ITEMS - 1U; ++i) {
+        char id[SPOTIFY_ID_CAP];
+
+        (void)snprintf(id, sizeof(id), "id%u", i);
+        a = lib51_artist(id, "n", "");
+        CHECK(library_store_upsert_artist(&app.library, &a, NULL) == 0);
+    }
+    /* 1999 known + 5 new ones from Spotify: one fits, four are reported as not added. */
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 5U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 0U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_SHOWS, 0U, 0U, false, NULL));
+    CHECK(app.library.artist_count == LIBRARY_MAX_ITEMS);
+    CHECK_STR(app.toast, "Sync complete: +1 artists (limit 2000 reached, 4 not added)");
+    tui_app_free(&app);
+}
+
+static void test_v51_keys_while_syncing(void)
+{
+    tui_app_t app;
+    tui_scmd_t cmd;
+    tui_input_event_t resize = key_of(TUI_KEY_RESIZE);
+
+    tui_app_init(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, NULL);
+    CHECK(s51_y(&app));
+    CHECK(app.views.outbox_count == 1U);
+
+    /* Only Q, Ctrl+C and a resize are taken; everything else waits for the end of the sync. */
+    CHECK(press_none(&app, key_char('y')) && app.views.outbox_count == 1U); /* not a second sync */
+    CHECK(press_none(&app, key_char('p')) && app.section == TUI_SECTION_ARTISTS);
+    CHECK(press_none(&app, key_char('h')) && !app.help_open);
+    CHECK(press_none(&app, key_of(TUI_KEY_F1)) && !app.help_open);
+    CHECK(press_none(&app, key_char('f')) && app.search.mode == TUI_SEARCH_OFF);
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && press_none(&app, key_of(TUI_KEY_DOWN)) && press_none(&app, key_of(TUI_KEY_ENTER)));
+    CHECK(press_none(&app, key_of(TUI_KEY_TAB)) && app.focus == TUI_FOCUS_LEFT);
+    CHECK(press_none(&app, key_of(TUI_KEY_SPACE)) && press_none(&app, key_of(TUI_KEY_LEFT)) && press_none(&app, key_of(TUI_KEY_RIGHT)));
+    CHECK(press_none(&app, key_char('s')) && press_none(&app, key_char('t')));
+    CHECK(tui_library_sync_active(&app) && !app.should_quit);
+    app.dirty = false;
+    CHECK(!tui_app_handle_key(&app, &resize, &cmd) && app.dirty && tui_library_sync_active(&app));
+
+    /* Q quits, with the sync dropped and nothing written. */
+    CHECK(press_none(&app, key_char('q')) && app.should_quit);
+    tui_app_free(&app);
+
+    tui_app_init(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, NULL);
+    CHECK(s51_y(&app) && press_none(&app, key_of(TUI_KEY_CTRL_C)) && app.should_quit);
+    tui_app_free(&app);
+
+    /* Y works from every section and level; Y is text in the search box and closes the results. */
+    tui_app_init(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, NULL);
+    {
+        static const char keys[4] = {'a', 'p', 'c', 'r'};
+        unsigned i;
+
+        for (i = 0U; i < 4U; ++i) {
+            v43_ch(&app, keys[i]);
+            CHECK(s51_y(&app) && tui_library_sync_active(&app));
+            app.views.outbox_count = 0U;
+            app.sync.phase = TUI_SYNC_IDLE; /* abandon it: the next section starts its own */
+        }
+    }
+    v43_ch(&app, 'f');
+    CHECK(app.search.mode == TUI_SEARCH_INPUT);
+    CHECK(s51_y(&app) && !tui_library_sync_active(&app) && strcmp(app.search.text, "y") == 0);
+    v43_tap(&app, TUI_KEY_ESC);
+    v44_search(&app, "daft");
+    CHECK(app.search.mode == TUI_SEARCH_RESULTS);
+    CHECK(s51_y(&app) && tui_library_sync_active(&app) && app.search.mode == TUI_SEARCH_OFF);
+    tui_app_free(&app);
+
+    /* With Help open Y does nothing. */
+    tui_app_init(&app, 100U, 30U, false);
+    v43_ch(&app, 'h');
+    CHECK(app.help_open && s51_y(&app) && !tui_library_sync_active(&app) && app.views.outbox_count == 0U);
+    tui_app_free(&app);
+}
+
+static void test_v51_sync_refreshes_views(void)
+{
+    tui_app_t app;
+    const tui_nav_t *nav;
+    const tui_dataset_t *ds;
+    char opened[SPOTIFY_ID_CAP];
+    char names[256];
+    size_t name_at;
+
+    /* The A-Z order survives a sync and the cursor stays on the artist it was on. */
+    tui_app_init(&app, 80U, 24U, false);
+    s51_set_empty_library(&app, NULL);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
+    CHECK(press_none(&app, key_char('a')) && app.views.artists_sorted);
+    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+    CHECK(ds != NULL);
+    (void)snprintf(names, sizeof(names), "%s", ((const spotify_artist_t *)(const void *)ds->items)[nav->cur[0][TUI_FOCUS_LEFT].selected].name);
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 12U, 3U, false, NULL)); /* three more artists */
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 0U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_SHOWS, 0U, 0U, false, NULL));
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
+    name_at = nav->cur[0][TUI_FOCUS_LEFT].selected;
+    CHECK(ds != NULL && ds->count == 15U && app.views.artists_sorted);
+    CHECK(strcmp(((const spotify_artist_t *)(const void *)ds->items)[name_at].name, names) == 0);
+    CHECK(strcmp(((const spotify_artist_t *)(const void *)ds->items)[0].name, "Artist 0") == 0 &&
+          strcmp(((const spotify_artist_t *)(const void *)ds->items)[1].name, "Artist 1") == 0 &&
+          strcmp(((const spotify_artist_t *)(const void *)ds->items)[2].name, "Artist 10") == 0);
+    tui_app_free(&app);
+
+    /* An opened playlist keeps its place when the list grows. */
+    tui_app_init(&app, 80U, 24U, false);
+    s51_set_empty_library(&app, NULL);
+    v43_ch(&app, 'p');
+    CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 2U, false));
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app));
+    nav = tui_views_nav(&app.views, TUI_SECTION_PLAYLISTS);
+    (void)snprintf(opened, sizeof(opened), "%s", nav->open_id[0]);
+    CHECK(nav->level == 2U && nav->open_idx[0] == 1U);
+    app.views.outbox_count = 0U; /* the items of the playlist are not what this test answers */
+    CHECK(s51_y(&app));
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 0U, false, NULL));
+    CHECK(s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 4U, false, NULL)); /* two known, two new */
+    CHECK(s51_answer(&app, TUI_WEB_SHOWS, 0U, 0U, false, NULL));
+    CHECK(nav->level == 2U && nav->open_idx[0] == 1U && strcmp(nav->open_id[0], opened) == 0);
+    CHECK(tui_views_rows(&app.views, TUI_SECTION_PLAYLISTS, TUI_FOCUS_LEFT) == 4U);
+    tui_app_free(&app);
+
+    /* An entity opened from the search that was not in the library is found as soon as a sync adds it. */
+    tui_app_init(&app, 80U, 24U, false);
+    s51_set_empty_library(&app, NULL);
+    {
+        tui_open_target_t target;
+        tui_focus_t focus = TUI_FOCUS_LEFT;
+        char id[SPOTIFY_ID_CAP];
+
+        v43_id(TUI_WEB_ARTISTS, 2U, id, sizeof(id));
+        memset(&target, 0, sizeof(target));
+        target.kind = TUI_OPEN_ARTIST;
+        (void)snprintf(target.id, sizeof(target.id), "%s", id);
+        (void)snprintf(target.name, sizeof(target.name), "%s", "Artist 2");
+        (void)tui_views_open(&app.views, &target, &focus, 0U);
+        nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+        CHECK(nav->level == 2U && nav->open_idx[0] == TUI_IDX_NONE);
+        CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 5U, false));
+        CHECK(nav->open_idx[0] == 2U && nav->cur[1][TUI_FOCUS_LEFT].selected == 2U);
+    }
+    tui_app_free(&app);
+}
+
+static void test_v51_preload_margin(void)
+{
+    tui_app_t app;
+    char id[SPOTIFY_ID_CAP];
+    unsigned i;
+
+    /* A detail list asks for its next page only when the cursor gets within TUI_PRELOAD_MARGIN of what is loaded
+     * (the root lists are the library and have no pages). */
+    tui_app_init(&app, 80U, 24U, false);
+    s51_set_empty_library(&app, NULL);
+    v43_ch(&app, 'c');
+    CHECK(v43_feed(&app, TUI_WEB_SHOWS, "", 0U, 2U, false));
+    CHECK(v43_enter_none(&app));
+    v43_id(TUI_WEB_SHOWS, 0U, id, sizeof(id));
+    CHECK(v43_feed(&app, TUI_WEB_SHOW_EPISODES, id, 0U, 50U, true));
+    CHECK(app.views.outbox_count == 0U);
+    for (i = 0U; i < 46U; ++i) {
+        v43_tap(&app, TUI_KEY_DOWN);
+    }
+    CHECK(tui_views_nav(&app.views, TUI_SECTION_PODCASTS)->cur[1][TUI_FOCUS_RIGHT].selected == 46U);
+    CHECK(app.views.outbox_count == 0U); /* 46 + 3 < 50 */
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(app.views.outbox_count == 1U && app.views.outbox[0].kind == TUI_WEB_SHOW_EPISODES && app.views.outbox[0].offset == 50U);
+    tui_app_free(&app);
+}
+
+static void test_v51_play_only_404(void)
+{
+    tui_app_t app;
+    const tui_dataset_t *ds;
+    char id[SPOTIFY_ID_CAP];
+    char uri[V43_URI_CAP];
+    long statuses[3] = {403L, 404L, 500L};
+    unsigned i;
+
+    for (i = 0U; i < 3U; ++i) {
+        tui_app_init(&app, 80U, 24U, false);
+        s51_set_empty_library(&app, NULL);
+        v43_ch(&app, 'p');
+        CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 2U, false));
+        CHECK(v43_enter_none(&app));
+        v43_id(TUI_WEB_PLAYLISTS, 0U, id, sizeof(id));
+        CHECK(v43_fail(&app, TUI_WEB_PLAYLIST_ITEMS, id, SPOTIFY_ERR_PROTOCOL, statuses[i], 0U, "denied"));
+        ds = tui_cache_peek(&app.views.cache, TUI_WEB_PLAYLIST_ITEMS, id);
+        CHECK(ds != NULL);
+        if (statuses[i] == 500L) {
+            CHECK(ds != NULL && !ds->play_only && ds->state == TUI_DS_ERROR); /* a real failure stays one */
+        } else {
+            CHECK(ds != NULL && ds->play_only && ds->state == TUI_DS_READY && ds->error[0] == '\0' && !ds->has_next);
+            CHECK(tui_views_rows(&app.views, TUI_SECTION_PLAYLISTS, TUI_FOCUS_RIGHT) == 1U);
+            CHECK(v43_key(&app, key_of(TUI_KEY_ENTER), uri, sizeof(uri)) && v43_uri_is(uri, "spotify:playlist:", TUI_WEB_PLAYLISTS, 0U));
+        }
+        tui_app_free(&app);
+    }
+    /* The 404 of any other list is an error, not a play-only state. */
+    tui_app_init(&app, 80U, 24U, false);
+    s51_set_empty_library(&app, NULL);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 2U, false));
+    CHECK(v43_enter_none(&app));
+    v43_id(TUI_WEB_ARTISTS, 0U, id, sizeof(id));
+    CHECK(v43_fail(&app, TUI_WEB_ARTIST_ALBUMS, id, SPOTIFY_ERR_PROTOCOL, 404L, 0U, "not found"));
+    ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTIST_ALBUMS, id);
+    CHECK(ds != NULL && !ds->play_only && ds->state == TUI_DS_ERROR);
+    tui_app_free(&app);
+}
+
+static void test_v51_render(void)
+{
+    static const unsigned sizes[3][2] = {{120U, 30U}, {80U, 24U}, {60U, 16U}};
+    static const bool modes[2] = {false, true};
+    tui_app_t app;
+    tui_screen_t scr;
+    unsigned s;
+    unsigned m;
+    unsigned cols;
+
+    for (m = 0U; m < 2U; ++m) {
+        for (s = 0U; s < 3U; ++s) {
+            unsigned y;
+            unsigned hint_rows = 0U;
+
+            cols = sizes[s][0];
+            app_with_song(&app, cols, sizes[s][1], modes[m]);
+            CHECK(s51_y(&app));
+            CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 50U, true, NULL));
+            CHECK(tui_screen_init(&scr, cols, sizes[s][1]) == 0);
+            tui_render(&app, &scr, 1000U);
+            CHECK(any_row_has(&scr, "Syncing Library") && any_row_has(&scr, "Fetching Artists... (50 loaded)"));
+            CHECK(any_row_has(&scr, "Press Q or Ctrl+C to quit"));
+            for (y = 0U; y < scr.rows; ++y) {
+                hint_rows += row_has(&scr, y, "Press Q or Ctrl+C to quit") ? 1U : 0U;
+            }
+            CHECK(hint_rows == 1U);
+            tui_screen_free(&scr);
+            tui_app_free(&app);
+        }
+    }
+    /* A finished sync takes the box away. */
+    app_with_song(&app, 80U, 24U, false);
+    CHECK(s51_y(&app));
+    CHECK(tui_screen_init(&scr, 80U, 24U) == 0);
+    CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 1U, false, NULL) && s51_answer(&app, TUI_WEB_PLAYLISTS, 0U, 0U, false, NULL) &&
+          s51_answer(&app, TUI_WEB_SHOWS, 0U, 0U, false, NULL));
+    tui_render(&app, &scr, 1000U);
+    CHECK(!any_row_has(&scr, "Syncing Library") && any_row_has(&scr, "Sync complete: +1 artists"));
+    tui_screen_free(&scr);
+    tui_app_free(&app);
+
+    /* The restricted-playlist notice. */
+    app_with_song(&app, 100U, 30U, false);
+    s51_set_empty_library(&app, NULL);
+    v43_ch(&app, 'p');
+    CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 3U, false));
+    CHECK(tui_screen_init(&scr, 100U, 30U) == 0);
+    {
+        char id[SPOTIFY_ID_CAP];
+
+        CHECK(v43_enter_none(&app));
+        v43_id(TUI_WEB_PLAYLISTS, 0U, id, sizeof(id));
+        CHECK(v43_fail(&app, TUI_WEB_PLAYLIST_ITEMS, id, SPOTIFY_ERR_PROTOCOL, 404L, 0U, "not found"));
+    }
+    tui_render(&app, &scr, 1000U);
+    CHECK(any_row_has(&scr, "Track list not available for this playlist (Spotify API restriction).") &&
+          any_row_has(&scr, "Select \"Play all\" and press Enter to play it anyway.") && !any_row_has(&scr, "not found"));
+    tui_screen_free(&scr);
+    tui_app_free(&app);
+}
+
+static void test_v51_footer_and_help(void)
+{
+    static const unsigned widths[] = {60U, 61U, 79U, 80U, 103U, 104U, 200U};
+    tui_app_t app;
+    tui_screen_t scr;
+    tui_layout_t lay;
+    unsigned i;
+    unsigned lines_with_sync = 0U;
+
+    memset(&lay, 0, sizeof(lay));
+
+    for (i = 0U; i < sizeof(widths) / sizeof(widths[0]); ++i) {
+        CHECK(tui_display_width(tui_footer_text(widths[i])) <= widths[i] - 4U);
+        CHECK(strstr(tui_footer_text(widths[i]), "(Y)Sync") != NULL && strstr(tui_footer_text(widths[i]), "(H)elp") != NULL);
+    }
+    /* Drawn in full (not cut) at the narrowest size of each tier, in UTF-8 and in ASCII. */
+    for (i = 0U; i < 2U; ++i) {
+        app_with_song(&app, 60U, 16U, i == 1U);
+        CHECK(tui_screen_init(&scr, 60U, 16U) == 0 && tui_layout_compute(60U, 16U, &lay));
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, lay.footer_y, "(Y)Sync") && row_has(&scr, lay.footer_y, "(Q)uit"));
+        tui_screen_free(&scr);
+        tui_app_free(&app);
+        app_with_song(&app, 80U, 24U, i == 1U);
+        CHECK(tui_screen_init(&scr, 80U, 24U) == 0 && tui_layout_compute(80U, 24U, &lay));
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, lay.footer_y, "(Y)Sync") && row_has(&scr, lay.footer_y, "(Q)uit"));
+        tui_screen_free(&scr);
+        tui_app_free(&app);
+        app_with_song(&app, 104U, 24U, i == 1U);
+        CHECK(tui_screen_init(&scr, 104U, 24U) == 0 && tui_layout_compute(104U, 24U, &lay));
+        tui_render(&app, &scr, 1000U);
+        CHECK(row_has(&scr, lay.footer_y, "(Y)Sync") && row_has(&scr, lay.footer_y, "(H)elp"));
+        tui_screen_free(&scr);
+        tui_app_free(&app);
+    }
+    /* The search footer stays as it was: Y is text while typing. */
+    CHECK(strstr(tui_search_footer_text(80U), "(Y)") == NULL);
+    /* The Help names the key, and every line still fits 50 columns. */
+    for (i = 0U; i < tui_help_line_count(); ++i) {
+        CHECK(tui_display_width(tui_help_line(i)) <= 50U);
+        lines_with_sync += (strstr(tui_help_line(i), "Y         Sync") != NULL) ? 1U : 0U;
+    }
+    CHECK(lines_with_sync == 1U);
+}
+
+/* ---- 5.1 app tests end ---- */
+
+static void run_iteration_5_1_tests(void)
+{
+    test_library_codec();
+    test_library_rejects_corrupt();
+    test_library_limits_and_text();
+    test_library_uids_and_duplicates();
+    test_library_merge();
+    test_library_upsert();
+    test_library_disk();
+    test_v51_library_in_views();
+    test_v51_sync_flow();
+    test_v51_sync_failures();
+    test_v51_sync_cap();
+    test_v51_keys_while_syncing();
+    test_v51_sync_refreshes_views();
+    test_v51_preload_margin();
+    test_v51_play_only_404();
+    test_v51_render();
+    test_v51_footer_and_help();
+}
+
 int main(int argc, char **argv)
 {
     const int child_rc = child_main(argc, argv);
@@ -9604,6 +10935,7 @@ int main(int argc, char **argv)
     run_iteration_4_2_tests();
     run_iteration_4_3_tests();
     run_iteration_4_4_tests();
+    run_iteration_5_1_tests();
     test_uri_valid();
     test_uri_invalid();
     test_uri_length_limits();

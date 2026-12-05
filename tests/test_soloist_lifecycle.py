@@ -38,7 +38,6 @@ from mock_soloist import MockSoloist
 from spotic_harness import (
     EXE_SUFFIX,
     IS_WINDOWS,
-    ROOT,
     SPOTIC_BIN,
     clean_env,
     install_mock_soloist,
@@ -47,11 +46,12 @@ from spotic_harness import (
     mock_soloist_env,
     pid_alive,
     run_spotic,
+    scratch_root,
     store_api_key,
     wait_until,
 )
 
-LIFECYCLE_ROOT = ROOT / "tmp" / "lifecycle"
+LIFECYCLE_ROOT = scratch_root("lifecycle")
 TRACK_URI = "spotify:track:4cOdK2wGLETKBW3PvgPWqT"
 SECRET = "sp-test-SECRET-key-8f3a91"  # noqa: S105 - fake key used only against the mock
 POSIX_ONLY = pytest.mark.skipif(IS_WINDOWS, reason="POSIX signals")

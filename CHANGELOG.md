@@ -120,15 +120,47 @@ prima di lanciare la skill `release-packager`.
   `spotify_api_get_episode_show()` e `spotify_parse_episode_show_json()`.
 - L'Help descrive i tasti della ricerca. `TUI_SECTION_FIND` e il segnaposto "Coming soon." sono spariti.
 
+### Aggiunto (Iterazione 5.1: libreria locale e sincronizzazione manuale)
+- `<spotic-dir>/library.json` (schema versione 1, JSON indentato e modificabile a mano): artisti seguiti, playlist e podcast
+  dell'utente, indipendenti dall'account Spotify e da `web_auth.json`. Artists, Playlists, Podcasts e Radio mostrano questo
+  file e la TUI non fa piu' richieste al Web API all'avvio ne' quando si cambia sezione (le liste radice non scadono piu'); le
+  liste di dettaglio (album, tracce, elementi di playlist, episodi) restano in tempo reale con la cache LRU di 32 liste e TTL
+  di 5 minuti. Una libreria vuota dice `No items in local library. / Press Y to sync from Spotify.`
+- `Y` avvia la sincronizzazione manuale e additiva da qualsiasi sezione o livello (con i risultati della ricerca aperti li chiude;
+  nella casella di ricerca e' una lettera; con l'Help aperto non fa nulla). Una finestra modale "Syncing Library" mostra
+  `Fetching Artists... (50 loaded)` e poi Playlists e Podcasts, una pagina alla volta; durante la sincronizzazione contano solo `Q`,
+  `Ctrl+C` (esce senza scrivere nulla) e il ridimensionamento. All'ultima pagina gli elementi ricevuti si fondono in una copia
+  della libreria (nuovi in coda, esistenti aggiornati, mai rimossi o riordinati; un `genres` o un `owner` vuoto non cancella quello
+  locale) e solo se qualcosa e' cambiato la copia viene salvata e sostituisce quella in memoria; le liste a schermo si aggiornano
+  sul posto (cursori, elemento aperto e ordine A-Z restano). Errore di rete, HTTP 429 (con `Retry-After`), 5xx, JSON malformato,
+  memoria o scrittura fallita: la sincronizzazione si ferma con il messaggio e libreria in memoria e su disco restano intatte.
+  Il messaggio finale: `Sync complete: +3 artists, +1 playlists, 2 updated`, `library is up to date` oppure, se una lista e' piena
+  (2000), `(limit 2000 reached, N not added)`.
+- Salvataggio atomico con copia di sicurezza: prima il contenuto attuale va in `library.json.bak` (sostituito a ogni scrittura; se
+  non riesce `library.json` non si tocca), poi il nuovo `library.json`. Un file assente e' una libreria vuota e non viene creato
+  finche' non c'e' qualcosa da scrivere; senza modifiche non si riscrive nulla.
+- Il preflight (`tui_preflight.c`) carica la libreria dopo il controllo del binario Soloist e prima del login Web API e di Soloist:
+  un file illeggibile, piu' grande di 4 MiB, non JSON, con `version` diversa da 1, con un `id` che non e' Base62 "nudo" (un URI
+  `spotify:...` no), un elemento senza `name`, piu' di 2000 elementi per lista o campi opzionali del tipo sbagliato esce con codice `3`
+  e il messaggio `spotic: <file> is corrupted (<motivo>). Fix it or restore <file>.bak before starting.` prima di toccare il
+  terminale, senza avviare Soloist ne' modificare file. Un `id` ripetuto e' ammesso: compare due volte.
+- `library_store.{h,c}`: codec puro (`library_store_from_json/to_json`), `load`/`save`, fusione additiva (`merge_*`), `upsert_*` e
+  `remove_*` per l'Iterazione 5.2. Ogni voce ha un `uid` interno (solo in memoria, mai scritto, mai riusato) che distingue due
+  copie dello stesso `id`: le rimozioni si fanno per `uid`.
+- Una playlist i cui elementi rispondono HTTP `404` (tipico delle playlist di Spotify) e' trattata come `403`: avviso "Track list
+  not available for this playlist (Spotify API restriction)." e `Play all` funziona (`restricted_403` diventa `play_only`).
+- Tasto `Y` nell'Help e nel piede di pagina (`(Y)Sync`); il piede largo accorcia `(S)hf` e `Rpt(T)`, quello medio non ha piu' `(↑/↓)Nav`.
+- `spotic` (TUI) richiede sempre una cartella spotic (`--spotic-dir`, `SPOTIC_HOME` o home): anche con `--addr`/`--port` e'
+  li' che vive `library.json`.
+
 ### Modificato
 - `spotic` senza argomenti non stampa piu' "missing command": avvia la TUI (senza terminale esce con codice 1 e
   `interactive terminal required for TUI`). `--addr`/`--port` sono ammessi anche con la TUI.
 - Il messaggio di `play` per un URI non valido elenca anche `artist` e le forme radio.
 - Gli elementi `--json` delle tracce contengono anche `album` (stringa vuota fuori dai risultati di ricerca).
 - Il messaggio per `--addr`/`--port` fuori contesto elenca i sei comandi Soloist che li accettano.
-- Artists e Radio: la lista degli artisti seguiti viene scaricata per intero in background (fino a 2000, pagina dopo pagina, in
-  qualunque sezione ci si trovi) e `A` (gia' in Artists, livello 1) o `R` (gia' in Radio) alterna l'ordine alfabetico (`Artists (A-Z)`) e
-  quello di Spotify, che non ha parametri di ordinamento ne' un ordine documentato. L'ordine e' unico per le due sezioni (la lista e'
+- Artists e Radio: `A` (gia' in Artists, livello 1) o `R` (gia' in Radio) alterna l'ordine alfabetico (`Artists (A-Z)`) e
+  quello della libreria (all'inizio quello di Spotify, che non ha parametri di ordinamento ne' un ordine documentato). L'ordine e' unico per le due sezioni (la lista e'
   la stessa); il cursore, l'artista aperto e la posizione nel pannello seguono l'artista. Il confronto ignora le maiuscole ASCII; le
   lettere accentate vengono dopo la `z`. Dal livello 2 o 3 di Artists `A` risale al livello 1, come prima.
 - La riga Now Playing della TUI mostra `Titolo - Artista` (con piu' artisti: `Titolo - A, B`): serve soprattutto nella Radio,

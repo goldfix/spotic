@@ -150,13 +150,13 @@ const char *tui_footer_text(unsigned cols)
 {
     if (cols >= 104U) {
         return "Prev.(\xE2\x86\x91/PgUp) | Next(\xE2\x86\x93/PgDn) | Play/Pause(Space) | (\xE2\x86\x90/\xE2\x86\x92)Track | "
-               "(S)huffle | Repea(T) | (H)elp";
+               "(S)hf | Rpt(T) | (Y)Sync | (H)elp";
     }
     if (cols >= 80U) {
-        return "(\xE2\x86\x91/\xE2\x86\x93)Nav | (Space)Play/Pause | (\xE2\x86\x90/\xE2\x86\x92)Track | (S)hf | Rpt(T) | (H)elp | (Q)uit";
+        return "(Space)Play/Pause | (\xE2\x86\x90/\xE2\x86\x92)Track | (S)hf | Rpt(T) | (Y)Sync | (H)elp | (Q)uit";
     }
     /* No spaces around the bars: the spaced form is one column too wide for a 60-column terminal. */
-    return "(Space)Play|(\xE2\x86\x90/\xE2\x86\x92)Trk|(S)hf|(T)Rpt|(H)elp|(Q)uit";
+    return "(Space)Play|(\xE2\x86\x90/\xE2\x86\x92)Trk|(S)hf|(T)Rpt|(Y)Sync|(H)elp|(Q)uit";
 }
 
 const char *tui_search_footer_text(unsigned cols)
@@ -346,6 +346,33 @@ static void tui_draw_help(const tui_app_t *app, tui_screen_t *scr)
     (void)tui_screen_put_text(scr, x + 2U, y + h - 2U, w - 4U, hint, k_dim, true);
 }
 
+/** The box shown while the library syncs (see tui_library_sync_text()). */
+static void tui_draw_sync(const tui_app_t *app, tui_screen_t *scr)
+{
+    char progress[96];
+    char folded[96];
+    const char *hint = "Please wait. Press Q or Ctrl+C to quit";
+    unsigned w = (scr->cols > 4U) ? scr->cols - 4U : scr->cols;
+    const unsigned h = 7U;
+    unsigned x;
+    unsigned y;
+
+    if (w > 54U) {
+        w = 54U;
+    }
+    x = (scr->cols > w) ? (scr->cols - w) / 2U : 0U;
+    y = (scr->rows > h) ? (scr->rows - h) / 2U : 0U;
+    tui_library_sync_text(app, progress, sizeof(progress));
+    if (app->ascii) {
+        tui_fold_ascii(progress, folded, sizeof(folded));
+        (void)snprintf(progress, sizeof(progress), "%s", folded);
+    }
+    tui_screen_box(scr, x, y, w, h, k_focus, true);
+    (void)tui_screen_put_text(scr, x + 2U, y, w - 4U, " Syncing Library ", k_focus, true);
+    (void)tui_screen_put_text(scr, x + 2U, y + 2U, w - 4U, progress, k_plain, true);
+    (void)tui_screen_put_text(scr, x + 2U, y + 4U, w - 4U, hint, k_dim, true);
+}
+
 void tui_render(const tui_app_t *app, tui_screen_t *scr, uint64_t now_ms)
 {
     tui_layout_t lay;
@@ -364,6 +391,9 @@ void tui_render(const tui_app_t *app, tui_screen_t *scr, uint64_t now_ms)
     tui_draw_header(app, scr, &lay, now_ms);
     tui_panels_draw(app, scr, &lay);
     tui_draw_footer(app, scr, &lay);
+    if (tui_library_sync_active(app)) {
+        tui_draw_sync(app, scr);
+    }
     if (app->help_open) {
         tui_draw_help(app, scr);
     }

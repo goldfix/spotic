@@ -23,8 +23,20 @@ ROOT = Path(__file__).resolve().parents[1]
 IS_WINDOWS = sys.platform == "win32"
 EXE_SUFFIX = ".exe" if IS_WINDOWS else ""
 MOCK_SCRIPT = ROOT / "tests" / "mock_soloist.py"
+
+
+def scratch_root(name: str) -> Path:
+    """Scratch directory ``tmp/<name>``, private to this test process.
+
+    The suffix keeps parallel runs apart: ``PYTEST_XDIST_WORKER`` (pytest -n) and ``SPOTIC_TEST_SLOT`` (set by the
+    mutation scripts, which run several pytest sessions at once). Both are empty in a plain run.
+    """
+    tag = "-".join(part for part in (os.environ.get("SPOTIC_TEST_SLOT", ""), os.environ.get("PYTEST_XDIST_WORKER", "")) if part)
+    return ROOT / "tmp" / (f"{name}-{tag}" if tag else name)
+
+
 # Isolated fake home so tests never touch the developer's real ~/.spotic.
-HOME_DIR = ROOT / "tmp" / "test-home"
+HOME_DIR = scratch_root("test-home")
 
 
 def locate_binary(name: str) -> Path:

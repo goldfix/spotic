@@ -55,6 +55,9 @@ static const char *const k_help_lines[] = {
     "  S         Shuffle on / off",
     "  T         Repeat: off > context > track > off",
     "",
+    "Library",
+    "  Y         Sync artists, playlists & podcasts",
+    "",
     "System",
     "  H or F1   Open or close this help",
     "  Q         Quit",
@@ -173,12 +176,236 @@ void tui_app_init(tui_app_t *app, unsigned cols, unsigned rows, bool ascii)
     tui_views_init(&app->views, cols, rows, 0U);
     tui_search_init(&app->search);
     tui_search_resize(&app->search, cols, rows);
+    library_store_init(&app->library);
+    library_store_init(&app->sync.staged);
 }
 
 void tui_app_free(tui_app_t *app)
 {
     tui_views_free(&app->views);
     tui_search_free(&app->search);
+    library_store_free(&app->library);
+    library_store_free(&app->sync.staged);
+}
+
+void tui_app_set_library(tui_app_t *app, library_store_t *lib, const char *spotic_dir)
+{
+    library_store_free(&app->library);
+    app->library = *lib;
+    library_store_init(lib); /* moved: the caller's copy is empty and owns nothing */
+    (void)snprintf(app->spotic_dir, sizeof(app->spotic_dir), "%s", (spotic_dir != NULL) ? spotic_dir : "");
+    tui_views_load_library(&app->views, &app->library, app->now_ms);
+    app->dirty = true;
+}
+
+/* -------------------------------------------------------------- library sync */
+
+static const tui_web_kind_t k_sync_kinds[4] = {TUI_WEB_KIND_COUNT, TUI_WEB_ARTISTS, TUI_WEB_PLAYLISTS, TUI_WEB_SHOWS};
+
+bool tui_library_sync_active(const tui_app_t *app)
+{
+    return app->sync.phase != TUI_SYNC_IDLE;
+}
+
+/** How many items of the list being fetched have arrived. */
+static size_t tui_sync_loaded(const tui_sync_t *s)
+{
+    switch (s->phase) {
+    case TUI_SYNC_ARTISTS:
+        return s->staged.artist_count;
+    case TUI_SYNC_PLAYLISTS:
+        return s->staged.playlist_count;
+    case TUI_SYNC_PODCASTS:
+        return s->staged.podcast_count;
+    case TUI_SYNC_IDLE:
+    default:
+        return 0U;
+    }
+}
+
+void tui_library_sync_text(const tui_app_t *app, char *out, size_t cap)
+{
+    static const char *const k_names[4] = {"", "Artists", "Playlists", "Podcasts"};
+
+    if (cap == 0U) {
+        return;
+    }
+    if (app->sync.phase == TUI_SYNC_IDLE) {
+        out[0] = '\0';
+        return;
+    }
+    (void)snprintf(out, cap, "Fetching %s... (%u loaded)", k_names[app->sync.phase],
+                   (unsigned)tui_sync_loaded(&app->sync));
+}
+
+/** Ends the sync without writing anything: what was fetched is dropped. */
+static void tui_sync_end(tui_app_t *app)
+{
+    library_store_free(&app->sync.staged);
+    library_store_init(&app->sync.staged);
+    app->sync.phase = TUI_SYNC_IDLE;
+    app->sync.inflight_id = 0U;
+    app->sync.next_offset = 0U;
+    app->sync.next_after[0] = '\0';
+    app->dirty = true;
+}
+
+static void tui_sync_abort(tui_app_t *app, const char *why)
+{
+    tui_sync_end(app);
+    tui_app_set_toast(app, why, app->now_ms);
+}
+
+/** Queues the request of the page the sync is at. False when the outbox is full. */
+static bool tui_sync_request(tui_app_t *app)
+{
+    tui_sync_t *s = &app->sync;
+    tui_web_request_t req;
+
+    memset(&req, 0, sizeof(req));
+    req.request_id = tui_views_new_request_id(&app->views);
+    req.kind = k_sync_kinds[s->phase];
+    req.offset = s->next_offset;
+    (void)snprintf(req.after, sizeof(req.after), "%s", s->next_after);
+    if (!tui_views_push_request(&app->views, &req)) {
+        return false;
+    }
+    s->inflight_id = req.request_id;
+    return true;
+}
+
+static void tui_library_sync_start(tui_app_t *app)
+{
+    if (tui_library_sync_active(app)) {
+        return;
+    }
+    library_store_init(&app->sync.staged);
+    app->sync.phase = TUI_SYNC_ARTISTS;
+    app->sync.next_offset = 0U;
+    app->sync.next_after[0] = '\0';
+    app->dirty = true;
+    if (!tui_sync_request(app)) {
+        tui_sync_abort(app, "Too many pending requests.");
+    }
+}
+
+/** What a finished sync tells the user: what was added, what changed, what did not fit. */
+static void tui_sync_summary(const library_merge_stats_t *st, char *out, size_t cap)
+{
+    const size_t updated = st->artists_updated + st->playlists_updated + st->podcasts_updated;
+    const size_t skipped = st->artists_skipped + st->playlists_skipped + st->podcasts_skipped;
+    size_t used = (size_t)snprintf(out, cap, "Sync complete:");
+    bool any = false;
+
+#define TUI_SYNC_PART(count, label)                                                                        \
+    do {                                                                                                   \
+        if ((count) > 0U && used < cap) {                                                                  \
+            used += (size_t)snprintf(out + used, cap - used, "%s +%u %s", any ? "," : "", (unsigned)(count), \
+                                     (label));                                                             \
+            any = true;                                                                                    \
+        }                                                                                                  \
+    } while (0)
+    TUI_SYNC_PART(st->artists_added, "artists");
+    TUI_SYNC_PART(st->playlists_added, "playlists");
+    TUI_SYNC_PART(st->podcasts_added, "podcasts");
+#undef TUI_SYNC_PART
+    if (updated > 0U && used < cap) {
+        used += (size_t)snprintf(out + used, cap - used, "%s %u updated", any ? "," : "", (unsigned)updated);
+        any = true;
+    }
+    if (!any && used < cap) {
+        used += (size_t)snprintf(out + used, cap - used, " library is up to date");
+    }
+    if (skipped > 0U && used < cap) {
+        (void)snprintf(out + used, cap - used, " (limit %u reached, %u not added)", (unsigned)LIBRARY_MAX_ITEMS,
+                       (unsigned)skipped);
+    }
+}
+
+/** Every page arrived: merge into a copy, save it, and only then swap it in (all or nothing). */
+static void tui_sync_commit(tui_app_t *app)
+{
+    library_store_t merged;
+    library_merge_stats_t stats;
+    char err[SPOTIFY_ERR_CAP];
+    char text[TUI_SOLOIST_ERROR_CAP];
+    bool changed;
+
+    if (!library_store_clone(&merged, &app->library)) {
+        tui_sync_abort(app, "Out of memory.");
+        return;
+    }
+    memset(&stats, 0, sizeof(stats));
+    changed = library_store_merge_artists(&merged, app->sync.staged.artists, app->sync.staged.artist_count, &stats);
+    changed = library_store_merge_playlists(&merged, app->sync.staged.playlists, app->sync.staged.playlist_count,
+                                            &stats) ||
+              changed;
+    changed = library_store_merge_podcasts(&merged, app->sync.staged.podcasts, app->sync.staged.podcast_count,
+                                           &stats) ||
+              changed;
+    if (changed && app->spotic_dir[0] != '\0') {
+        err[0] = '\0';
+        if (library_store_save(app->spotic_dir, &merged, err, sizeof(err)) != SPOTIFY_OK) {
+            library_store_free(&merged);
+            (void)snprintf(text, sizeof(text), "Sync failed, library not saved: %s", err);
+            tui_sync_abort(app, text);
+            return;
+        }
+    }
+    library_store_free(&app->library); /* unchanged, `merged` is an equal copy: swapping it is harmless */
+    app->library = merged;
+    tui_views_load_library(&app->views, &app->library, app->now_ms);
+    tui_sync_end(app);
+    tui_sync_summary(&stats, text, sizeof(text));
+    tui_app_set_toast(app, text, app->now_ms);
+}
+
+/** Takes the answer to the page the sync asked for. */
+static void tui_sync_apply(tui_app_t *app, const tui_web_result_t *res)
+{
+    tui_sync_t *s = &app->sync;
+    const spotify_page_info_t *info = NULL;
+    const void *items = NULL;
+    size_t i;
+    bool more;
+
+    s->inflight_id = 0U;
+    if (!tui_web_result_page(res, &info, &items)) {
+        tui_sync_abort(app, (res->error[0] != '\0') ? res->error : "The sync failed.");
+        return;
+    }
+    for (i = 0U; info->count > 0U && items != NULL && i < info->count; ++i) {
+        int rc = 0;
+
+        if (s->phase == TUI_SYNC_ARTISTS) {
+            rc = library_store_upsert_artist(&s->staged, &((const spotify_artist_t *)items)[i], NULL);
+        } else if (s->phase == TUI_SYNC_PLAYLISTS) {
+            rc = library_store_upsert_playlist(&s->staged, &((const spotify_playlist_t *)items)[i], NULL);
+        } else {
+            rc = library_store_upsert_podcast(&s->staged, &((const spotify_show_t *)items)[i], NULL);
+        }
+        if (rc != 0 && tui_sync_loaded(s) < LIBRARY_MAX_ITEMS) {
+            tui_sync_abort(app, "Out of memory.");
+            return;
+        }
+    }
+    /* A page without items ends the list whatever it claims, like in the views: no endless requests. */
+    more = info->has_next && info->count > 0U && tui_sync_loaded(s) < LIBRARY_MAX_ITEMS;
+    if (more) {
+        s->next_offset = info->next_offset;
+        (void)snprintf(s->next_after, sizeof(s->next_after), "%s", info->next_after);
+    } else if (s->phase == TUI_SYNC_PODCASTS) {
+        tui_sync_commit(app);
+        return;
+    } else {
+        s->phase = (tui_sync_phase_t)((int)s->phase + 1);
+        s->next_offset = 0U;
+        s->next_after[0] = '\0';
+    }
+    app->dirty = true;
+    if (!tui_sync_request(app)) {
+        tui_sync_abort(app, "Too many pending requests.");
+    }
 }
 
 /** Shows what the views want the user to know (a local file that cannot be played, a failed page, ...). */
@@ -208,6 +435,38 @@ static void tui_app_open_target(tui_app_t *app, const tui_open_target_t *target)
     app->dirty = true;
 }
 
+bool tui_app_apply_result(tui_app_t *app, const tui_web_result_t *res)
+{
+    if (tui_library_sync_active(app) && res->request_id == app->sync.inflight_id) {
+        tui_sync_apply(app, res);
+        return true;
+    }
+    if (res->kind == TUI_WEB_SEARCH) {
+        return tui_search_apply_result(&app->search, res);
+    }
+    if (res->kind == TUI_WEB_EPISODE_SHOW) {
+        tui_open_target_t target;
+
+        if (tui_search_take_lookup(&app->search, res, &target)) {
+            tui_app_open_target(app, &target);
+        }
+        return true;
+    }
+    return tui_views_apply_result(&app->views, app->section, res, app->now_ms);
+}
+
+void tui_app_request_not_sent(tui_app_t *app, const tui_web_request_t *req)
+{
+    if (tui_library_sync_active(app) && req->request_id == app->sync.inflight_id) {
+        tui_sync_abort(app, "The Web API worker is busy.");
+    } else if (req->kind == TUI_WEB_SEARCH || req->kind == TUI_WEB_EPISODE_SHOW) {
+        tui_search_request_failed(&app->search, req);
+    } else {
+        tui_views_request_failed(&app->views, req);
+    }
+    app->dirty = true;
+}
+
 bool tui_app_pump_web(tui_app_t *app, tui_web_t *web)
 {
     tui_web_result_t res;
@@ -215,27 +474,12 @@ bool tui_app_pump_web(tui_app_t *app, tui_web_t *web)
     bool changed = false;
 
     while (tui_web_take_result(web, &res)) {
-        if (res.kind == TUI_WEB_SEARCH) {
-            changed = tui_search_apply_result(&app->search, &res) || changed;
-        } else if (res.kind == TUI_WEB_EPISODE_SHOW) {
-            tui_open_target_t target;
-
-            if (tui_search_take_lookup(&app->search, &res, &target)) {
-                tui_app_open_target(app, &target);
-            }
-            changed = true;
-        } else if (tui_views_apply_result(&app->views, app->section, &res, app->now_ms)) {
-            changed = true;
-        }
+        changed = tui_app_apply_result(app, &res) || changed;
         tui_web_result_free(&res);
     }
     while (tui_views_take_request(&app->views, &req)) {
         if (tui_web_post(web, &req) != 0) {
-            if (req.kind == TUI_WEB_SEARCH || req.kind == TUI_WEB_EPISODE_SHOW) {
-                tui_search_request_failed(&app->search, &req);
-            } else {
-                tui_views_request_failed(&app->views, &req);
-            }
+            tui_app_request_not_sent(app, &req);
             changed = true;
         }
     }
@@ -502,6 +746,9 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
         app->dirty = true; /* the caller reads the new size */
         return false;
     }
+    if (tui_library_sync_active(app)) {
+        return false; /* modal: Q, Ctrl+C and a resize were taken above, nothing else does anything */
+    }
     if (app->toast_until_ms != 0U) { /* a key dismisses the toast (what this key does may raise a new one) */
         app->toast_until_ms = 0U;
         app->dirty = true;
@@ -614,6 +861,12 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
         tui_search_open(&app->search);
         app->dirty = true;
         break;
+    case 'y':
+        if (tui_search_active(&app->search)) {
+            tui_app_close_search(app); /* like a section key: the results make room */
+        }
+        tui_library_sync_start(app);
+        break;
     default:
         break;
     }
@@ -656,6 +909,9 @@ int tui_app_run(const tui_app_env_t *env)
     }
     tui_app_read_size(&cols, &rows);
     tui_app_init(&app, cols, rows, tui_ascii_wanted());
+    if (env->library != NULL) {
+        tui_app_set_library(&app, env->library, env->spotic_dir);
+    }
     if (tui_screen_init(&screen, cols, rows) != 0) {
         platform_tui_leave();
         tui_app_free(&app);

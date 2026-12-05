@@ -48,6 +48,7 @@ set(SPOTIC_CORE_SOURCES
     src/spotify_auth.c
     src/spotify_api.c
     src/spotify_browse.c
+    src/library_store.c
     src/endpoint.c
     src/uri_parser.c
     src/ws_client.c

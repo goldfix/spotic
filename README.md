@@ -84,8 +84,21 @@ state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
 - The UI is now complete: the rest of the keys, the Help popup, messages that disappear with the next key press, and a
   clean exit were checked together (Iteration 4 is closed).
 
-Not yet implemented (roadmap): web URL parsing, a response cache on disk, artist biography, `seek`/`volume`, queue
-handling and library changes (save, follow).
+**Iteration 5.1 - your own local library and a manual sync (`Y`)**
+
+- The Artists, Playlists, Podcasts and Radio lists no longer come from Spotify when the UI opens: they are read from
+  `<spotic-dir>/library.json`, a plain JSON file you own, so the UI starts at once and nothing depends on the account
+  you happen to be logged in with. An empty library shows `No items in local library. Press Y to sync from Spotify.`
+- `Y` copies your followed artists, playlists and saved podcasts from Spotify into that file behind a "Syncing
+  Library" box. It is additive: what is already in the file is never deleted, entries that match are refreshed and
+  new ones are appended. Nothing is written unless every page arrived, and the previous file is kept as
+  `library.json.bak`. See [Terminal UI](#terminal-ui).
+- A playlist whose items Spotify refuses to list (HTTP 403, or 404 for the playlists Spotify makes) is handled as
+  play-only: the notice shows and `Play all` still plays it.
+
+Not yet implemented (roadmap): adding or removing library entries by hand (Iteration 5.2), web URL parsing, a response
+cache on disk for the drill-down lists, artist biography, `seek`/`volume`, queue handling and library changes on
+Spotify (save, follow).
 
 ## Quick start
 
@@ -457,6 +470,7 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 | `Left` / `Right` | Previous / next track |
 | `S` | Shuffle on / off |
 | `T` | Repeat: off, then context, then track, then off again |
+| `Y` | Sync the local library from Spotify (see [Local library](#local-library-and-sync)); from the search results it closes the search first; in the search box it is a letter |
 | `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel). `A` in Artists (level 1) or `R` in Radio again switches the artists between A-Z order (the title reads `Artists (A-Z)`) and the order Spotify sends; the choice is shared by the two sections |
 | `F` or `/` | Open the search box (see below); from the results, go back to the box with the same text |
 | `Tab` | Move the focus between the two panels |
@@ -473,17 +487,47 @@ What the panels show (every text is English):
 
 | Section | Levels |
 | :--- | :--- |
-| Artists | artists (name, genres or `n/a`; the whole list is loaded in the background, up to 2000, and can be sorted A-Z with `A`; names are compared without regard to the case of ASCII letters, accented letters come after `z`) > albums of the artist (`Play all`, title, year) > tracks of the album (`Play all`, title, duration); at level 3 the left panel lists the albums, and choosing another one there loads its tracks |
+| Artists | artists (name, genres or `n/a`; the list is the local library, up to 2000, and can be sorted A-Z with `A`; names are compared without regard to the case of ASCII letters, accented letters come after `z`) > albums of the artist (`Play all`, title, year) > tracks of the album (`Play all`, title, duration); at level 3 the left panel lists the albums, and choosing another one there loads its tracks |
 | Playlists | playlists (owner, `[play only]` when Spotify hides the items) > items (`Play all`, title, artist, duration; a local file is shown as `(local)` and cannot be played) |
 | Podcasts | shows (title and description over two or three lines) > episodes (title with `[played]`, release date, duration; there is no `Play all`: a show is not playable) |
 | Radio | the same artists as Artists; `Enter` starts that artist's radio (`spotify:station:artist:<id>`), stays on the list and marks the artist being listened to in both panels |
 
 At level 1 both panels show the same list and share one cursor (`Tab` only changes which one the keys act on). From
 level 2, the right panel starts with a `Play all` row that is selected first: `Enter` plays the whole artist, album or
-playlist even before its list has loaded. A playlist of somebody else does not list its tracks (Spotify Development
-Mode): the panel says so and `Play all` still plays it. `Enter` on a track plays that track only (Soloist cannot start
+playlist even before its list has loaded. A playlist whose tracks Spotify will not list (somebody else's: HTTP 403,
+or one Spotify made: HTTP 404) shows "Track list not available for this playlist" and `Play all` still plays it. `Enter` on a track plays that track only (Soloist cannot start
 inside a context). When a request fails the panel shows Spotify's message and `Enter` retries; with an HTTP 429 the retry
 is refused locally until `Retry-After` has passed.
+
+#### Local library and sync
+
+The three root lists (followed artists, playlists, podcasts; Radio shows the artists) are the content of
+`<spotic-dir>/library.json` (see [Directory layout](#directory-layout)). Albums, tracks, playlist items and episodes are
+still read live from the Web API when you open them, and kept in memory for five minutes.
+
+`Y` starts the sync from any section and level (the keys `Q` and `Ctrl+C` still quit; everything else waits until it
+finishes, and a box shows `Fetching Artists... (50 loaded)`, then Playlists, then Podcasts). Pages are requested one at a
+time. When the last page has arrived the result is merged into a copy of your library:
+
+- entries Spotify returns that are not in the file are appended in the order Spotify gave them;
+- entries that are in both are refreshed (name, owner, genres, description, number of items or episodes, the public,
+  collaborative and play-only flags), but an empty value from Spotify never wipes a text you have (Spotify often omits
+  genres);
+- entries only you have are never touched and nothing is removed or reordered.
+
+If anything is added or changed the copy is written to `library.json` (the previous content moves to
+`library.json.bak`, which is replaced each time) and the lists update in place, keeping your cursor and the A-Z order. A
+message tells the outcome (`Sync complete: +3 artists, +1 playlists, 2 updated`, or `library is up to date`, which
+writes nothing). If a request fails (no network, an HTTP 429 with its `Retry-After`, a server error) or the file cannot
+be written, the sync stops with the reason, and the library on screen and on disk stays exactly as it was. A list holds at
+most 2000 entries; what does not fit is counted in the message.
+
+You may edit `library.json` by hand (a JSON document with `version`, `artists`, `playlists` and `podcasts`, each entry
+having an `id` and a `name`; the rest is optional). Entries are listed in file order. The same `id` twice is allowed and is
+shown twice. A file that is not valid, has another `version`, an `id` that is not a bare Spotify id (Base62, no
+`spotify:` prefix), an entry without a `name`, or more than 2000 entries per list is refused at start with a message
+naming the problem: `spotic` exits with code `3` before opening the screen and neither the file nor the backup is
+touched (fix it, or copy `library.json.bak` over it). Control characters in the texts are shown as `?`.
 
 **Search.** The search is not a section: it sits on top of the one that is open (the left panel stays as it was, the
 section's name is not highlighted) and `Esc` closes it, giving the focus back to the left panel.
@@ -502,7 +546,9 @@ pages of its album (more than 300 tracks away) leaves the cursor on `Play all`.
 
 Before the screen opens, `spotic` checks, in this order, and stops with a message and an exit code if
 anything is wrong (the terminal is not touched): the Soloist binary (exit `2` missing, `4` expired, `3`
-unusable; skipped when you pass `--addr`/`--port` or set `SPOTIC_WS_ADDR`/`SPOTIC_WS_PORT`), the Web API
+unusable; skipped when you pass `--addr`/`--port` or set `SPOTIC_WS_ADDR`/`SPOTIC_WS_PORT`), the local library
+`<spotic-dir>/library.json` (`3` when it is damaged, nothing is started or contacted before that; a missing file is an
+empty library), the Web API
 login (`3`, or `2` when the refresh cannot reach Spotify: run `spotic auth-login`), a Soloist to talk to
 and its pairing (`3` with the pairing steps). The Soloist it talks to is the explicit endpoint, or the
 daemon already running in the data directory, or a new child that `spotic` starts and stops when the UI
@@ -526,6 +572,8 @@ path that native Win32 APIs cannot resolve).
 <spotic-dir>/              0700 on POSIX
   soloist[.exe]            installed Soloist build
   soloist.log              output of the last daemon / run (truncated at every start)
+  library.json             your library: followed artists, playlists, podcasts (written by the TUI's `Y` sync, editable)
+  library.json.bak         the previous library.json, kept by every write
   data/                    Soloist state (-D): soloist.pid, ws.addr, ws.port, stored API key, session
   cache/                   Soloist cache (-C)
   tmp/                     download staging area, removed after every download
@@ -671,6 +719,8 @@ cmake --build tmp/build-debug --target test
 # Python integration tests (mock WebSocket Soloist + mock `soloist` executable + mock Web API)
 # -B keeps __pycache__ out of tests/ (caches belong under tmp/)
 python -B -m pytest tests/ -v
+# the same in parallel (pytest-xdist), about 20 seconds instead of 4 minutes
+python -B -m pytest tests/ -q -n 16
 
 # Lint and format (Python tooling only)
 uv run ruff check tests/
@@ -751,6 +801,7 @@ src/
   tui_screen.h/.c     double-buffered cell renderer: Unicode widths, boxes, word wrap, ANSI diff
   tui_soloist.h/.c    worker thread that owns the Soloist WebSocket for the TUI (queue, snapshot, reconnection)
   tui_web.h/.c        the TUI's Web API worker thread (the only one that calls the Web API once the UI is open)
+  library_store.h/.c  the local library (library.json): strict loader, additive merge, atomic save with .bak (never prints)
   tui_views.h/.c      in-memory cache of the lists and the navigation state machine of the four sections
   tui_panels.h/.c     draws the two panels of the current section (tables, status texts, markers)
   tui_search.h/.c     the search: text box editing (UTF-8), the flat list of results, what Enter does on each type
@@ -812,4 +863,8 @@ scripts/
   2 MiB and entity ids are validated as Base62 before they reach a URL. The OAuth callback listener
   binds `127.0.0.1` only (exclusively on Windows, so no other program can share the port), reads at
   most 4 KiB per request, and the `state` is compared in constant time.
+- `library.json` holds no secrets (no tokens or keys), only Spotify metadata. It is read as untrusted input
+  (capped at 4 MiB, JSON nesting at 32, at most 2000 entries per list, ids validated as bare Base62, texts sanitized,
+  the URI rebuilt from the id), a damaged file is never rewritten, and every write is atomic with the previous file kept
+  as `library.json.bak`.
 - No temporary files are created outside `tmp/` (the build and test output) or `<spotic-dir>/tmp`.

@@ -37,17 +37,17 @@ import pytest
 from mock_web_api import INITIAL_ACCESS_TOKEN, INITIAL_REFRESH_TOKEN, QUIRK_REFRESH_REVOKED, MockWebApi
 from spotic_harness import (
     EXE_SUFFIX,
-    ROOT,
     install_mock_soloist,
     kill_pid,
     mock_soloist_env,
     pid_alive,
     run_spotic,
+    scratch_root,
     store_api_key,
     wait_until,
 )
 
-TUI_ROOT = ROOT / "tmp" / "tui"
+TUI_ROOT = scratch_root("tui")
 HOOK = {"SPOTIC_TUI_PREFLIGHT_ONLY": "1"}
 
 
@@ -494,4 +494,123 @@ async def test_preflight_explicit_endpoint_is_validated(sdir: Path, args: tuple[
     code, out, _err = await tui(sdir, *args)
 
     assert code == 1
+    assert "preflight ok" not in out
+
+
+# ------------------------------------------------------------ local library (5.1)
+
+VALID_LIBRARY = {
+    "version": 1,
+    "artists": [{"id": "4tZwfgrHOc3mvqYlEYSvVi", "name": "Daft Punk", "genres": "electro"}],
+    "playlists": [{"id": "37i9dQZF1DXcBWIGoYBM5M", "name": "Hits", "play_only": True}],
+    "podcasts": [{"id": "4rOoJ6Egrf8K2IrywzwOMk", "name": "Pod", "total_episodes": 3}],
+}
+
+
+async def test_preflight_library_absent_is_fine_and_not_created(sdir: Path) -> None:
+    """Spec 10.2: no library.json is a valid empty library; the preflight never creates it."""
+    code, out, err = await tui(sdir)
+
+    assert code == 0, err
+    assert "preflight ok" in out
+    assert not (sdir / "library.json").exists()
+    assert not (sdir / "library.json.bak").exists()
+
+
+async def test_preflight_library_valid_passes_and_is_left_alone(sdir: Path) -> None:
+    text = json.dumps(VALID_LIBRARY)
+    (sdir / "library.json").write_text(text, encoding="utf-8")
+    code, out, err = await tui(sdir)
+
+    assert code == 0, err
+    assert "preflight ok" in out
+    assert (sdir / "library.json").read_text(encoding="utf-8") == text
+    assert not (sdir / "library.json.bak").exists()
+
+
+async def test_preflight_library_duplicates_are_accepted(sdir: Path) -> None:
+    doc = {**VALID_LIBRARY, "artists": VALID_LIBRARY["artists"] * 2}
+    (sdir / "library.json").write_text(json.dumps(doc), encoding="utf-8")
+    code, out, err = await tui(sdir)
+
+    assert code == 0, err
+    assert "preflight ok" in out
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "",
+        '{"version": 1, "artists": [',
+        json.dumps({**VALID_LIBRARY, "version": 2}),
+        json.dumps({**VALID_LIBRARY, "artists": [{"id": "not base62!", "name": "x"}]}),
+        json.dumps({**VALID_LIBRARY, "artists": [{"id": "spotify:artist:4tZwfgrHOc3mvqYlEYSvVi", "name": "x"}]}),
+        json.dumps({**VALID_LIBRARY, "playlists": [{"id": "37i9dQZF1DXcBWIGoYBM5M"}]}),
+        json.dumps({k: v for k, v in VALID_LIBRARY.items() if k != "podcasts"}),
+        "[]",
+    ],
+)
+async def test_preflight_library_corrupt_exits_3_before_anything_starts(sdir: Path, content: str) -> None:
+    """Spec 3.4: a damaged file is reported with its path and the .bak hint, exit 3, nothing is touched or started."""
+    (sdir / "library.json").write_text(content, encoding="utf-8")
+    (sdir / "library.json.bak").write_text("previous", encoding="utf-8")
+    code, out, err = await tui(sdir)
+
+    assert code == 3
+    assert "library.json is corrupted" in err
+    assert "library.json.bak" in err
+    assert "preflight ok" not in out
+    assert (sdir / "library.json").read_text(encoding="utf-8") == content
+    assert (sdir / "library.json.bak").read_text(encoding="utf-8") == "previous"
+    assert runtime_files(sdir) == []
+    assert not (sdir / "data" / "pid.record").exists()  # Soloist never launched
+
+
+async def test_preflight_library_is_checked_before_the_web_login(sdir: Path) -> None:
+    """A damaged library is reported even when the Web API login is also missing (no network is needed to find out)."""
+    (sdir / "data" / "web_auth.json").unlink()
+    (sdir / "library.json").write_text("{", encoding="utf-8")
+    code, _out, err = await tui(sdir)
+
+    assert code == 3
+    assert "library.json is corrupted" in err
+    assert "auth-login" not in err
+
+
+async def test_preflight_library_too_large_exits_3(sdir: Path) -> None:
+    (sdir / "library.json").write_bytes(b" " * (4 * 1024 * 1024 + 16))
+    code, _out, err = await tui(sdir)
+
+    assert code == 3
+    assert "library.json is corrupted" in err
+
+
+async def test_preflight_library_corrupt_with_explicit_endpoint_exits_3(sdir: Path) -> None:
+    (sdir / "library.json").write_text("{", encoding="utf-8")
+    code, out, err = await tui(sdir, "--addr", "127.0.0.1", "--port", "1")
+
+    assert code == 3
+    assert "library.json is corrupted" in err
+    assert "preflight ok" not in out
+
+
+async def test_preflight_library_follows_the_spotic_dir(sdir: Path) -> None:
+    """The library belongs to the spotic directory, not to --data-dir: another data dir does not hide it."""
+    other_data = sdir / "other-data"
+    other_data.mkdir()
+    (sdir / "library.json").write_text("{", encoding="utf-8")
+    code, _out, err = await tui(sdir, "--data-dir", str(other_data))
+
+    assert code == 3
+    assert "library.json is corrupted" in err
+
+
+async def test_tui_without_a_spotic_directory_is_refused_even_with_an_explicit_endpoint(sdir: Path) -> None:
+    """The library lives in the spotic directory: with no HOME, SPOTIC_HOME or --spotic-dir there is nowhere to keep it."""
+    code, out, err = await run_spotic(
+        "--addr", "127.0.0.1", "--port", "1", "--data-dir", str(sdir / "data"), env_extra=HOOK, env_remove=("HOME", "USERPROFILE")
+    )
+
+    assert code == 1
+    assert "cannot determine the spotic directory" in err
     assert "preflight ok" not in out

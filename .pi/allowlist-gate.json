@@ -26,7 +26,10 @@
     "shell:grep -n *",
     "shell:cut *",
     "edit:src/*",
-    "shell:od *"
+    "shell:od *",
+    "shell:for *",
+    "shell:do *",
+    "shell:done *"
   ],
   "deny": []
 }

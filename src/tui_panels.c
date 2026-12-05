@@ -334,6 +334,18 @@ static void tui_draw_status(tui_screen_t *scr, const tui_rect_t *area, const tui
 
             (void)tui_screen_put_text(scr, area->x, area->y + row, area->w, "Press Enter to retry", k_dim, true);
         }
+    } else if (ds->kind == TUI_WEB_ARTISTS || ds->kind == TUI_WEB_PLAYLISTS || ds->kind == TUI_WEB_SHOWS) {
+        /* A root list is the local library: empty means it was never synced (or the user emptied it). */
+        static const char *const k_lines[2] = {"No items in local library.", "Press Y to sync from Spotify."};
+        unsigned y = area->y;
+        unsigned j;
+
+        for (i = 0U; i < 2U; ++i) { /* each sentence wraps on its own: the left panel can be 23 columns wide */
+            n = tui_word_wrap(k_lines[i], area->w, 2U, &lines[0][0], TUI_PANELS_WRAP_CAP);
+            for (j = 0U; j < n && y < area->y + area->h; ++j, ++y) {
+                (void)tui_screen_put_text(scr, area->x, y, area->w, lines[j], k_dim, true);
+            }
+        }
     } else {
         (void)tui_screen_put_text(scr, area->x, area->y, area->w, "Nothing here.", k_dim, true);
     }
@@ -462,7 +474,7 @@ static void tui_draw_row(const tui_app_t *app, tui_screen_t *scr, const tui_rect
 static void tui_draw_restricted_notice(tui_screen_t *scr, const tui_rect_t *area)
 {
     static const char *const k_lines[2] = {
-        "Track list not available for other users' playlists (Spotify Development Mode).",
+        "Track list not available for this playlist (Spotify API restriction).",
         "Select \"Play all\" and press Enter to play it anyway.",
     };
     char wrapped[3][TUI_PANELS_WRAP_CAP];
@@ -522,7 +534,7 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
     }
     area.y = y;
     area.h = end - y;
-    if (desc.kind == TUI_WEB_PLAYLIST_ITEMS && (nav->open_restricted || (ds != NULL && ds->restricted_403))) {
+    if (desc.kind == TUI_WEB_PLAYLIST_ITEMS && (nav->open_restricted || (ds != NULL && ds->play_only))) {
         tui_draw_restricted_notice(scr, &area);
         return;
     }
