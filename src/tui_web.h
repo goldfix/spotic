@@ -46,6 +46,9 @@ typedef enum {
     TUI_WEB_SHOW_EPISODES, /**< Episodes of show `id`. */
     TUI_WEB_SEARCH,        /**< Search for `query` (all six types, `offset`); never cached, see tui_search.h. */
     TUI_WEB_EPISODE_SHOW,  /**< The show of episode `id` (a search result does not say). */
+    TUI_WEB_GET_ARTIST,    /**< One artist `id` (the Add dialog asking for its name). */
+    TUI_WEB_GET_PLAYLIST,  /**< One playlist `id`. */
+    TUI_WEB_GET_SHOW,      /**< One show `id`. */
     TUI_WEB_KIND_COUNT
 } tui_web_kind_t;
 
@@ -83,6 +86,9 @@ typedef struct {
         spotify_episode_page_t episodes;
         spotify_search_result_t search;
         spotify_episode_show_t episode_show;
+        spotify_artist_t artist;     /**< TUI_WEB_GET_ARTIST (no heap: nothing to free). */
+        spotify_playlist_t playlist; /**< TUI_WEB_GET_PLAYLIST. */
+        spotify_show_t show;         /**< TUI_WEB_GET_SHOW. */
     } page;
 } tui_web_result_t;
 

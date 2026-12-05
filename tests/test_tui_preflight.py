@@ -528,8 +528,23 @@ async def test_preflight_library_valid_passes_and_is_left_alone(sdir: Path) -> N
     assert not (sdir / "library.json.bak").exists()
 
 
-async def test_preflight_library_duplicates_are_accepted(sdir: Path) -> None:
-    doc = {**VALID_LIBRARY, "artists": VALID_LIBRARY["artists"] * 2}
+@pytest.mark.parametrize("key", ["artists", "playlists", "podcasts"])
+async def test_preflight_library_repeated_id_is_corrupt_and_named(sdir: Path, key: str) -> None:
+    """5.2: an id listed twice is an error the user fixes by hand; the message says where, the file is untouched."""
+    doc = {**VALID_LIBRARY, key: VALID_LIBRARY[key] * 2}
+    text = json.dumps(doc)
+    (sdir / "library.json").write_text(text, encoding="utf-8")
+    code, out, err = await tui(sdir)
+
+    assert code == 3
+    assert f"{key}[1]: duplicate id" in err
+    assert "preflight ok" not in out
+    assert (sdir / "library.json").read_text(encoding="utf-8") == text
+    assert not (sdir / "library.json.bak").exists()
+
+
+async def test_preflight_library_same_id_in_two_lists_is_fine(sdir: Path) -> None:
+    doc = {**VALID_LIBRARY, "playlists": [{"id": VALID_LIBRARY["artists"][0]["id"], "name": "Same text"}]}
     (sdir / "library.json").write_text(json.dumps(doc), encoding="utf-8")
     code, out, err = await tui(sdir)
 

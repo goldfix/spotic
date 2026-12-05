@@ -84,4 +84,28 @@ int spotic_extract_entity_id(const char *input, const char *expected_type, char 
  */
 int spotic_build_station_uri(const char *seed_type, const char *input, char *out_uri, size_t out_cap);
 
+/** Longest Web URL accepted by spotic_parse_web_url() (long enough for the query string Spotify appends). */
+#define SPOTIC_MAX_WEB_URL_LEN 1024U
+
+/**
+ * @brief Parses a Spotify Web URL of an artist, playlist or show and extracts its Base62 id.
+ *
+ * Accepted form (exact): `https://open.spotify.com/[intl-<loc>/]<type>/<id>[/][?query][#fragment]`.
+ * The scheme and the host are exactly lower-case `https://open.spotify.com/` (no port, no userinfo, no
+ * look-alike host); `<loc>` is 2 to 16 ASCII letters, digits, '-' or '_'; `<type>` is `artist`, `playlist`
+ * or `show`; `<id>` is 1 to SPOTIC_MAX_URI_ID_LEN Base62 characters followed by the end, one optional '/',
+ * '?' or '#'. Nothing after the id except a query or a fragment (no extra path segment). Control bytes,
+ * spaces and anything longer than SPOTIC_MAX_WEB_URL_LEN are refused; `spotify:` URIs, `http://` and short
+ * links are not Web URLs. The caller trims the user's spaces first. Pure: no heap, no I/O.
+ *
+ * The type is returned (not checked against an expectation) so a caller can say "this is a playlist URL".
+ *
+ * @param url Untrusted null-terminated input (may be NULL).
+ * @param out_type Receives "artist", "playlist" or "show" (a string literal; may be NULL).
+ * @param out_id Receives the id, null-terminated; untouched on failure.
+ * @param out_cap Capacity of `out_id` (SPOTIC_MAX_URI_ID_LEN + 1 always suffices).
+ * @return 0 on success, -1 on any invalid argument or input.
+ */
+int spotic_parse_web_url(const char *url, const char **out_type, char *out_id, size_t out_cap);
+
 #endif /* SPOTIC_URI_PARSER_H */

@@ -29,7 +29,13 @@
     "shell:od *",
     "shell:for *",
     "shell:do *",
-    "shell:done *"
+    "shell:done *",
+    "shell:export PATH=\"$PWD/.venv/Scripts:$PATH\"",
+    "shell:rm tmp/*",
+    "shell:file *",
+    "shell:cd /c/progetti/c/spotic*",
+    "shell:./tmp/*",
+    "shell:date *"
   ],
   "deny": []
 }

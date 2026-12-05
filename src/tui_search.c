@@ -4,6 +4,7 @@
 
 #include "tui_search.h"
 
+#include "tui_modal.h"
 #include "tui_render.h"
 
 #include <stdio.h>
@@ -65,108 +66,9 @@ void tui_search_close(tui_search_t *s)
 
 /* ------------------------------------------------------------------ editing */
 
-size_t tui_search_char_len(const char *text, size_t pos)
-{
-    const unsigned char lead = (unsigned char)text[pos];
-    size_t n = 1U;
-    size_t i;
-
-    if (lead >= 0xF0U) {
-        n = 4U;
-    } else if (lead >= 0xE0U) {
-        n = 3U;
-    } else if (lead >= 0xC0U) {
-        n = 2U;
-    }
-    for (i = 0U; i < n; ++i) { /* the lead byte decides, the terminator stops: never past the end */
-        if (text[pos + i] == '\0') {
-            return i;
-        }
-    }
-    return n;
-}
-
-/** Start of the character that ends at `pos` (0 when there is none). */
-static size_t tui_prev_boundary(const char *text, size_t pos)
-{
-    if (pos == 0U) {
-        return 0U;
-    }
-    do {
-        --pos;
-    } while (pos > 0U && ((unsigned char)text[pos] & 0xC0U) == 0x80U);
-    return pos;
-}
-
-static bool tui_search_insert(tui_search_t *s, const char *bytes, size_t n)
-{
-    const size_t len = strlen(s->text);
-
-    if (n == 0U || n > 4U || len + n > SPOTIFY_SEARCH_QUERY_MAX) {
-        return false; /* never a half character, never past the limit */
-    }
-    memmove(s->text + s->cursor + n, s->text + s->cursor, len - s->cursor + 1U);
-    memcpy(s->text + s->cursor, bytes, n);
-    s->cursor += n;
-    return true;
-}
-
 bool tui_search_edit(tui_search_t *s, const tui_input_event_t *ev)
 {
-    const size_t len = strlen(s->text);
-    size_t n;
-
-    if (s->cursor > len) {
-        s->cursor = len;
-    }
-    switch (ev->kind) {
-    case TUI_KEY_CHAR:
-        if (ev->utf8_len == 0U || (unsigned char)ev->utf8[0] < 0x20U) {
-            return false;
-        }
-        return tui_search_insert(s, ev->utf8, ev->utf8_len);
-    case TUI_KEY_SPACE:
-        return tui_search_insert(s, " ", 1U);
-    case TUI_KEY_BACKSPACE: {
-        const size_t prev = tui_prev_boundary(s->text, s->cursor);
-
-        if (s->cursor == 0U) {
-            return false;
-        }
-        memmove(s->text + prev, s->text + s->cursor, len - s->cursor + 1U);
-        s->cursor = prev;
-        return true;
-    }
-    case TUI_KEY_DELETE:
-        if (s->cursor >= len) {
-            return false;
-        }
-        n = tui_search_char_len(s->text, s->cursor);
-        memmove(s->text + s->cursor, s->text + s->cursor + n, len - s->cursor - n + 1U);
-        return true;
-    case TUI_KEY_LEFT:
-        if (s->cursor == 0U) {
-            return false;
-        }
-        s->cursor = tui_prev_boundary(s->text, s->cursor);
-        return true;
-    case TUI_KEY_RIGHT:
-        if (s->cursor >= len) {
-            return false;
-        }
-        s->cursor += tui_search_char_len(s->text, s->cursor);
-        return true;
-    case TUI_KEY_HOME:
-        n = s->cursor;
-        s->cursor = 0U;
-        return n != 0U;
-    case TUI_KEY_END:
-        n = s->cursor;
-        s->cursor = len;
-        return n != len;
-    default:
-        return false;
-    }
+    return tui_text_edit(s->text, SPOTIFY_SEARCH_QUERY_MAX, &s->cursor, ev);
 }
 
 /* ------------------------------------------------------------------ results */
@@ -564,6 +466,32 @@ static void tui_search_play(tui_search_action_t *act, const char *type, const ch
 {
     act->kind = TUI_SA_PLAY;
     (void)snprintf(act->uri, sizeof(act->uri), "spotify:%s:%s", type, id);
+}
+
+tui_sel_t tui_search_selected(const tui_search_t *s, tui_sr_type_t *out_type, const void **out_item)
+{
+    size_t rows;
+    size_t sel;
+    size_t before = 0U;
+    unsigned t;
+
+    if (s->mode != TUI_SEARCH_RESULTS || s->state != TUI_SEARCH_READY) {
+        return TUI_SEL_NONE;
+    }
+    rows = tui_search_rows(s);
+    if (rows == 0U) {
+        return TUI_SEL_NONE;
+    }
+    sel = (s->selected < rows) ? s->selected : rows - 1U;
+    for (t = 0U; t < TUI_SEARCH_TYPES; ++t) {
+        if (sel < before + s->count[t]) {
+            *out_type = (tui_sr_type_t)t;
+            *out_item = tui_search_item(s, (tui_sr_type_t)t, sel - before);
+            return TUI_SEL_ITEM;
+        }
+        before += s->count[t];
+    }
+    return TUI_SEL_MORE;
 }
 
 tui_search_action_t tui_search_enter(const tui_search_t *s)

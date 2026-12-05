@@ -143,17 +143,43 @@ prima di lanciare la skill `release-packager`.
   un file illeggibile, piu' grande di 4 MiB, non JSON, con `version` diversa da 1, con un `id` che non e' Base62 "nudo" (un URI
   `spotify:...` no), un elemento senza `name`, piu' di 2000 elementi per lista o campi opzionali del tipo sbagliato esce con codice `3`
   e il messaggio `spotic: <file> is corrupted (<motivo>). Fix it or restore <file>.bak before starting.` prima di toccare il
-  terminale, senza avviare Soloist ne' modificare file. Un `id` ripetuto e' ammesso: compare due volte.
-- `library_store.{h,c}`: codec puro (`library_store_from_json/to_json`), `load`/`save`, fusione additiva (`merge_*`), `upsert_*` e
-  `remove_*` per l'Iterazione 5.2. Ogni voce ha un `uid` interno (solo in memoria, mai scritto, mai riusato) che distingue due
-  copie dello stesso `id`: le rimozioni si fanno per `uid`.
+  terminale, senza avviare Soloist ne' modificare file. Un `id` ripetuto nella stessa lista e' un file corrotto (messaggio
+  `<lista>[<posizione>]: duplicate id <id>`): va pulito a mano.
+- `library_store.{h,c}`: codec puro (`library_store_from_json/to_json`), `load`/`save`, fusione additiva (`merge_*`), `add_*` e
+  `remove_*` (per `id`, unico in ogni lista) per l'Iterazione 5.2.
 - Una playlist i cui elementi rispondono HTTP `404` (tipico delle playlist di Spotify) e' trattata come `403`: avviso "Track list
   not available for this playlist (Spotify API restriction)." e `Play all` funziona (`restricted_403` diventa `play_only`).
 - Tasto `Y` nell'Help e nel piede di pagina (`(Y)Sync`); il piede largo accorcia `(S)hf` e `Rpt(T)`, quello medio non ha piu' `(↑/↓)Nav`.
 - `spotic` (TUI) richiede sempre una cartella spotic (`--spotic-dir`, `SPOTIC_HOME` o home): anche con `--addr`/`--port` e'
   li' che vive `library.json`.
 
+### Aggiunto (Iterazione 5.2: modificare la libreria locale)
+- `D` (Artists, Playlists, Podcasts) apre il dialogo "Add ..." con i campi `URL:` e `Name:`. L'URL e' solo un link web Spotify
+  (`https://open.spotify.com/[intl-xx/]artist|playlist|show/<id>[/][?query][#frammento]`, `spotic_parse_web_url()`): niente URI
+  `spotify:`, `http://`, link brevi `spotify.link`; un link di un altro tipo dice in quale sezione va (`That is a playlist URL.
+  Switch to Playlists to add it.`). Con il nome vuoto lo chiede a Spotify (`GET /v1/artists|playlists|shows/{id}`, nuovi tipi di
+  richiesta `TUI_WEB_GET_*`); se Spotify non lo dice (403/404, tipico delle playlist editoriali) il dialogo chiede il nome e la
+  playlist e' salvata play-only. Con il nome digitato non parte nessuna richiesta. Mentre il dialogo e' aperto ogni tasto e' testo
+  (solo `Ctrl+C` esce); durante la richiesta agisce solo `Esc`, e una risposta tardiva viene scartata.
+- Con i risultati della ricerca a schermo `D` salva subito l'artista, la playlist (sempre come leggibile: la ricerca non sa dire
+  se lo e') o il podcast selezionato, senza dialogo ne' richieste; la ricerca resta aperta. Tracce, album ed episodi: avviso.
+- `X` (livello 1, o livello 2 col pannello sinistro attivo) chiede conferma e toglie la voce sotto il cursore dalla libreria locale;
+  `Y`/`Invio` confermano, `N`/`Esc` annullano. Tutte le liste e i cursori seguono la rimozione (compresi Radio, l'ordine A-Z,
+  l'entita' aperta al livello 2: se e' proprio quella si torna al livello 1).
+- Ogni scrittura passa da una copia: si salva `library.json` (con `.bak`) e solo dopo cambia lo schermo. Un `id` gia' presente non
+  cambia nulla (nemmeno il nome) e non scrive: un messaggio lo dice.
+- `tui_modal.{h,c}`: l'editor di testo UTF-8 a una riga (condiviso con la casella di ricerca; corretto lo scorrimento con un
+  carattere largo sul bordo destro) e gli stati del dialogo; Help con `D` e `X`.
+- `LIBRARY_ADD_*`, `library_store_add_*` e `library_store_remove_*` per `id`.
+
 ### Modificato
+- Playlists e Podcasts sono mostrati in ordine alfabetico (maiuscole ASCII ignorate, lettere accentate dopo la `z`, parita' nell'ordine
+  del file): `library_store_sort_names()` ordina la libreria in memoria una sola volta, dopo il caricamento del preflight. Una voce
+  aggiunta con `D` compare in fondo e una tolta con `X` sparisce: la lista si rimette in ordine al riavvio, e il file viene
+  scritto in quell'ordine al primo salvataggio. Gli artisti non cambiano (ordine del file, o A-Z con `A`). Il confronto dei nomi,
+  `library_name_cmp()`, e' ora unico e condiviso con l'ordine A-Z degli artisti.
+- Un `id` ripetuto nella stessa lista di `library.json` non e' piu' ammesso (file corrotto, uscita 3, da correggere a mano): non
+  esiste piu' l'`uid`. L'aggiunta di nuove voci si fa dal programma.
 - `spotic` senza argomenti non stampa piu' "missing command": avvia la TUI (senza terminale esce con codice 1 e
   `interactive terminal required for TUI`). `--addr`/`--port` sono ammessi anche con la TUI.
 - Il messaggio di `play` per un URI non valido elenca anche `artist` e le forme radio.

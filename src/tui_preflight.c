@@ -37,6 +37,8 @@ static int tui_preflight_library(const tui_preflight_config_t *cfg, library_stor
     err[0] = '\0';
     status = library_store_load(cfg->spotic_dir, library, NULL, err, sizeof(err));
     if (status == SPOTIFY_OK) {
+        /* Alphabetical once, at the start: what is added or removed later stays where it lands until the next start. */
+        (void)library_store_sort_names(library);
         return SPOTIC_EXIT_OK;
     }
     if (status == SPOTIFY_ERR_USAGE) {

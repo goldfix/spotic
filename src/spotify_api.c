@@ -759,6 +759,48 @@ cleanup:
     return status;
 }
 
+/** One entity object read with the item reader of its list. `*out` is zeroed first and again on failure. */
+static spotify_status_t spotify_parse_entity_json(const char *json, size_t len, void *out, size_t elem,
+                                                  bool (*reader)(const cJSON *, void *), const char *what, char *err,
+                                                  size_t err_cap)
+{
+    cJSON *root;
+    char msg[96];
+    spotify_status_t status = SPOTIFY_OK;
+
+    if (out == NULL) {
+        return SPOTIFY_ERR_USAGE;
+    }
+    memset(out, 0, elem);
+    root = spotify_json_parse(json, len);
+    if (root == NULL || !reader(root, out)) {
+        (void)snprintf(msg, sizeof(msg), "Spotify returned a %s without a usable id", what);
+        spotify_set_error(err, err_cap, msg);
+        memset(out, 0, elem);
+        status = SPOTIFY_ERR_PROTOCOL;
+    }
+    cJSON_Delete(root);
+    return status;
+}
+
+spotify_status_t spotify_parse_artist_json(const char *json, size_t len, spotify_artist_t *out, char *err,
+                                           size_t err_cap)
+{
+    return spotify_parse_entity_json(json, len, out, sizeof(*out), spotify_item_artist, "artist", err, err_cap);
+}
+
+spotify_status_t spotify_parse_playlist_json(const char *json, size_t len, spotify_playlist_t *out, char *err,
+                                             size_t err_cap)
+{
+    return spotify_parse_entity_json(json, len, out, sizeof(*out), spotify_item_playlist, "playlist", err, err_cap);
+}
+
+spotify_status_t spotify_parse_show_json(const char *json, size_t len, spotify_show_t *out, char *err,
+                                         size_t err_cap)
+{
+    return spotify_parse_entity_json(json, len, out, sizeof(*out), spotify_item_show, "show", err, err_cap);
+}
+
 bool spotify_parse_api_error(const char *json, size_t len, char *err_buf, size_t err_cap)
 {
     cJSON *root;
@@ -1228,4 +1270,55 @@ spotify_status_t spotify_api_get_episode_show(const spotify_config_t *cfg, spoti
         http_response_free(&resp);
     }
     return status;
+}
+
+/** One `GET /v1/<collection>/{id}`: the id is validated as Base62 of `type` before it reaches the path. */
+static spotify_status_t spotify_api_get_entity(const spotify_config_t *cfg, spotify_credentials_t *creds,
+                                               const char *input, const char *type, const char *collection,
+                                               void *out, size_t elem, bool (*reader)(const cJSON *, void *),
+                                               char *err, size_t err_cap)
+{
+    http_response_t resp;
+    char path[96];
+    char id[SPOTIFY_ID_CAP];
+    spotify_status_t status;
+
+    if (cfg == NULL || creds == NULL || out == NULL) {
+        spotify_set_error(err, err_cap, "invalid arguments");
+        return SPOTIFY_ERR_USAGE;
+    }
+    memset(out, 0, elem);
+    status = spotify_api_entity(input, type, id, err, err_cap);
+    if (status != SPOTIFY_OK) {
+        return status;
+    }
+    (void)snprintf(path, sizeof(path), "/v1/%s/%s", collection, id);
+    memset(&resp, 0, sizeof(resp));
+    status = spotify_api_get(cfg, creds, path, &resp, NULL, err, err_cap);
+    if (status == SPOTIFY_OK) {
+        status = spotify_parse_entity_json(resp.body, resp.body_len, out, elem, reader, type, err, err_cap);
+        http_response_free(&resp);
+    }
+    return status;
+}
+
+spotify_status_t spotify_api_get_artist(const spotify_config_t *cfg, spotify_credentials_t *creds,
+                                        const char *artist, spotify_artist_t *out, char *err, size_t err_cap)
+{
+    return spotify_api_get_entity(cfg, creds, artist, "artist", "artists", out, sizeof(*out), spotify_item_artist,
+                                  err, err_cap);
+}
+
+spotify_status_t spotify_api_get_playlist(const spotify_config_t *cfg, spotify_credentials_t *creds,
+                                          const char *playlist, spotify_playlist_t *out, char *err, size_t err_cap)
+{
+    return spotify_api_get_entity(cfg, creds, playlist, "playlist", "playlists", out, sizeof(*out),
+                                  spotify_item_playlist, err, err_cap);
+}
+
+spotify_status_t spotify_api_get_show(const spotify_config_t *cfg, spotify_credentials_t *creds, const char *show,
+                                      spotify_show_t *out, char *err, size_t err_cap)
+{
+    return spotify_api_get_entity(cfg, creds, show, "show", "shows", out, sizeof(*out), spotify_item_show, err,
+                                  err_cap);
 }

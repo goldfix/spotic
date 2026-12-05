@@ -56,6 +56,8 @@ static const char *const k_help_lines[] = {
     "  T         Repeat: off > context > track > off",
     "",
     "Library",
+    "  D         Add by web URL (or save from search)",
+    "  X         Remove item from local library",
     "  Y         Sync artists, playlists & podcasts",
     "",
     "System",
@@ -375,16 +377,16 @@ static void tui_sync_apply(tui_app_t *app, const tui_web_result_t *res)
         return;
     }
     for (i = 0U; info->count > 0U && items != NULL && i < info->count; ++i) {
-        int rc = 0;
+        library_add_t rc = LIBRARY_ADD_NEW;
 
         if (s->phase == TUI_SYNC_ARTISTS) {
-            rc = library_store_upsert_artist(&s->staged, &((const spotify_artist_t *)items)[i], NULL);
+            rc = library_store_add_artist(&s->staged, &((const spotify_artist_t *)items)[i]);
         } else if (s->phase == TUI_SYNC_PLAYLISTS) {
-            rc = library_store_upsert_playlist(&s->staged, &((const spotify_playlist_t *)items)[i], NULL);
+            rc = library_store_add_playlist(&s->staged, &((const spotify_playlist_t *)items)[i]);
         } else {
-            rc = library_store_upsert_podcast(&s->staged, &((const spotify_show_t *)items)[i], NULL);
+            rc = library_store_add_podcast(&s->staged, &((const spotify_show_t *)items)[i]);
         }
-        if (rc != 0 && tui_sync_loaded(s) < LIBRARY_MAX_ITEMS) {
+        if (rc == LIBRARY_ADD_FAILED && tui_sync_loaded(s) < LIBRARY_MAX_ITEMS) {
             tui_sync_abort(app, "Out of memory.");
             return;
         }
@@ -435,8 +437,290 @@ static void tui_app_open_target(tui_app_t *app, const tui_open_target_t *target)
     app->dirty = true;
 }
 
+/* ------------------------------------------------------- editing the library */
+
+static const char *tui_library_section_name(tui_section_t section)
+{
+    return (section == TUI_SECTION_ARTISTS) ? "Artists" : (section == TUI_SECTION_PLAYLISTS) ? "Playlists" : "Podcasts";
+}
+
+/** The name of a spotify_artist_t / spotify_playlist_t / spotify_show_t, whichever `section` lists. */
+static const char *tui_library_item_name(tui_section_t section, const void *item)
+{
+    if (section == TUI_SECTION_ARTISTS) {
+        return ((const spotify_artist_t *)item)->name;
+    }
+    return (section == TUI_SECTION_PLAYLISTS) ? ((const spotify_playlist_t *)item)->name
+                                              : ((const spotify_show_t *)item)->name;
+}
+
+/**
+ * Adds `item` to the library of `section`: into a copy, saved first, and only then swapped in (a failure changes
+ * nothing, in memory or on disk). An id that is already listed changes nothing and writes nothing.
+ * @return LIBRARY_ADD_NEW, LIBRARY_ADD_PRESENT, or LIBRARY_ADD_FAILED with the reason in `err`.
+ */
+static library_add_t tui_library_add(tui_app_t *app, tui_section_t section, const void *item, char *err, size_t err_cap)
+{
+    library_store_t copy;
+    library_add_t added;
+    char why[SPOTIFY_ERR_CAP];
+
+    err[0] = '\0';
+    if (!library_store_clone(&copy, &app->library)) {
+        (void)snprintf(err, err_cap, "Out of memory.");
+        return LIBRARY_ADD_FAILED;
+    }
+    if (section == TUI_SECTION_ARTISTS) {
+        added = library_store_add_artist(&copy, (const spotify_artist_t *)item);
+    } else if (section == TUI_SECTION_PLAYLISTS) {
+        added = library_store_add_playlist(&copy, (const spotify_playlist_t *)item);
+    } else {
+        added = library_store_add_podcast(&copy, (const spotify_show_t *)item);
+    }
+    if (added == LIBRARY_ADD_FAILED) {
+        (void)snprintf(err, err_cap, "Local library limit (%u) reached.", (unsigned)LIBRARY_MAX_ITEMS);
+    } else if (added == LIBRARY_ADD_NEW && app->spotic_dir[0] != '\0') {
+        why[0] = '\0';
+        if (library_store_save(app->spotic_dir, &copy, why, sizeof(why)) != SPOTIFY_OK) {
+            (void)snprintf(err, err_cap, "Library not saved: %s", why);
+            added = LIBRARY_ADD_FAILED;
+        }
+    }
+    if (added == LIBRARY_ADD_NEW) {
+        library_store_free(&app->library);
+        app->library = copy;
+        tui_views_load_library(&app->views, &app->library, app->now_ms);
+    } else {
+        library_store_free(&copy);
+    }
+    app->dirty = true;
+    return added;
+}
+
+/** The toast that tells what tui_library_add() did (nothing for a failure: the caller shows `err`). */
+static void tui_library_add_toast(tui_app_t *app, tui_section_t section, const char *name, library_add_t result)
+{
+    char text[TUI_SOLOIST_ERROR_CAP];
+
+    if (result == LIBRARY_ADD_NEW) {
+        (void)snprintf(text, sizeof(text), "Added \"%s\" to %s", name, tui_library_section_name(section));
+    } else {
+        (void)snprintf(text, sizeof(text), "\"%s\" is already in %s.", name, tui_library_section_name(section));
+    }
+    tui_app_set_toast(app, text, app->now_ms);
+}
+
+/** Fills the entity of `section` that a typed id and name describe (nothing else is known of it). */
+static void tui_library_manual_item(tui_section_t section, const char *id, const char *name, bool play_only,
+                                    void *out, size_t cap)
+{
+    memset(out, 0, cap);
+    if (section == TUI_SECTION_ARTISTS) {
+        spotify_artist_t *a = (spotify_artist_t *)out;
+
+        (void)snprintf(a->id, sizeof(a->id), "%s", id);
+        (void)snprintf(a->uri, sizeof(a->uri), "spotify:artist:%s", id);
+        spotify_sanitize_copy(a->name, sizeof(a->name), name);
+    } else if (section == TUI_SECTION_PLAYLISTS) {
+        spotify_playlist_t *p = (spotify_playlist_t *)out;
+
+        (void)snprintf(p->id, sizeof(p->id), "%s", id);
+        (void)snprintf(p->uri, sizeof(p->uri), "spotify:playlist:%s", id);
+        spotify_sanitize_copy(p->name, sizeof(p->name), name);
+        p->items_restricted = play_only;
+    } else {
+        spotify_show_t *s = (spotify_show_t *)out;
+
+        (void)snprintf(s->id, sizeof(s->id), "%s", id);
+        (void)snprintf(s->uri, sizeof(s->uri), "spotify:show:%s", id);
+        spotify_sanitize_copy(s->name, sizeof(s->name), name);
+    }
+}
+
+typedef union {
+    spotify_artist_t a;
+    spotify_playlist_t p;
+    spotify_show_t s;
+} tui_library_entity_t;
+
+/** What the Add dialog does once it has an entity to save: the toast, the cursor, or the reason it stays open. */
+static void tui_add_finish(tui_app_t *app, const void *item, const char *id, library_add_t result, const char *err)
+{
+    const tui_section_t section = app->modal.add.section;
+    char name[SPOTIFY_NAME_CAP];
+
+    if (result == LIBRARY_ADD_FAILED) {
+        tui_modal_add_failed(&app->modal.add, err);
+        app->dirty = true;
+        return;
+    }
+    (void)snprintf(name, sizeof(name), "%s", tui_library_item_name(section, item));
+    tui_modal_close(&app->modal);
+    if (app->section == section) {
+        (void)tui_views_select_root_id(&app->views, section, id);
+    }
+    tui_library_add_toast(app, section, name, result);
+}
+
+/** Enter in the Add dialog: validate, then save at once (a name was typed) or ask Spotify for the entity. */
+static void tui_add_submit(tui_app_t *app)
+{
+    tui_add_modal_t *a = &app->modal.add;
+    tui_library_entity_t entity;
+    tui_web_request_t req;
+    char id[SPOTIFY_ID_CAP];
+    char name[SPOTIFY_NAME_CAP];
+    char err[TUI_WEB_ERROR_CAP];
+    tui_add_step_t step;
+
+    app->dirty = true;
+    step = tui_modal_add_submit(a, id, sizeof(id), name, sizeof(name));
+    if (step == TUI_ADD_STEP_SAVE) {
+        library_add_t result;
+
+        tui_library_manual_item(a->section, id, name, a->force_play_only, &entity, sizeof(entity));
+        result = tui_library_add(app, a->section, &entity, err, sizeof(err));
+        tui_add_finish(app, &entity, id, result, err);
+    } else if (step == TUI_ADD_STEP_LOOKUP) {
+        memset(&req, 0, sizeof(req));
+        req.request_id = tui_views_new_request_id(&app->views);
+        req.kind = (a->section == TUI_SECTION_ARTISTS)     ? TUI_WEB_GET_ARTIST
+                   : (a->section == TUI_SECTION_PLAYLISTS) ? TUI_WEB_GET_PLAYLIST
+                                                           : TUI_WEB_GET_SHOW;
+        (void)snprintf(req.id, sizeof(req.id), "%s", id);
+        if (tui_views_push_request(&app->views, &req)) {
+            tui_modal_add_lookup_sent(a, req.request_id);
+        } else {
+            tui_modal_add_failed(a, "Too many pending requests. Try again.");
+        }
+    }
+}
+
+/** The answer to the lookup of the Add dialog. Anything that is not the awaited answer is dropped. */
+static bool tui_add_apply_result(tui_app_t *app, const tui_web_result_t *res)
+{
+    tui_add_modal_t *a = &app->modal.add;
+    library_add_t result;
+    const void *item = NULL;
+    char err[TUI_WEB_ERROR_CAP];
+
+    if (app->modal.kind != TUI_MODAL_ADD || !a->lookup_inflight || res->request_id != a->inflight_id) {
+        return false; /* closed, edited or replaced since: nobody waits for it */
+    }
+    app->dirty = true;
+    if (res->status != SPOTIFY_OK) {
+        if (res->http_status == 403L || res->http_status == 404L) {
+            tui_modal_add_hidden(a, res->id, res->http_status);
+        } else {
+            tui_modal_add_failed(a, (res->error[0] != '\0') ? res->error : "The request failed.");
+        }
+        return true;
+    }
+    if (res->kind == TUI_WEB_GET_ARTIST && a->section == TUI_SECTION_ARTISTS) {
+        item = &res->page.artist;
+    } else if (res->kind == TUI_WEB_GET_PLAYLIST && a->section == TUI_SECTION_PLAYLISTS) {
+        item = &res->page.playlist;
+    } else if (res->kind == TUI_WEB_GET_SHOW && a->section == TUI_SECTION_PODCASTS) {
+        item = &res->page.show;
+    }
+    if (item == NULL) {
+        tui_modal_add_failed(a, "Unexpected answer from Spotify.");
+        return true;
+    }
+    result = tui_library_add(app, a->section, item, err, sizeof(err));
+    tui_add_finish(app, item, res->id, result, err);
+    return true;
+}
+
+/** D with search results on screen: saves the selected artist, playlist or podcast; the results stay open. */
+static void tui_app_quick_add(tui_app_t *app)
+{
+    tui_sr_type_t type = TUI_SR_TRACKS;
+    const void *item = NULL;
+    tui_library_entity_t copy;
+    tui_section_t section;
+    library_add_t result;
+    char err[TUI_WEB_ERROR_CAP];
+    const tui_sel_t sel = tui_search_selected(&app->search, &type, &item);
+
+    if (sel == TUI_SEL_NONE) {
+        return;
+    }
+    if (sel == TUI_SEL_MORE || (type != TUI_SR_ARTISTS && type != TUI_SR_PLAYLISTS && type != TUI_SR_SHOWS)) {
+        tui_app_set_toast(app, "Only artists, playlists and podcasts can be added to the library.", app->now_ms);
+        return;
+    }
+    section = (type == TUI_SR_ARTISTS) ? TUI_SECTION_ARTISTS : (type == TUI_SR_PLAYLISTS) ? TUI_SECTION_PLAYLISTS
+                                                                                          : TUI_SECTION_PODCASTS;
+    memset(&copy, 0, sizeof(copy));
+    if (section == TUI_SECTION_ARTISTS) {
+        copy.a = *(const spotify_artist_t *)item;
+    } else if (section == TUI_SECTION_PLAYLISTS) {
+        copy.p = *(const spotify_playlist_t *)item;
+        copy.p.items_restricted = false; /* a search never says: opening the playlist finds out (403/404) */
+    } else {
+        copy.s = *(const spotify_show_t *)item;
+    }
+    result = tui_library_add(app, section, &copy, err, sizeof(err));
+    if (result == LIBRARY_ADD_FAILED) {
+        tui_app_set_toast(app, err, app->now_ms);
+    } else {
+        tui_library_add_toast(app, section, tui_library_item_name(section, &copy), result);
+    }
+}
+
+/** Y or Enter in the Delete dialog: remove from a copy, save, swap, then take the entry off the screen. */
+static void tui_delete_confirm(tui_app_t *app)
+{
+    const tui_delete_modal_t del = app->modal.del;
+    library_store_t copy;
+    char why[SPOTIFY_ERR_CAP];
+    char text[TUI_SOLOIST_ERROR_CAP];
+    size_t index = 0U;
+    bool removed;
+
+    tui_modal_close(&app->modal);
+    app->dirty = true;
+    if (!library_store_clone(&copy, &app->library)) {
+        tui_app_set_toast(app, "Out of memory.", app->now_ms);
+        return;
+    }
+    if (del.section == TUI_SECTION_ARTISTS) {
+        removed = library_store_remove_artist(&copy, del.id);
+    } else if (del.section == TUI_SECTION_PLAYLISTS) {
+        removed = library_store_remove_playlist(&copy, del.id);
+    } else {
+        removed = library_store_remove_podcast(&copy, del.id);
+    }
+    if (!removed) {
+        library_store_free(&copy);
+        tui_app_set_toast(app, "That entry is not in the local library any more.", app->now_ms);
+        return;
+    }
+    if (app->spotic_dir[0] != '\0') {
+        why[0] = '\0';
+        if (library_store_save(app->spotic_dir, &copy, why, sizeof(why)) != SPOTIFY_OK) {
+            library_store_free(&copy);
+            (void)snprintf(text, sizeof(text), "Library not saved: %s", why);
+            tui_app_set_toast(app, text, app->now_ms);
+            return;
+        }
+    }
+    library_store_free(&app->library);
+    app->library = copy;
+    if (tui_views_find_root(&app->views, del.section, del.id, &index)) {
+        (void)tui_views_remove_root_item(&app->views, del.section, index, &app->focus);
+    }
+    tui_views_load_library(&app->views, &app->library, app->now_ms);
+    (void)snprintf(text, sizeof(text), "Removed \"%s\" from local library.", del.name);
+    tui_app_set_toast(app, text, app->now_ms);
+}
+
 bool tui_app_apply_result(tui_app_t *app, const tui_web_result_t *res)
 {
+    if (res->kind == TUI_WEB_GET_ARTIST || res->kind == TUI_WEB_GET_PLAYLIST || res->kind == TUI_WEB_GET_SHOW) {
+        return tui_add_apply_result(app, res);
+    }
     if (tui_library_sync_active(app) && res->request_id == app->sync.inflight_id) {
         tui_sync_apply(app, res);
         return true;
@@ -459,6 +743,10 @@ void tui_app_request_not_sent(tui_app_t *app, const tui_web_request_t *req)
 {
     if (tui_library_sync_active(app) && req->request_id == app->sync.inflight_id) {
         tui_sync_abort(app, "The Web API worker is busy.");
+    } else if (req->kind == TUI_WEB_GET_ARTIST || req->kind == TUI_WEB_GET_PLAYLIST || req->kind == TUI_WEB_GET_SHOW) {
+        if (app->modal.kind == TUI_MODAL_ADD && app->modal.add.inflight_id == req->request_id) {
+            tui_modal_add_failed(&app->modal.add, "The Web API worker is busy. Try again.");
+        }
     } else if (req->kind == TUI_WEB_SEARCH || req->kind == TUI_WEB_EPISODE_SHOW) {
         tui_search_request_failed(&app->search, req);
     } else {
@@ -728,7 +1016,63 @@ static bool tui_app_search_results_key(tui_app_t *app, const tui_input_event_t *
         app->dirty = true;
         return true;
     }
+    if (letter == 'd') {
+        tui_app_quick_add(app);
+        return true;
+    }
     return false;
+}
+
+/** D in a library section: the Add dialog (Radio has no list of its own: it points at Artists). */
+static void tui_app_open_add(tui_app_t *app)
+{
+    if (app->section == TUI_SECTION_RADIO) {
+        tui_app_set_toast(app, "Switch to Artists (A) to add artists.", app->now_ms);
+        return;
+    }
+    tui_modal_open_add(&app->modal, app->section);
+    app->dirty = true;
+}
+
+/** X in a library section: asks before removing the entry under the cursor of the list. */
+static void tui_app_open_delete(tui_app_t *app)
+{
+    char id[SPOTIFY_ID_CAP];
+    char name[SPOTIFY_NAME_CAP];
+
+    if (app->section == TUI_SECTION_RADIO) {
+        tui_app_set_toast(app, "Switch to Artists (A) to remove artists.", app->now_ms);
+        return;
+    }
+    if (tui_views_root_selection(&app->views, app->section, app->focus, NULL, id, sizeof(id), name, sizeof(name))) {
+        tui_modal_open_delete(&app->modal, app->section, id, name);
+        app->dirty = true;
+    }
+}
+
+/** A key while a dialog is open: nothing else on the screen may react to it. */
+static void tui_app_modal_key(tui_app_t *app, const tui_input_event_t *ev)
+{
+    bool changed = false;
+
+    switch (tui_modal_key(&app->modal, ev, &changed)) {
+    case TUI_MODAL_ACT_SUBMIT:
+        tui_add_submit(app);
+        break;
+    case TUI_MODAL_ACT_CONFIRM:
+        tui_delete_confirm(app);
+        break;
+    case TUI_MODAL_ACT_CANCEL:
+        tui_modal_close(&app->modal); /* an answer still on its way finds nobody waiting */
+        changed = true;
+        break;
+    case TUI_MODAL_ACT_NONE:
+    default:
+        break;
+    }
+    if (changed) {
+        app->dirty = true;
+    }
 }
 
 bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t *out_cmd)
@@ -736,9 +1080,10 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
     const char letter = tui_key_letter(ev);
     const soloist_playback_t *pb = &app->snap.playback;
     const bool typing = (app->search.mode == TUI_SEARCH_INPUT) && !app->help_open;
+    const bool dialog = (app->modal.kind != TUI_MODAL_NONE);
 
     memset(out_cmd, 0, sizeof(*out_cmd));
-    if (ev->kind == TUI_KEY_CTRL_C || (letter == 'q' && !typing)) {
+    if (ev->kind == TUI_KEY_CTRL_C || (letter == 'q' && !typing && !dialog)) {
         app->should_quit = true; /* works with Help open as well; typing a q in the box is just text */
         return false;
     }
@@ -754,6 +1099,10 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
         app->dirty = true;
     }
 
+    if (dialog) {
+        tui_app_modal_key(app, ev); /* F1 and Q included: in Add they are text, in Delete they do nothing */
+        return false;
+    }
     if (app->help_open) {
         /* Modal: only scrolling and closing; nothing underneath may react. */
         if (ev->kind == TUI_KEY_ESC || ev->kind == TUI_KEY_F1 || letter == 'h') {
@@ -860,6 +1209,14 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
     case '/':
         tui_search_open(&app->search);
         app->dirty = true;
+        break;
+    case 'd':
+        tui_app_open_add(app);
+        break;
+    case 'x':
+        if (!tui_search_active(&app->search)) {
+            tui_app_open_delete(app);
+        }
         break;
     case 'y':
         if (tui_search_active(&app->search)) {

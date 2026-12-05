@@ -261,6 +261,18 @@ spotify_status_t spotify_parse_search_json(const char *json, size_t len, uint32_
  */
 spotify_status_t spotify_parse_episode_show_json(const char *json, size_t len, spotify_episode_show_t *out, char *err,
                                                  size_t err_cap);
+
+/**
+ * Parse the body of `GET /v1/artists/{id}`, `/v1/playlists/{id}` or `/v1/shows/{id}` into one entity. The
+ * same item readers as the lists are used, so a playlist without `items` is `items_restricted`. PROTOCOL
+ * (and `*out` zeroed) when the body is not an object or its `id` is missing or not Base62.
+ */
+spotify_status_t spotify_parse_artist_json(const char *json, size_t len, spotify_artist_t *out, char *err,
+                                           size_t err_cap);
+spotify_status_t spotify_parse_playlist_json(const char *json, size_t len, spotify_playlist_t *out, char *err,
+                                             size_t err_cap);
+spotify_status_t spotify_parse_show_json(const char *json, size_t len, spotify_show_t *out, char *err,
+                                         size_t err_cap);
 /**@}*/
 
 /**
@@ -318,6 +330,16 @@ spotify_status_t spotify_api_search(const spotify_config_t *cfg, spotify_credent
 spotify_status_t spotify_api_get_episode_show(const spotify_config_t *cfg, spotify_credentials_t *creds,
                                               const char *episode, spotify_episode_show_t *out, char *err,
                                               size_t err_cap);
+/**
+ * `GET /v1/artists/{id}`, `/v1/playlists/{id}`, `/v1/shows/{id}`: one entity (id or URI, Base62-checked before
+ * the path is built; `market` is not sent). A hidden playlist answers 403/404: see `cfg->error_info`.
+ */
+spotify_status_t spotify_api_get_artist(const spotify_config_t *cfg, spotify_credentials_t *creds,
+                                        const char *artist, spotify_artist_t *out, char *err, size_t err_cap);
+spotify_status_t spotify_api_get_playlist(const spotify_config_t *cfg, spotify_credentials_t *creds,
+                                          const char *playlist, spotify_playlist_t *out, char *err, size_t err_cap);
+spotify_status_t spotify_api_get_show(const spotify_config_t *cfg, spotify_credentials_t *creds, const char *show,
+                                      spotify_show_t *out, char *err, size_t err_cap);
 /**@}*/
 
 #endif /* SPOTIC_SPOTIFY_API_H */

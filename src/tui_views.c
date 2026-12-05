@@ -595,34 +595,12 @@ static void tui_pump(tui_views_t *v, tui_section_t section)
 
 /* ------------------------------------------------------------- artist order */
 
-/** Names compared byte by byte, the case of ASCII letters ignored. */
-static int tui_name_cmp(const char *a, const char *b)
-{
-    for (;; ++a, ++b) {
-        int ca = (unsigned char)*a;
-        int cb = (unsigned char)*b;
-
-        if (ca >= 'A' && ca <= 'Z') {
-            ca += 'a' - 'A';
-        }
-        if (cb >= 'A' && cb <= 'Z') {
-            cb += 'a' - 'A';
-        }
-        if (ca != cb) {
-            return (ca < cb) ? -1 : 1;
-        }
-        if (ca == 0) {
-            return 0;
-        }
-    }
-}
-
 /** True when artist `i` must come before artist `j` (a tie in the name keeps Spotify's order). */
 static bool tui_artist_before(const tui_dataset_t *ds, size_t i, size_t j, bool by_name)
 {
     if (by_name) {
         const spotify_artist_t *list = (const spotify_artist_t *)(const void *)ds->items;
-        const int cmp = tui_name_cmp(list[i].name, list[j].name);
+        const int cmp = library_name_cmp(list[i].name, list[j].name);
 
         if (cmp != 0) {
             return cmp < 0;
@@ -797,6 +775,9 @@ static const char *tui_item_id(tui_web_kind_t kind, const void *item)
     case TUI_WEB_PLAYLIST_ITEMS:
     case TUI_WEB_SEARCH:
     case TUI_WEB_EPISODE_SHOW:
+    case TUI_WEB_GET_ARTIST:
+    case TUI_WEB_GET_PLAYLIST:
+    case TUI_WEB_GET_SHOW:
     case TUI_WEB_KIND_COUNT:
     default:
         return NULL;
@@ -984,7 +965,8 @@ static void tui_load_root(tui_views_t *v, tui_web_kind_t kind, const void *src, 
         return;
     }
     /* Entries already shown are refreshed where they stand (the artists may have been sorted: `orig` is the
-     * library position of each). The library only grows in this iteration, so those positions still hold. */
+     * library position of each). Adds append and removals go through tui_views_remove_root_item(), which keeps
+     * `orig` in step, so those positions still hold. */
     known = (ds->count < count) ? ds->count : count;
     for (i = 0U; i < known; ++i) {
         const size_t at = (kind == TUI_WEB_ARTISTS && ds->orig != NULL) ? ds->orig[i] : i;
@@ -1017,6 +999,209 @@ void tui_views_load_library(tui_views_t *v, const library_store_t *lib, uint64_t
         tui_fix_scroll(v, (tui_section_t)s, TUI_FOCUS_LEFT);
         tui_fix_scroll(v, (tui_section_t)s, TUI_FOCUS_RIGHT);
     }
+}
+
+/* ------------------------------------------------- editing the local library */
+
+/** The navigation states that point into the root list of `section` (Artists and Radio share one). */
+static unsigned tui_root_navs(tui_section_t section, unsigned out[2])
+{
+    if (section == TUI_SECTION_ARTISTS) {
+        out[0] = 0U;
+        out[1] = 3U;
+        return 2U;
+    }
+    out[0] = (unsigned)section;
+    return 1U;
+}
+
+bool tui_views_root_selection(const tui_views_t *v, tui_section_t section, tui_focus_t focus, size_t *index, char *id,
+                              size_t id_cap, char *name, size_t name_cap)
+{
+    const tui_nav_t *nav;
+    const tui_dataset_t *ds;
+    const unsigned char *item;
+    size_t idx;
+
+    if (section != TUI_SECTION_ARTISTS && section != TUI_SECTION_PLAYLISTS && section != TUI_SECTION_PODCASTS) {
+        return false;
+    }
+    nav = &v->nav[section];
+    if (!(nav->level == 1U || (nav->level == 2U && focus == TUI_FOCUS_LEFT))) {
+        return false; /* the right panel of level 2 and level 3 show the contents of an entity, not the library */
+    }
+    ds = tui_cache_peek(&v->cache, tui_root_kind(section), "");
+    if (ds == NULL || ds->count == 0U) {
+        return false;
+    }
+    idx = nav->cur[nav->level - 1U][(nav->level == 1U) ? TUI_FOCUS_LEFT : focus].selected;
+    if (idx >= ds->count) {
+        idx = ds->count - 1U;
+    }
+    item = ds->items + idx * tui_web_item_size(ds->kind);
+    if (index != NULL) {
+        *index = idx;
+    }
+    (void)snprintf(id, id_cap, "%s", tui_item_id(ds->kind, item));
+    (void)snprintf(name, name_cap, "%s", tui_panels_item_name(ds->kind, item));
+    return true;
+}
+
+bool tui_views_find_root(const tui_views_t *v, tui_section_t section, const char *id, size_t *index)
+{
+    const tui_dataset_t *ds;
+    size_t elem;
+    size_t i;
+
+    if (section != TUI_SECTION_ARTISTS && section != TUI_SECTION_PLAYLISTS && section != TUI_SECTION_PODCASTS) {
+        return false;
+    }
+    ds = tui_cache_peek(&v->cache, tui_root_kind(section), "");
+    if (ds == NULL) {
+        return false;
+    }
+    elem = tui_web_item_size(ds->kind);
+    for (i = 0U; i < ds->count; ++i) {
+        if (strcmp(tui_item_id(ds->kind, ds->items + i * elem), id) == 0) {
+            *index = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool tui_views_select_root_id(tui_views_t *v, tui_section_t section, const char *id)
+{
+    tui_nav_t *nav;
+    size_t i;
+    unsigned panel;
+
+    if (!tui_views_find_root(v, section, id, &i)) {
+        return false;
+    }
+    nav = &v->nav[section];
+    if (nav->level != 1U) {
+        return false;
+    }
+    for (panel = 0U; panel < 2U; ++panel) { /* both panels show the list: one selection, in the middle when it can */
+        const size_t half = tui_views_viewport_lines(v, section, (tui_focus_t)panel) / 2U;
+
+        nav->cur[0][panel].selected = i;
+        nav->cur[0][panel].scroll_top = (i > half) ? i - half : 0U;
+        tui_fix_scroll(v, section, (tui_focus_t)panel);
+    }
+    return true;
+}
+
+/** A cursor keeps its row (it now shows the next entry) and never leaves the list. */
+static void tui_clamp_cursor(size_t *selected, size_t count)
+{
+    if (count == 0U) {
+        *selected = 0U;
+    } else if (*selected >= count) {
+        *selected = count - 1U;
+    }
+}
+
+/** An index into the list that lost entry `removed`: later ones shift down, the removed one is gone. */
+static void tui_shift_index(size_t *idx, size_t removed)
+{
+    if (*idx == TUI_IDX_NONE) {
+        return;
+    }
+    if (*idx == removed) {
+        *idx = TUI_IDX_NONE;
+    } else if (*idx > removed) {
+        --*idx;
+    }
+}
+
+/** A cursor on an entry after the removed one follows its entry; one on the removed row now shows the next one. */
+static void tui_shift_cursor(tui_cursor_t *cur, size_t removed)
+{
+    if (cur->selected > removed) {
+        --cur->selected;
+    }
+    if (cur->scroll_top > removed) {
+        --cur->scroll_top;
+    }
+}
+
+bool tui_views_remove_root_item(tui_views_t *v, tui_section_t section, size_t index, tui_focus_t *focus)
+{
+    tui_dataset_t *ds;
+    unsigned navs[2];
+    unsigned count_navs;
+    unsigned n;
+    size_t elem;
+    size_t left;
+    char id[SPOTIFY_ID_CAP];
+
+    if (section != TUI_SECTION_ARTISTS && section != TUI_SECTION_PLAYLISTS && section != TUI_SECTION_PODCASTS) {
+        return false;
+    }
+    ds = tui_cache_peek(&v->cache, tui_root_kind(section), "");
+    if (ds == NULL || index >= ds->count) {
+        return false;
+    }
+    elem = tui_web_item_size(ds->kind);
+    (void)snprintf(id, sizeof(id), "%s", tui_item_id(ds->kind, ds->items + index * elem));
+    left = ds->count - index - 1U;
+    memmove(ds->items + index * elem, ds->items + (index + 1U) * elem, left * elem);
+    if (ds->orig != NULL) { /* the library positions of the entries after the removed one move down with them */
+        const uint32_t removed = ds->orig[index];
+        size_t j;
+
+        memmove(&ds->orig[index], &ds->orig[index + 1U], left * sizeof(ds->orig[0]));
+        for (j = 0U; j < ds->count - 1U; ++j) {
+            if (ds->orig[j] > removed) {
+                --ds->orig[j];
+            }
+        }
+    }
+    --ds->count;
+
+    count_navs = tui_root_navs(section, navs);
+    for (n = 0U; n < count_navs; ++n) {
+        tui_nav_t *nav = &v->nav[navs[n]];
+
+        tui_shift_cursor(&nav->cur[0][TUI_FOCUS_LEFT], index);
+        tui_shift_cursor(&nav->cur[0][TUI_FOCUS_RIGHT], index);
+        tui_shift_cursor(&nav->cur[1][TUI_FOCUS_LEFT], index);
+        tui_clamp_cursor(&nav->cur[0][TUI_FOCUS_LEFT].selected, ds->count);
+        tui_clamp_cursor(&nav->cur[0][TUI_FOCUS_RIGHT].selected, ds->count);
+        if (nav->level >= 2U && strcmp(nav->open_id[0], id) == 0) {
+            /* The entity being looked at is gone: back to the list, on the entry that took its place. */
+            nav->cur[0][TUI_FOCUS_LEFT].selected = nav->cur[1][TUI_FOCUS_LEFT].selected;
+            nav->cur[0][TUI_FOCUS_RIGHT].selected = nav->cur[1][TUI_FOCUS_LEFT].selected;
+            tui_clamp_cursor(&nav->cur[0][TUI_FOCUS_LEFT].selected, ds->count);
+            tui_clamp_cursor(&nav->cur[0][TUI_FOCUS_RIGHT].selected, ds->count);
+            nav->level = 1U;
+            nav->open_idx[0] = TUI_IDX_NONE;
+            nav->open_idx[1] = TUI_IDX_NONE;
+            nav->open_id[0][0] = '\0';
+            nav->open_id[1][0] = '\0';
+            nav->open_name[0][0] = '\0';
+            nav->open_name[1][0] = '\0';
+            nav->open_restricted = false;
+            if (focus != NULL && section == (tui_section_t)navs[n]) {
+                *focus = TUI_FOCUS_LEFT;
+            }
+        } else {
+            tui_shift_index(&nav->open_idx[0], index);
+        }
+        nav->want_id[0] = '\0';
+        tui_clamp_cursor(&nav->cur[1][TUI_FOCUS_LEFT].selected, ds->count);
+    }
+    if (section == TUI_SECTION_ARTISTS && strcmp(v->radio_id, id) == 0) {
+        v->radio_id[0] = '\0'; /* Soloist goes on playing it; only the mark in the list goes */
+        v->radio_name[0] = '\0';
+    }
+    for (n = 0U; n < count_navs; ++n) {
+        tui_fix_scroll(v, (tui_section_t)navs[n], TUI_FOCUS_LEFT);
+        tui_fix_scroll(v, (tui_section_t)navs[n], TUI_FOCUS_RIGHT);
+    }
+    return true;
 }
 
 void tui_views_free(tui_views_t *v)

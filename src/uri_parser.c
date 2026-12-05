@@ -203,3 +203,96 @@ int spotic_build_station_uri(const char *seed_type, const char *input, char *out
     out_uri[total_len] = '\0';
     return 0;
 }
+
+/* ---------------------------------------------------------------- Web URLs */
+
+#define SPOTIC_WEB_PREFIX "https://open.spotify.com/"
+#define SPOTIC_WEB_PREFIX_LEN 25U
+#define SPOTIC_WEB_LOCALE_PREFIX "intl-"
+#define SPOTIC_WEB_LOCALE_PREFIX_LEN 5U
+#define SPOTIC_WEB_LOCALE_MIN 2U
+#define SPOTIC_WEB_LOCALE_MAX 16U
+
+static const char *const k_web_types[] = {"artist", "playlist", "show"};
+
+static bool spotic_is_locale_char(char c)
+{
+    return spotic_is_base62(c) || c == '-' || c == '_';
+}
+
+int spotic_parse_web_url(const char *url, const char **out_type, char *out_id, size_t out_cap)
+{
+    const char *p;
+    const char *segment_end;
+    const char *type = NULL;
+    const char *id_start;
+    size_t id_len = 0U;
+    size_t total = 0U;
+    size_t i;
+
+    if (url == NULL || out_id == NULL || out_cap == 0U) {
+        return -1;
+    }
+    /* Bounded scan: the input is untrusted and may be any length. Spaces and control bytes are never valid. */
+    while (url[total] != '\0') {
+        const unsigned char c = (unsigned char)url[total];
+
+        if (c <= 0x20U || c == 0x7FU || total >= SPOTIC_MAX_WEB_URL_LEN) {
+            return -1;
+        }
+        total++;
+    }
+    if (strncmp(url, SPOTIC_WEB_PREFIX, SPOTIC_WEB_PREFIX_LEN) != 0) {
+        return -1;
+    }
+    p = url + SPOTIC_WEB_PREFIX_LEN;
+
+    if (strncmp(p, SPOTIC_WEB_LOCALE_PREFIX, SPOTIC_WEB_LOCALE_PREFIX_LEN) == 0) {
+        size_t loc_len = 0U;
+
+        p += SPOTIC_WEB_LOCALE_PREFIX_LEN;
+        while (spotic_is_locale_char(p[loc_len])) {
+            loc_len++;
+        }
+        if (loc_len < SPOTIC_WEB_LOCALE_MIN || loc_len > SPOTIC_WEB_LOCALE_MAX || p[loc_len] != '/') {
+            return -1;
+        }
+        p += loc_len + 1U;
+    }
+
+    segment_end = strchr(p, '/');
+    if (segment_end == NULL) {
+        return -1;
+    }
+    for (i = 0U; i < sizeof(k_web_types) / sizeof(k_web_types[0]); ++i) {
+        if (strlen(k_web_types[i]) == (size_t)(segment_end - p) && memcmp(p, k_web_types[i], (size_t)(segment_end - p)) == 0) {
+            type = k_web_types[i];
+        }
+    }
+    if (type == NULL) {
+        return -1;
+    }
+    p = segment_end + 1;
+    id_start = p;
+
+    while (spotic_is_base62(p[id_len])) {
+        id_len++;
+    }
+    if (!spotic_id_is_valid(p, id_len) || id_len >= out_cap) {
+        return -1;
+    }
+    p += id_len;
+    if (*p == '/') {
+        p++; /* one trailing slash, then only a query or a fragment may follow */
+    }
+    if (*p != '\0' && *p != '?' && *p != '#') {
+        return -1;
+    }
+
+    memcpy(out_id, id_start, id_len);
+    out_id[id_len] = '\0';
+    if (out_type != NULL) {
+        *out_type = type;
+    }
+    return 0;
+}

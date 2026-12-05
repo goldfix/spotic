@@ -5,6 +5,7 @@
 #include "tui_search_panel.h"
 
 #include "spotify_browse.h"
+#include "tui_modal.h"
 #include "tui_panels.h"
 
 #include <stdio.h>
@@ -156,60 +157,16 @@ static void tui_search_cell(tui_sr_type_t type, const void *item, unsigned col, 
 
 /* ---------------------------------------------------------------------- box */
 
-/** Columns needed by the first `bytes` bytes of `text`. */
-static unsigned tui_prefix_width(const char *text, size_t bytes)
-{
-    char copy[SPOTIFY_SEARCH_QUERY_MAX + 1U];
-
-    if (bytes >= sizeof(copy)) {
-        bytes = sizeof(copy) - 1U;
-    }
-    memcpy(copy, text, bytes);
-    copy[bytes] = '\0';
-    return tui_display_width(copy);
-}
-
 void tui_search_draw_box(const tui_app_t *app, tui_screen_t *scr, unsigned x, unsigned y, unsigned w)
 {
     const tui_search_t *s = &app->search;
     const unsigned label_w = (unsigned)(sizeof(TUI_SP_LABEL) - 1U);
-    const size_t len = strlen(s->text);
-    size_t start = 0U;
-    unsigned box_x;
-    unsigned box_w;
-    unsigned inner_x;
-    unsigned inner_w;
-    unsigned cursor_col;
-    char cell[8];
-    size_t n;
 
     (void)tui_screen_put_text(scr, x, y, w, TUI_SP_LABEL, k_bold, false);
     if (w < label_w + 5U) {
         return; /* no room for a box: the label alone tells the mode */
     }
-    box_x = x + label_w;
-    box_w = w - label_w;
-    inner_x = box_x + 2U;
-    inner_w = box_w - 4U;
-    (void)tui_screen_put_text(scr, box_x, y, 2U, "[ ", k_dim, false);
-    (void)tui_screen_put_text(scr, box_x + box_w - 2U, y, 2U, " ]", k_dim, false);
-
-    /* Scroll so that the cursor cell (one column) stays inside the box. */
-    while (start < s->cursor && tui_prefix_width(s->text + start, s->cursor - start) + 1U > inner_w) {
-        start += tui_search_char_len(s->text, start);
-    }
-    (void)tui_screen_put_text(scr, inner_x, y, inner_w, s->text + start, k_plain, false);
-    cursor_col = tui_prefix_width(s->text + start, s->cursor - start);
-    if (cursor_col < inner_w) {
-        if (s->cursor < len) {
-            n = tui_search_char_len(s->text, s->cursor); /* 1..4 */
-            memcpy(cell, s->text + s->cursor, n);
-            cell[n] = '\0';
-        } else {
-            (void)snprintf(cell, sizeof(cell), "%s", " ");
-        }
-        (void)tui_screen_put_text(scr, inner_x + cursor_col, y, inner_w - cursor_col, cell, k_active, false);
-    }
+    tui_text_field_draw(scr, x + label_w, y, w - label_w, s->text, s->cursor, true, NULL);
 }
 
 /* ------------------------------------------------------------------ results */

@@ -96,8 +96,18 @@ state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
 - A playlist whose items Spotify refuses to list (HTTP 403, or 404 for the playlists Spotify makes) is handled as
   play-only: the notice shows and `Play all` still plays it.
 
-Not yet implemented (roadmap): adding or removing library entries by hand (Iteration 5.2), web URL parsing, a response
-cache on disk for the drill-down lists, artist biography, `seek`/`volume`, queue handling and library changes on
+**Iteration 5.2 - editing the local library (`D`, `X`)**
+
+- `D` adds an artist, a playlist or a podcast to the section you are in: paste a Spotify web link
+  (`https://open.spotify.com/...`, with or without `intl-xx/` and the `?si=` part) and leave the name empty to get it from
+  Spotify, or type a name to save it at once. Playlists Spotify hides (Discover Weekly, Daily Mix...) answer 403/404: the
+  dialog then asks you for a name and saves the playlist as play-only, which `Play all` plays all the same.
+- With search results on screen `D` saves the selected artist, playlist or podcast to the library without leaving them.
+- `X` removes the entry under the cursor after a Yes/No question. Spotify itself is never changed.
+- Both write `library.json` and keep the previous file as `library.json.bak`. An `id` already in the library is not
+  added again (a message tells so).
+
+Not yet implemented (roadmap): renaming an entry, a response cache on disk for the drill-down lists, artist biography, `seek`/`volume`, queue handling and library changes on
 Spotify (save, follow).
 
 ## Quick start
@@ -470,6 +480,8 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 | `Left` / `Right` | Previous / next track |
 | `S` | Shuffle on / off |
 | `T` | Repeat: off, then context, then track, then off again |
+| `D` | Add to the library (Artists, Playlists, Podcasts): a dialog for a Spotify web URL and an optional name; with search results on screen it saves the selected artist, playlist or podcast at once (see [Editing the library](#editing-the-library)) |
+| `X` | Remove the entry under the cursor from the local library, after a Yes/No question (level 1, or level 2 with the left panel focused) |
 | `Y` | Sync the local library from Spotify (see [Local library](#local-library-and-sync)); from the search results it closes the search first; in the search box it is a letter |
 | `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel). `A` in Artists (level 1) or `R` in Radio again switches the artists between A-Z order (the title reads `Artists (A-Z)`) and the order Spotify sends; the choice is shared by the two sections |
 | `F` or `/` | Open the search box (see below); from the results, go back to the box with the same text |
@@ -488,8 +500,8 @@ What the panels show (every text is English):
 | Section | Levels |
 | :--- | :--- |
 | Artists | artists (name, genres or `n/a`; the list is the local library, up to 2000, and can be sorted A-Z with `A`; names are compared without regard to the case of ASCII letters, accented letters come after `z`) > albums of the artist (`Play all`, title, year) > tracks of the album (`Play all`, title, duration); at level 3 the left panel lists the albums, and choosing another one there loads its tracks |
-| Playlists | playlists (owner, `[play only]` when Spotify hides the items) > items (`Play all`, title, artist, duration; a local file is shown as `(local)` and cannot be played) |
-| Podcasts | shows (title and description over two or three lines) > episodes (title with `[played]`, release date, duration; there is no `Play all`: a show is not playable) |
+| Playlists | playlists (in alphabetical order since the program started; owner, `[play only]` when Spotify hides the items) > items (`Play all`, title, artist, duration; a local file is shown as `(local)` and cannot be played) |
+| Podcasts | shows (in alphabetical order since the program started; title and description over two or three lines) > episodes (title with `[played]`, release date, duration; there is no `Play all`: a show is not playable) |
 | Radio | the same artists as Artists; `Enter` starts that artist's radio (`spotify:station:artist:<id>`), stays on the list and marks the artist being listened to in both panels |
 
 At level 1 both panels show the same list and share one cursor (`Tab` only changes which one the keys act on). From
@@ -522,12 +534,44 @@ writes nothing). If a request fails (no network, an HTTP 429 with its `Retry-Aft
 be written, the sync stops with the reason, and the library on screen and on disk stays exactly as it was. A list holds at
 most 2000 entries; what does not fit is counted in the message.
 
+Playlists and Podcasts are shown in alphabetical order (the case of ASCII letters is ignored, accented letters come after `z`,
+equal names keep the order of the file). The order is applied once, when the program starts: an entry added with `D` appears at
+the end of its list and one removed with `X` just disappears, and the list is put in order again at the next start (the
+file is written in that order the first time something is saved). Artists keep the order of the file (or A-Z with `A`).
+
 You may edit `library.json` by hand (a JSON document with `version`, `artists`, `playlists` and `podcasts`, each entry
-having an `id` and a `name`; the rest is optional). Entries are listed in file order. The same `id` twice is allowed and is
-shown twice. A file that is not valid, has another `version`, an `id` that is not a bare Spotify id (Base62, no
+having an `id` and a `name`; the rest is optional). Entries are listed in file order. An `id` must appear only once in a list (the same
+one in two different lists is fine): a repeated one is an error you fix by hand. New entries are added from the program
+(`D`), not by hand. A file that is not valid, has another `version`, an `id` that is not a bare Spotify id (Base62, no
 `spotify:` prefix), an entry without a `name`, or more than 2000 entries per list is refused at start with a message
 naming the problem: `spotic` exits with code `3` before opening the screen and neither the file nor the backup is
 touched (fix it, or copy `library.json.bak` over it). Control characters in the texts are shown as `?`.
+
+#### Editing the library
+
+`D` in Artists, Playlists or Podcasts opens a dialog with two fields, `URL:` and `Name:` (`Tab`, `Up` and `Down` move
+between them, `Enter` saves, `Esc` cancels). While it is open every key is text (`Q`, `S`, `Y`... are letters there) and
+only `Ctrl+C` quits.
+
+- **URL** must be a web link of the kind of the section: `https://open.spotify.com/artist/<id>`, `/playlist/<id>` or
+  `/show/<id>`, optionally with a language segment (`/intl-it/`) and a query or fragment (`?si=...`). Anything else is
+  refused inside the dialog with a message: `spotify:` URIs, `http://`, `spotify.link` short links, a link of another kind
+  (`That is a playlist URL. Switch to Playlists to add it.`).
+- **Name** left empty: the name is asked of Spotify (`Fetching details from Spotify...`). If Spotify does not tell
+  (HTTP 403 or 404: it hides its own playlists from apps in Development Mode) the dialog asks you for a name, and a
+  playlist saved this way is play-only. With a name typed nothing is asked of Spotify.
+- The entry is appended to the list (the cursor goes to it when you are at level 1) and `library.json` is rewritten,
+  keeping the previous file as `library.json.bak`. If that id is already in the list nothing changes and a message says so;
+  to change a name, remove the entry (`X`) and add it again. A list holds at most 2000 entries.
+
+With search results on screen `D` saves the selected **artist, playlist or podcast** immediately (no dialog, no request;
+a playlist is saved as readable, opening it finds out whether Spotify refuses its items). Tracks, albums and episodes
+cannot be saved.
+
+`X` shows `Remove "<name>" from local library?`; `Y` or `Enter` confirms, `N` or `Esc` cancels (nothing else reacts).
+Radio has no list of its own: there `D` and `X` only suggest Artists. The removal changes only your file: a later `Y`
+sync adds the entry again if Spotify still has it. The artist whose radio is marked loses the mark; a removed entry that
+is open at level 2 takes you back to its list.
 
 **Search.** The search is not a section: it sits on top of the one that is open (the left panel stays as it was, the
 section's name is not highlighted) and `Esc` closes it, giving the focus back to the left panel.

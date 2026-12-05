@@ -200,7 +200,18 @@ bool tui_search_move(tui_search_t *s, tui_move_t move);
 /** @brief What Enter would do on the current row. */
 tui_search_action_t tui_search_enter(const tui_search_t *s);
 
-/** @brief Bytes of the character that starts at byte `pos` of the (valid UTF-8) `text`; 0 at its end. */
-size_t tui_search_char_len(const char *text, size_t pos);
+/** What the selected row of the results is. */
+typedef enum {
+    TUI_SEL_NONE = 0, /**< Nothing selectable: no results yet, loading, or an error. */
+    TUI_SEL_ITEM,     /**< A result: `*out_type` and `*out_item` are set. */
+    TUI_SEL_MORE      /**< The `[ Load more results ]` row. */
+} tui_sel_t;
+
+/**
+ * @brief The selected row, for the keys that act on a result without opening it (`D`, save to the library).
+ * @param out_type Receives the type of the result (TUI_SEL_ITEM).
+ * @param out_item Receives the matching spotify_*_t, owned by `s` (TUI_SEL_ITEM).
+ */
+tui_sel_t tui_search_selected(const tui_search_t *s, tui_sr_type_t *out_type, const void **out_item);
 
 #endif /* SPOTIC_TUI_SEARCH_H */

@@ -32,6 +32,13 @@
  * nothing. While it runs only Q / Ctrl+C (quit; nothing is written) and a resize are taken. Y in the search
  * box is text; Y with results open closes the search and syncs.
  *
+ * Editing the library (Iteration 5.2, tui_modal.h): D opens the Add dialog (a Spotify Web URL and an optional name)
+ * in Artists, Playlists and Podcasts; with search results on screen it saves the selected artist, playlist or
+ * podcast at once. X asks for confirmation and removes the entry under the cursor of the root list (level 1, or
+ * level 2 with the left panel focused). Both write library.json (with its .bak) before the screen changes; an
+ * id already listed changes nothing and says so. While a dialog is open every printable key is its text (Add) or
+ * ignored (Delete); only Ctrl+C quits.
+ *
  * What the panels show (Iteration 4.3) lives in tui_views_t: tui_app_handle_key() moves its cursors and
  * queues Web API requests in its outbox; tui_app_pump_web() forwards them to the worker and merges the
  * answers. Nothing here blocks.
@@ -41,6 +48,7 @@
 #include "platform.h"
 #include "platform_tui.h"
 #include "soloist_proc.h"
+#include "tui_modal.h"
 #include "tui_search.h"
 #include "tui_soloist.h"
 #include "tui_views.h"
@@ -78,6 +86,7 @@ typedef struct {
     library_store_t library; /**< The local library the three root lists show (see tui_app_set_library()). */
     char spotic_dir[SPOTIC_PATH_CAP]; /**< Where library.json is saved; empty = never written (unit tests). */
     tui_sync_t sync;       /**< The manual library sync (phase IDLE when none runs). */
+    tui_modal_t modal;     /**< The Add / Delete dialog of the library (kind NONE when none is open). */
     tui_search_t search;   /**< The search box and its results (mode OFF when closed). */
     uint64_t now_ms;       /**< Clock of the loop, refreshed before every key (the views age their cache by it). */
     bool help_open;

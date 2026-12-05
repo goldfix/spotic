@@ -19,7 +19,6 @@ _Static_assert(offsetof(spotify_show_t, id) == 0, "id must be the first member")
 
 typedef struct {
     void **items;
-    uint32_t **uids;
     size_t *count;
     size_t *cap;
     size_t elem;
@@ -27,22 +26,20 @@ typedef struct {
 
 static library_list_t library_artists(library_store_t *lib)
 {
-    library_list_t l = {(void **)&lib->artists, &lib->artist_uid, &lib->artist_count, &lib->artist_cap,
-                        sizeof(spotify_artist_t)};
+    library_list_t l = {(void **)&lib->artists, &lib->artist_count, &lib->artist_cap, sizeof(spotify_artist_t)};
     return l;
 }
 
 static library_list_t library_playlists(library_store_t *lib)
 {
-    library_list_t l = {(void **)&lib->playlists, &lib->playlist_uid, &lib->playlist_count, &lib->playlist_cap,
+    library_list_t l = {(void **)&lib->playlists, &lib->playlist_count, &lib->playlist_cap,
                         sizeof(spotify_playlist_t)};
     return l;
 }
 
 static library_list_t library_podcasts(library_store_t *lib)
 {
-    library_list_t l = {(void **)&lib->podcasts, &lib->podcast_uid, &lib->podcast_count, &lib->podcast_cap,
-                        sizeof(spotify_show_t)};
+    library_list_t l = {(void **)&lib->podcasts, &lib->podcast_count, &lib->podcast_cap, sizeof(spotify_show_t)};
     return l;
 }
 
@@ -56,7 +53,6 @@ static bool library_list_reserve(const library_list_t *l)
 {
     size_t new_cap;
     void *items;
-    uint32_t *uids;
 
     if (*l->count >= LIBRARY_MAX_ITEMS) {
         return false;
@@ -74,23 +70,16 @@ static bool library_list_reserve(const library_list_t *l)
         return false;
     }
     *l->items = items;
-    uids = (uint32_t *)realloc(*l->uids, new_cap * sizeof(uint32_t));
-    if (uids == NULL) {
-        return false; /* `items` is bigger than `cap` says: harmless, the next call retries */
-    }
-    *l->uids = uids;
     *l->cap = new_cap;
     return true;
 }
 
-static bool library_list_push(library_store_t *lib, const library_list_t *l, const void *item)
+static bool library_list_push(const library_list_t *l, const void *item)
 {
-    if (lib->next_uid == 0U || lib->next_uid == UINT32_MAX || !library_list_reserve(l)) {
+    if (!library_list_reserve(l)) {
         return false;
     }
     memcpy(library_at(l, *l->count), item, l->elem);
-    (*l->uids)[*l->count] = lib->next_uid;
-    lib->next_uid++;
     (*l->count)++;
     return true;
 }
@@ -98,50 +87,55 @@ static bool library_list_push(library_store_t *lib, const library_list_t *l, con
 static void library_list_free(const library_list_t *l)
 {
     free(*l->items);
-    free(*l->uids);
     *l->items = NULL;
-    *l->uids = NULL;
     *l->count = 0U;
     *l->cap = 0U;
 }
 
-/** Copies `count` entries (and their uids) into the empty list `dst`. */
-static bool library_list_clone(const library_list_t *dst, const void *items, const uint32_t *uids, size_t count)
+/** Copies `count` entries into the empty list `dst`. */
+static bool library_list_clone(const library_list_t *dst, const void *items, size_t count)
 {
     if (count == 0U) {
         return true;
     }
     *dst->items = malloc(count * dst->elem);
-    *dst->uids = (uint32_t *)malloc(count * sizeof(uint32_t));
-    if (*dst->items == NULL || *dst->uids == NULL) {
+    if (*dst->items == NULL) {
         return false; /* the caller frees what was allocated */
     }
     memcpy(*dst->items, items, count * dst->elem);
-    memcpy(*dst->uids, uids, count * sizeof(uint32_t));
     *dst->count = count;
     *dst->cap = count;
     return true;
 }
 
-static bool library_list_remove(const library_list_t *l, uint32_t uid)
+/** Index of the entry with this id, or `*l->count` when there is none. Ids are unique in a list. */
+static size_t library_list_find(const library_list_t *l, const char *id)
 {
     size_t i;
 
     for (i = 0U; i < *l->count; i++) {
-        if ((*l->uids)[i] == uid) {
-            memmove(library_at(l, i), library_at(l, i + 1U), (*l->count - i - 1U) * l->elem);
-            memmove(&(*l->uids)[i], &(*l->uids)[i + 1U], (*l->count - i - 1U) * sizeof(uint32_t));
-            (*l->count)--;
-            return true;
+        if (strcmp((const char *)library_at(l, i), id) == 0) {
+            break;
         }
     }
-    return false;
+    return i;
+}
+
+static bool library_list_remove(const library_list_t *l, const char *id)
+{
+    const size_t i = library_list_find(l, id);
+
+    if (id[0] == '\0' || i >= *l->count) {
+        return false;
+    }
+    memmove(library_at(l, i), library_at(l, i + 1U), (*l->count - i - 1U) * l->elem);
+    (*l->count)--;
+    return true;
 }
 
 void library_store_init(library_store_t *lib)
 {
     memset(lib, 0, sizeof(*lib));
-    lib->next_uid = 1U;
 }
 
 void library_store_free(library_store_t *lib)
@@ -169,14 +163,13 @@ bool library_store_clone(library_store_t *dst, const library_store_t *src)
     artists = library_artists(dst);
     playlists = library_playlists(dst);
     podcasts = library_podcasts(dst);
-    if (!library_list_clone(&artists, src->artists, src->artist_uid, src->artist_count) ||
-        !library_list_clone(&playlists, src->playlists, src->playlist_uid, src->playlist_count) ||
-        !library_list_clone(&podcasts, src->podcasts, src->podcast_uid, src->podcast_count)) {
+    if (!library_list_clone(&artists, src->artists, src->artist_count) ||
+        !library_list_clone(&playlists, src->playlists, src->playlist_count) ||
+        !library_list_clone(&podcasts, src->podcasts, src->podcast_count)) {
         library_store_free(dst);
         library_store_init(dst);
         return false;
     }
-    dst->next_uid = src->next_uid;
     return true;
 }
 
@@ -252,31 +245,27 @@ typedef bool (*library_refresh_fn)(void *dst, const void *src);
 
 /* ------------------------------------------------------------------ merge */
 
-static bool library_merge(library_store_t *lib, library_list_t l, library_refresh_fn refresh, const void *items,
-                          size_t count, size_t *added, size_t *updated, size_t *skipped)
+static bool library_merge(library_list_t l, library_refresh_fn refresh, const void *items, size_t count,
+                          size_t *added, size_t *updated, size_t *skipped)
 {
     bool any = false;
     size_t n;
-    size_t i;
 
     for (n = 0U; n < count; n++) {
         const unsigned char *remote = (const unsigned char *)items + n * l.elem;
-        bool found = false;
+        size_t at;
 
         if (remote[0] == '\0') {
             continue; /* an item without an id cannot be listed */
         }
-        for (i = 0U; i < *l.count; i++) {
-            if (strcmp((const char *)library_at(&l, i), (const char *)remote) == 0) {
-                found = true;
-                if (refresh(library_at(&l, i), remote)) {
-                    (*updated)++;
-                    any = true;
-                }
+        at = library_list_find(&l, (const char *)remote);
+        if (at < *l.count) {
+            if (refresh(library_at(&l, at), remote)) {
+                (*updated)++;
+                any = true;
             }
-        }
-        if (!found) {
-            if (library_list_push(lib, &l, remote)) {
+        } else {
+            if (library_list_push(&l, remote)) {
                 (*added)++;
                 any = true;
             } else {
@@ -294,7 +283,7 @@ bool library_store_merge_artists(library_store_t *lib, const spotify_artist_t *i
     library_merge_stats_t *s = (stats != NULL) ? stats : &local;
 
     memset(&local, 0, sizeof(local));
-    return library_merge(lib, library_artists(lib), library_refresh_artist, items, count, &s->artists_added,
+    return library_merge(library_artists(lib), library_refresh_artist, items, count, &s->artists_added,
                          &s->artists_updated, &s->artists_skipped);
 }
 
@@ -305,7 +294,7 @@ bool library_store_merge_playlists(library_store_t *lib, const spotify_playlist_
     library_merge_stats_t *s = (stats != NULL) ? stats : &local;
 
     memset(&local, 0, sizeof(local));
-    return library_merge(lib, library_playlists(lib), library_refresh_playlist, items, count, &s->playlists_added,
+    return library_merge(library_playlists(lib), library_refresh_playlist, items, count, &s->playlists_added,
                          &s->playlists_updated, &s->playlists_skipped);
 }
 
@@ -316,65 +305,124 @@ bool library_store_merge_podcasts(library_store_t *lib, const spotify_show_t *it
     library_merge_stats_t *s = (stats != NULL) ? stats : &local;
 
     memset(&local, 0, sizeof(local));
-    return library_merge(lib, library_podcasts(lib), library_refresh_podcast, items, count, &s->podcasts_added,
+    return library_merge(library_podcasts(lib), library_refresh_podcast, items, count, &s->podcasts_added,
                          &s->podcasts_updated, &s->podcasts_skipped);
 }
 
-static int library_upsert(library_store_t *lib, library_list_t l, library_refresh_fn refresh, const void *item,
-                          bool *updated)
+static library_add_t library_add(library_list_t l, const void *item)
 {
-    size_t i;
-
-    if (updated != NULL) {
-        *updated = false;
-    }
     if (((const char *)item)[0] == '\0') {
-        return -1;
+        return LIBRARY_ADD_FAILED;
     }
-    for (i = 0U; i < *l.count; i++) {
-        if (strcmp((const char *)library_at(&l, i), (const char *)item) == 0) {
-            const bool changed = refresh(library_at(&l, i), item);
+    if (library_list_find(&l, (const char *)item) < *l.count) {
+        return LIBRARY_ADD_PRESENT; /* nothing is refreshed: a name is changed by removing and adding again */
+    }
+    return library_list_push(&l, item) ? LIBRARY_ADD_NEW : LIBRARY_ADD_FAILED;
+}
 
-            if (updated != NULL) {
-                *updated = changed;
-            }
+library_add_t library_store_add_artist(library_store_t *lib, const spotify_artist_t *item)
+{
+    return library_add(library_artists(lib), item);
+}
+
+library_add_t library_store_add_playlist(library_store_t *lib, const spotify_playlist_t *item)
+{
+    return library_add(library_playlists(lib), item);
+}
+
+library_add_t library_store_add_podcast(library_store_t *lib, const spotify_show_t *item)
+{
+    return library_add(library_podcasts(lib), item);
+}
+
+int library_name_cmp(const char *a, const char *b)
+{
+    for (;; ++a, ++b) {
+        int ca = (unsigned char)*a;
+        int cb = (unsigned char)*b;
+
+        if (ca >= 'A' && ca <= 'Z') {
+            ca += 'a' - 'A';
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb += 'a' - 'A';
+        }
+        if (ca != cb) {
+            return (ca < cb) ? -1 : 1;
+        }
+        if (ca == 0) {
             return 0;
         }
     }
-    return library_list_push(lib, &l, item) ? 0 : -1;
 }
 
-int library_store_upsert_artist(library_store_t *lib, const spotify_artist_t *item, bool *updated)
+/** Sorts `count` items of `elem` bytes by the name at `name_off`: stable, through a table of positions. */
+static bool library_sort_list(void *items, size_t count, size_t elem, size_t name_off)
 {
-    return library_upsert(lib, library_artists(lib), library_refresh_artist, item, updated);
+    unsigned char *base = (unsigned char *)items;
+    unsigned char *copy;
+    size_t *order;
+    size_t i;
+
+    if (count < 2U) {
+        return true;
+    }
+    if (count > SIZE_MAX / elem || count > SIZE_MAX / sizeof(*order)) {
+        return false;
+    }
+    order = (size_t *)malloc(count * sizeof(*order));
+    copy = (unsigned char *)malloc(count * elem);
+    if (order == NULL || copy == NULL) {
+        free(order);
+        free(copy);
+        return false;
+    }
+    /* Insertion sort of the positions: at most LIBRARY_MAX_ITEMS of them, and no big struct is moved around. */
+    for (i = 0U; i < count; ++i) {
+        const char *name = (const char *)(base + i * elem + name_off);
+        size_t j = i;
+
+        while (j > 0U && library_name_cmp((const char *)(base + order[j - 1U] * elem + name_off), name) > 0) {
+            order[j] = order[j - 1U];
+            --j;
+        }
+        order[j] = i;
+    }
+    for (i = 0U; i < count; ++i) {
+        memcpy(copy + i * elem, base + order[i] * elem, elem);
+    }
+    memcpy(base, copy, count * elem);
+    free(order);
+    free(copy);
+    return true;
 }
 
-int library_store_upsert_playlist(library_store_t *lib, const spotify_playlist_t *item, bool *updated)
+bool library_store_sort_names(library_store_t *lib)
 {
-    return library_upsert(lib, library_playlists(lib), library_refresh_playlist, item, updated);
+    const bool playlists = library_sort_list(lib->playlists, lib->playlist_count, sizeof(*lib->playlists),
+                                             offsetof(spotify_playlist_t, name));
+    const bool podcasts =
+        library_sort_list(lib->podcasts, lib->podcast_count, sizeof(*lib->podcasts), offsetof(spotify_show_t, name));
+
+    return playlists && podcasts;
 }
 
-int library_store_upsert_podcast(library_store_t *lib, const spotify_show_t *item, bool *updated)
-{
-    return library_upsert(lib, library_podcasts(lib), library_refresh_podcast, item, updated);
-}
-
-bool library_store_remove_artist(library_store_t *lib, uint32_t uid)
+bool library_store_remove_artist(library_store_t *lib, const char *id)
 {
     library_list_t l = library_artists(lib);
-    return library_list_remove(&l, uid);
+    return library_list_remove(&l, id);
 }
 
-bool library_store_remove_playlist(library_store_t *lib, uint32_t uid)
+bool library_store_remove_playlist(library_store_t *lib, const char *id)
 {
     library_list_t l = library_playlists(lib);
-    return library_list_remove(&l, uid);
+    return library_list_remove(&l, id);
 }
 
-bool library_store_remove_podcast(library_store_t *lib, uint32_t uid)
+bool library_store_remove_podcast(library_store_t *lib, const char *id)
 {
     library_list_t l = library_podcasts(lib);
-    return library_list_remove(&l, uid);
+    return library_list_remove(&l, id);
 }
 
 /* ------------------------------------------------------------------ parse */
@@ -499,7 +547,7 @@ static bool library_parse_podcast(const cJSON *el, void *out, char *why, size_t 
 typedef bool (*library_parse_fn)(const cJSON *el, void *out, char *why, size_t why_cap);
 
 /** Parses one array of the document into `l`. A failure names the array and the (0-based) element. */
-static spotify_status_t library_parse_array(library_store_t *lib, const cJSON *root, const char *key,
+static spotify_status_t library_parse_array(const cJSON *root, const char *key,
                                             library_list_t l, library_parse_fn parse, char *err, size_t err_cap)
 {
     const cJSON *array = cJSON_GetObjectItemCaseSensitive(root, key);
@@ -532,7 +580,9 @@ static spotify_status_t library_parse_array(library_store_t *lib, const cJSON *r
             if (why[0] == '\0') {
                 (void)snprintf(why, sizeof(why), "invalid entry");
             }
-        } else if (!library_list_push(lib, &l, &entry)) {
+        } else if (library_list_find(&l, (const char *)&entry) < *l.count) {
+            (void)snprintf(why, sizeof(why), "duplicate id %s (remove one of the two)", (const char *)&entry);
+        } else if (!library_list_push(&l, &entry)) {
             (void)snprintf(why, sizeof(why), "out of memory");
         } else {
             index++;
@@ -566,11 +616,11 @@ spotify_status_t library_store_from_json(const char *json, size_t len, library_s
         spotify_set_error(err, err_cap, "the top level is not an object");
     } else if (!cJSON_IsNumber(version) || version->valuedouble != (double)LIBRARY_SCHEMA_VERSION) {
         spotify_set_error(err, err_cap, "\"version\" is missing or is not 1");
-    } else if (library_parse_array(out, root, "artists", library_artists(out), library_parse_artist, err, err_cap) ==
+    } else if (library_parse_array(root, "artists", library_artists(out), library_parse_artist, err, err_cap) ==
                    SPOTIFY_OK &&
-               library_parse_array(out, root, "playlists", library_playlists(out), library_parse_playlist, err,
+               library_parse_array(root, "playlists", library_playlists(out), library_parse_playlist, err,
                                    err_cap) == SPOTIFY_OK &&
-               library_parse_array(out, root, "podcasts", library_podcasts(out), library_parse_podcast, err,
+               library_parse_array(root, "podcasts", library_podcasts(out), library_parse_podcast, err,
                                    err_cap) == SPOTIFY_OK) {
         status = SPOTIFY_OK;
     }

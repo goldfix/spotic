@@ -9,7 +9,6 @@
 
 #include <stdio.h>
 #include <string.h>
-#include <time.h>
 
 #define TUI_WEB_WAIT_MS 200U
 
@@ -32,6 +31,9 @@ size_t tui_web_item_size(tui_web_kind_t kind)
         return sizeof(spotify_episode_t);
     case TUI_WEB_SEARCH:
     case TUI_WEB_EPISODE_SHOW:
+    case TUI_WEB_GET_ARTIST:
+    case TUI_WEB_GET_PLAYLIST:
+    case TUI_WEB_GET_SHOW:
     case TUI_WEB_KIND_COUNT:
     default:
         return 0U; /* not a list: nothing to cache */
@@ -82,6 +84,9 @@ bool tui_web_result_page(const tui_web_result_t *res, const spotify_page_info_t 
         return true;
     case TUI_WEB_SEARCH:
     case TUI_WEB_EPISODE_SHOW:
+    case TUI_WEB_GET_ARTIST:
+    case TUI_WEB_GET_PLAYLIST:
+    case TUI_WEB_GET_SHOW:
     case TUI_WEB_KIND_COUNT:
     default:
         return false;
@@ -119,6 +124,9 @@ void tui_web_result_free(tui_web_result_t *res)
         spotify_search_result_free(&res->page.search);
         break;
     case TUI_WEB_EPISODE_SHOW:
+    case TUI_WEB_GET_ARTIST:
+    case TUI_WEB_GET_PLAYLIST:
+    case TUI_WEB_GET_SHOW:
     case TUI_WEB_KIND_COUNT:
     default:
         break;
@@ -184,6 +192,17 @@ static void tui_web_execute(tui_web_t *w, spotify_credentials_t *creds, const tu
     case TUI_WEB_EPISODE_SHOW:
         status = spotify_api_get_episode_show(&w->config, creds, req->id, &res->page.episode_show, res->error,
                                               sizeof(res->error));
+        break;
+    case TUI_WEB_GET_ARTIST:
+        status = spotify_api_get_artist(&w->config, creds, req->id, &res->page.artist, res->error,
+                                        sizeof(res->error));
+        break;
+    case TUI_WEB_GET_PLAYLIST:
+        status = spotify_api_get_playlist(&w->config, creds, req->id, &res->page.playlist, res->error,
+                                          sizeof(res->error));
+        break;
+    case TUI_WEB_GET_SHOW:
+        status = spotify_api_get_show(&w->config, creds, req->id, &res->page.show, res->error, sizeof(res->error));
         break;
     case TUI_WEB_KIND_COUNT:
     default:
@@ -263,7 +282,7 @@ static void tui_web_thread(void *arg)
             (void)snprintf(res.error, sizeof(res.error),
                            "Spotify rate limit reached: waiting %us before the next request.", wait_s);
         } else {
-            if (!have_creds || !spotify_credentials_token_valid(&creds, (int64_t)time(NULL))) {
+            if (!have_creds || !spotify_credentials_token_valid(&creds, platform_unix_time_s())) {
                 have_creds = (spotify_auth_ensure_valid_token(&w->config, &creds, res.error, sizeof(res.error)) ==
                               SPOTIFY_OK);
                 if (!have_creds) {

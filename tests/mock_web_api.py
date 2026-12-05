@@ -25,6 +25,8 @@ protocol rule implemented in ``spotic`` can be tested on its accepted *and* its 
 * ``search_nulls``          ``/v1/search``: the first entry of every result list is ``null``
 * ``search_omits_sections`` ``/v1/search``: the ``shows`` and ``episodes`` sections are left out
 * ``episode_without_show``  ``/v1/episodes/{id}``: the episode has no ``show`` object
+* ``playlist_hidden_404``   ``GET /v1/playlists/{id}`` and its ``/items`` answer 404 (an editorial playlist)
+* ``playlist_hidden_403``   ``GET /v1/playlists/{id}`` and its ``/items`` answer 403
 """
 
 from __future__ import annotations
@@ -59,6 +61,8 @@ QUIRK_ALWAYS_401 = "always_401"
 QUIRK_SEARCH_NULLS = "search_nulls"
 QUIRK_SEARCH_OMITS_SECTIONS = "search_omits_sections"
 QUIRK_EPISODE_WITHOUT_SHOW = "episode_without_show"
+QUIRK_PLAYLIST_HIDDEN_404 = "playlist_hidden_404"
+QUIRK_PLAYLIST_HIDDEN_403 = "playlist_hidden_403"
 
 HOSTILE_NAME = "\x1b[31mRED\x07"
 AUTH_CODE = "AUTHCODE-123"
@@ -347,7 +351,36 @@ class MockWebApi:
             return self._page(f"shows/{parts[1]}/episodes", EPISODE_TOTAL, limit, offset, self._episode)
         if len(parts) == 2 and parts[0] == "episodes":
             return self._episode_with_show(parts[1])
+        if len(parts) == 2 and parts[0] in ("artists", "playlists", "shows"):
+            return self._entity(parts[0], parts[1])
         return None
+
+    def _entity(self, collection: str, entity_id: str) -> dict[str, Any] | tuple[int, dict[str, Any]]:
+        """``GET /v1/artists|playlists|shows/{id}``: one entity, named like the list items when the id is one of ours."""
+        if collection == "playlists" and self.quirk == QUIRK_PLAYLIST_HIDDEN_404:
+            return 404, {"error": {"status": 404, "message": "Not found"}}
+        if collection == "playlists" and self.quirk == QUIRK_PLAYLIST_HIDDEN_403:
+            return 403, {"error": {"status": 403, "message": "Forbidden"}}
+        kind = {"artists": "artist", "playlists": "playlist", "shows": "show"}[collection]
+        label = kind.capitalize()
+        prefix = PREFIXES[kind]
+        index = int(entity_id[len(prefix) :]) if entity_id.startswith(prefix) and entity_id[len(prefix) :].isdigit() else None
+        name = self._name(label, index) if index is not None else f"Looked up {kind} {entity_id[:6]}"
+        body: dict[str, Any] = {"id": entity_id, "uri": f"spotify:{kind}:{entity_id}", "name": name}
+        if kind == "artist":
+            body["genres"] = ["indie rock", "indie folk"]
+        elif kind == "playlist":
+            body["public"] = False
+            body["collaborative"] = False
+            if index is not None and index % 3 == 2:  # not owned: no `items` object
+                body["owner"] = {"id": "spotify", "display_name": "Spotify"}
+            else:
+                body["owner"] = {"id": "me", "display_name": "Me"}
+                body["items"] = {"total": 5 + (index or 0)}
+        else:
+            body["description"] = f"Description of show {index if index is not None else entity_id[:6]}"
+            body["total_episodes"] = 10 + (index or 0)
+        return body
 
     def _episode_with_show(self, episode_id: str) -> dict[str, Any]:
         """``GET /v1/episodes/{id}``: the episode asked for, with the show it belongs to (always show 1)."""
@@ -529,9 +562,9 @@ class MockWebApi:
         return {"artists": {"limit": limit, "total": total, "cursors": {"after": cursor}, "items": items}}
 
     def _playlist_items(self, playlist_id: str, limit: int, offset: int) -> dict[str, Any] | tuple[int, dict[str, Any]]:
-        if self.quirk == QUIRK_PLAYLIST_FORBIDDEN:
+        if self.quirk in (QUIRK_PLAYLIST_FORBIDDEN, QUIRK_PLAYLIST_HIDDEN_403):
             return 403, {"error": {"status": 403, "message": "Forbidden"}}
-        if self.quirk == QUIRK_PLAYLIST_NOT_FOUND:
+        if self.quirk in (QUIRK_PLAYLIST_NOT_FOUND, QUIRK_PLAYLIST_HIDDEN_404):
             return 404, {"error": {"status": 404, "message": "Not found"}}
         if self.quirk == QUIRK_PLAYLIST_NULL_AND_MIXED:
             return {

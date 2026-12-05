@@ -305,6 +305,10 @@ static void tui_draw_footer(const tui_app_t *app, tui_screen_t *scr, const tui_l
     const bool typing = (app->search.mode == TUI_SEARCH_INPUT);
     const char *text = typing ? tui_search_footer_text(lay->cols) : tui_footer_text(lay->cols);
 
+    if (app->modal.kind != TUI_MODAL_NONE) {
+        text = tui_modal_footer_text(app->modal.kind);
+    }
+
     if (app->ascii) {
         tui_fold_ascii(text, folded, sizeof(folded));
         text = folded;
@@ -373,6 +377,90 @@ static void tui_draw_sync(const tui_app_t *app, tui_screen_t *scr)
     (void)tui_screen_put_text(scr, x + 2U, y + 4U, w - 4U, hint, k_dim, true);
 }
 
+/** Centre of a box of `w` x `h` cells in the screen. */
+static void tui_box_origin(const tui_screen_t *scr, unsigned w, unsigned h, unsigned *x, unsigned *y)
+{
+    *x = (scr->cols > w) ? (scr->cols - w) / 2U : 0U;
+    *y = (scr->rows > h) ? (scr->rows - h) / 2U : 0U;
+}
+
+/** One `Label: [ field ]` row of the Add dialog. */
+static void tui_draw_add_field(tui_screen_t *scr, unsigned x, unsigned y, unsigned w, const char *label,
+                               const char *text, size_t cursor, bool focused, const char *placeholder)
+{
+    const unsigned label_w = 6U; /* "URL:  " and "Name: " */
+
+    (void)tui_screen_put_text(scr, x, y, label_w, label, focused ? k_focus : k_plain, false);
+    tui_text_field_draw(scr, x + label_w, y, (w > label_w) ? w - label_w : 0U, text, cursor, focused, placeholder);
+}
+
+/** The Add dialog: a URL and a name, and what the last attempt had to say. */
+static void tui_draw_add(const tui_app_t *app, tui_screen_t *scr)
+{
+    const tui_add_modal_t *a = &app->modal.add;
+    char title[40];
+    char lines[2][TUI_WEB_ERROR_CAP];
+    unsigned w = (scr->cols > 4U) ? scr->cols - 4U : scr->cols;
+    const unsigned h = 11U;
+    unsigned x;
+    unsigned y;
+    unsigned n;
+    unsigned i;
+
+    if (w > 68U) {
+        w = 68U;
+    }
+    tui_box_origin(scr, w, h, &x, &y);
+    tui_screen_box(scr, x, y, w, h, k_focus, true);
+    (void)snprintf(title, sizeof(title), " %s ", tui_modal_add_title(a->section));
+    (void)tui_screen_put_text(scr, x + 2U, y, w - 4U, title, k_focus, true);
+    tui_draw_add_field(scr, x + 2U, y + 2U, w - 4U, "URL:", a->url, a->url_cursor,
+                       a->field == TUI_ADD_FIELD_URL && !a->lookup_inflight, NULL);
+    tui_draw_add_field(scr, x + 2U, y + 4U, w - 4U, "Name:", a->name, a->name_cursor,
+                       a->field == TUI_ADD_FIELD_NAME && !a->lookup_inflight, "(optional - auto-fetched if empty)");
+    if (a->lookup_inflight) {
+        (void)tui_screen_put_text(scr, x + 2U, y + 6U, w - 4U, "Fetching details from Spotify...", k_dim, true);
+    } else if (a->error[0] != '\0') {
+        n = tui_word_wrap(a->error, w - 4U, 2U, &lines[0][0], sizeof(lines[0]));
+        for (i = 0U; i < n; ++i) {
+            (void)tui_screen_put_text(scr, x + 2U, y + 6U + i, w - 4U, lines[i], k_notice, true);
+        }
+    }
+    (void)tui_screen_put_text(scr, x + 2U, y + h - 2U, w - 4U, "Enter: Save   Tab: Switch field   Esc: Cancel",
+                              k_dim, true);
+}
+
+/** The Delete dialog: the question and the two answers. */
+static void tui_draw_delete(const tui_app_t *app, tui_screen_t *scr)
+{
+    static const char k_question_fixed[] = "Remove \"\" from local library?";
+    static const char k_answers[] = "[Y] Yes, remove    [N] Cancel";
+    const tui_delete_modal_t *d = &app->modal.del;
+    char name[SPOTIFY_NAME_CAP];
+    char question[SPOTIFY_NAME_CAP + 48U];
+    unsigned w = (scr->cols > 4U) ? scr->cols - 4U : scr->cols;
+    const unsigned h = 7U;
+    unsigned x;
+    unsigned y;
+    unsigned room;
+    unsigned answers_w;
+
+    if (w > 47U) {
+        w = 47U;
+    }
+    tui_box_origin(scr, w, h, &x, &y);
+    tui_screen_box(scr, x, y, w, h, k_focus, true);
+    (void)tui_screen_put_text(scr, x + 2U, y, w - 4U, " Remove from Local Library ", k_focus, true);
+    room = (w - 4U > sizeof(k_question_fixed) - 1U) ? (w - 4U) - (unsigned)(sizeof(k_question_fixed) - 1U) : 1U;
+    (void)tui_fit_text(d->name, room, name, sizeof(name)); /* a long name is cut, the question stays whole */
+    (void)snprintf(question, sizeof(question), "Remove \"%s\" from local library?", name);
+    (void)tui_screen_put_text(scr, x + 2U, y + 2U, w - 4U, question, k_plain, true);
+    (void)tui_screen_put_text(scr, x + 2U, y + 3U, w - 4U, "(If still on Spotify, Y sync re-adds it)", k_dim, true);
+    answers_w = (unsigned)(sizeof(k_answers) - 1U);
+    (void)tui_screen_put_text(scr, x + ((w > answers_w) ? (w - answers_w) / 2U : 0U), y + h - 2U, w - 2U, k_answers,
+                              k_plain, true);
+}
+
 void tui_render(const tui_app_t *app, tui_screen_t *scr, uint64_t now_ms)
 {
     tui_layout_t lay;
@@ -393,6 +481,11 @@ void tui_render(const tui_app_t *app, tui_screen_t *scr, uint64_t now_ms)
     tui_draw_footer(app, scr, &lay);
     if (tui_library_sync_active(app)) {
         tui_draw_sync(app, scr);
+    }
+    if (app->modal.kind == TUI_MODAL_ADD) {
+        tui_draw_add(app, scr);
+    } else if (app->modal.kind == TUI_MODAL_DELETE) {
+        tui_draw_delete(app, scr);
     }
     if (app->help_open) {
         tui_draw_help(app, scr);

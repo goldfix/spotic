@@ -212,10 +212,38 @@ void tui_views_init(tui_views_t *v, unsigned cols, unsigned rows, uint64_t now_m
  * @brief Fills (or, after a sync, refreshes) the Artists, Playlists and Podcasts lists from the library.
  *
  * The lists shown are updated where they stand and new library entries are appended, so every cursor and every
- * opened entity keeps pointing at the same item; the A-Z order is applied again when it is on. The library may
- * only have grown since the last call (additive sync). It is copied: `lib` need not outlive the call.
+ * opened entity keeps pointing at the same item; the A-Z order is applied again when it is on. Between two calls
+ * the library may only have grown (sync, add) or lost an entry that tui_views_remove_root_item() took off the
+ * lists too. It is copied: `lib` need not outlive the call.
  */
 void tui_views_load_library(tui_views_t *v, const library_store_t *lib, uint64_t now_ms);
+
+/**
+ * @brief The entry of the root list that `focus` is on, when the user may remove it: level 1 (either panel), or
+ *        level 2 with the focus on the left panel (which then shows the list). False anywhere else (the right
+ *        panel of level 2, level 3, Radio, an empty list).
+ * @param index Receives its position in the list shown (may be NULL).
+ */
+bool tui_views_root_selection(const tui_views_t *v, tui_section_t section, tui_focus_t focus, size_t *index, char *id,
+                              size_t id_cap, char *name, size_t name_cap);
+
+/** @brief Position of the entry `id` in the root list of `section`. @return false when it is not listed. */
+bool tui_views_find_root(const tui_views_t *v, tui_section_t section, const char *id, size_t *index);
+
+/**
+ * @brief Level 1 only: puts the cursor of both panels on the entry `id` of the root list of `section` (centred
+ *        when the list scrolls). @return false when `id` is not listed or the section is not at level 1.
+ */
+bool tui_views_select_root_id(tui_views_t *v, tui_section_t section, const char *id);
+
+/**
+ * @brief Takes entry `index` out of the root list of `section` (the app removes it from the library first) and
+ *        moves every index that pointed into the list: the cursors stay on their row (now the next entry), the
+ *        opened entity and the Radio list follow their items. When the removed entry is the one opened at level 2
+ *        the section goes back to level 1 and `*focus` becomes the left panel. A removed Radio artist is forgotten.
+ * @return false when `section` has no root list or `index` is out of range.
+ */
+bool tui_views_remove_root_item(tui_views_t *v, tui_section_t section, size_t index, tui_focus_t *focus);
 
 /** @brief Frees the cache. */
 void tui_views_free(tui_views_t *v);

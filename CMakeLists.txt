@@ -37,6 +37,7 @@ set(SPOTIC_CORE_SOURCES
     src/tui_web.c
     src/tui_views.c
     src/tui_panels.c
+    src/tui_modal.c
     src/tui_search.c
     src/tui_search_panel.c
     src/tui_render.c
