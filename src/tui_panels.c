@@ -610,11 +610,7 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
         const size_t row_index = i + (desc.play_all ? 1U : 0U);
         const unsigned height = tui_panels_row_height(ds->kind, tui_item(ds, i), area.w - gutter, app->rows);
         /* The albums: a separator line above the first album of a group (views and panels count it the same way). */
-        const unsigned gap = (ds->kind == TUI_WEB_ARTIST_ALBUMS && i > 0U &&
-                              tui_album_starts_group((const spotify_album_t *)(const void *)tui_item(ds, i - 1U),
-                                                     (const spotify_album_t *)(const void *)tui_item(ds, i)))
-                                 ? 1U
-                                 : 0U;
+        const unsigned gap = tui_views_starts_group(ds, i) ? 1U : 0U;
         const unsigned needed = ((ds->kind == TUI_WEB_SHOWS) ? height - 1U : height) + gap; /* the blank separator may be cut */
 
         if (y + needed > end) {

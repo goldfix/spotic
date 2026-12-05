@@ -800,6 +800,7 @@ async def test_artist_albums_limit_cap(sdir: Path, api: MockWebApi) -> None:
     code, out, err = await web(sdir, api, "artist-albums", artist)
     assert code == 0, err
     assert api.api_requests()[0].query["limit"] == ["10"]  # the default is the cap
+    assert "include_groups" not in api.api_requests()[0].query  # the CLI lists every group, as Spotify sends them
     assert len(rows(out)) == 10
     assert "single" in out
     assert "Showing 1-10 of 15 (next: --offset 10)" in out

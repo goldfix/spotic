@@ -348,9 +348,12 @@ class MockWebApi:
         if len(parts) == 3 and parts[0] == "artists" and parts[2] == "albums":
             if limit > 10:
                 return 400, {"error": {"status": 400, "message": "Invalid limit"}}
-            if query.get("include_groups", [""])[0] == "appears_on":
+            groups = query.get("include_groups", [None])[0]
+            if groups is not None and not set(groups.split(",")) <= {"album", "single", "appears_on", "compilation"}:
+                return 400, {"error": {"status": 400, "message": "Invalid include_groups"}}  # only the documented groups
+            if groups == "appears_on":
                 return self._page(f"artists/{parts[1]}/albums", self.appears_total, limit, offset, self._appears_album)
-            make = self._album if "include_groups" not in query else self._artist_album
+            make = self._album if groups is None else self._artist_album
             return self._page(f"artists/{parts[1]}/albums", ARTIST_ALBUM_TOTAL, limit, offset, make)
         if len(parts) == 3 and parts[0] == "shows" and parts[2] == "episodes":
             return self._page(f"shows/{parts[1]}/episodes", EPISODE_TOTAL, limit, offset, self._episode)

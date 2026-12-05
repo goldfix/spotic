@@ -127,11 +127,37 @@ bool tui_cache_fresh(const tui_dataset_t *ds, uint64_t now_ms)
     return now_ms < ds->loaded_at_ms || now_ms - ds->loaded_at_ms < TUI_CACHE_TTL_MS;
 }
 
+/**
+ * Makes `*buf` (elements of `elem` bytes, `*cap` of them) hold at least `wanted` elements, doubling and never past
+ * TUI_LIST_MAX_ITEMS (`wanted` never exceeds it). @return 0, or -1 when out of memory (the buffer is unchanged).
+ */
+static int tui_grow(unsigned char **buf, size_t *cap, size_t wanted, size_t elem)
+{
+    unsigned char *grown;
+    size_t n;
+
+    if (wanted <= *cap) {
+        return 0;
+    }
+    n = (*cap == 0U) ? 16U : *cap * 2U;
+    while (n < wanted) {
+        n *= 2U;
+    }
+    if (n > TUI_LIST_MAX_ITEMS) {
+        n = TUI_LIST_MAX_ITEMS;
+    }
+    grown = (unsigned char *)realloc(*buf, n * elem);
+    if (grown == NULL) {
+        return -1;
+    }
+    *buf = grown;
+    *cap = n;
+    return 0;
+}
+
 int tui_dataset_append(tui_dataset_t *ds, const void *items, size_t n)
 {
     const size_t elem = tui_web_item_size(ds->kind);
-    unsigned char *grown;
-    size_t wanted;
 
     if (elem == 0U) {
         return -1;
@@ -142,22 +168,8 @@ int tui_dataset_append(tui_dataset_t *ds, const void *items, size_t n)
     if (n == 0U) {
         return 0;
     }
-    wanted = ds->count + n;
-    if (wanted > ds->capacity) {
-        size_t cap = (ds->capacity == 0U) ? 16U : ds->capacity * 2U;
-
-        while (cap < wanted) {
-            cap *= 2U;
-        }
-        if (cap > TUI_LIST_MAX_ITEMS) {
-            cap = TUI_LIST_MAX_ITEMS;
-        }
-        grown = (unsigned char *)realloc(ds->items, cap * elem);
-        if (grown == NULL) {
-            return -1;
-        }
-        ds->items = grown;
-        ds->capacity = cap;
+    if (tui_grow(&ds->items, &ds->capacity, ds->count + n, elem) != 0) {
+        return -1;
     }
     if (ds->kind == TUI_WEB_ARTISTS) { /* the arrival rank lets the A-Z order be undone */
         uint32_t *ranks = (uint32_t *)realloc(ds->orig, ds->capacity * sizeof(*ranks));
@@ -402,12 +414,7 @@ static unsigned tui_item_lines(const tui_views_t *v, const tui_panel_desc_t *d, 
     if (panel == TUI_FOCUS_RIGHT && d->kind == TUI_WEB_SHOWS) {
         return tui_panels_row_height(d->kind, ds->items + index * tui_web_item_size(ds->kind), g->width, v->rows);
     }
-    if (panel == TUI_FOCUS_RIGHT && d->kind == TUI_WEB_ARTIST_ALBUMS && index > 0U) { /* a separator line above a new group */
-        const spotify_album_t *list = (const spotify_album_t *)(const void *)ds->items;
-
-        return tui_album_starts_group(&list[index - 1U], &list[index]) ? 2U : 1U;
-    }
-    return 1U;
+    return (panel == TUI_FOCUS_RIGHT && tui_views_starts_group(ds, index)) ? 2U : 1U; /* a line above a new group */
 }
 
 /** The blank line after a tall row does not have to be visible. */
@@ -631,9 +638,12 @@ static unsigned tui_album_group(const spotify_album_t *a)
     return 0U; /* "album", and a type Spotify may add later */
 }
 
-bool tui_album_starts_group(const spotify_album_t *prev, const spotify_album_t *cur)
+bool tui_views_starts_group(const tui_dataset_t *ds, size_t index)
 {
-    return tui_album_group(prev) != tui_album_group(cur);
+    const spotify_album_t *list = (const spotify_album_t *)(const void *)ds->items;
+
+    return ds->kind == TUI_WEB_ARTIST_ALBUMS && index > 0U && index < ds->count &&
+           tui_album_group(&list[index - 1U]) != tui_album_group(&list[index]);
 }
 
 typedef struct {
@@ -660,86 +670,61 @@ static int tui_album_key_cmp(const void *pa, const void *pb)
     return (a->pos < b->pos) ? -1 : 1;
 }
 
-/** Puts `n` albums in the order of the table. Out of memory leaves them as they are (still usable). */
-static void tui_albums_sort(spotify_album_t *list, size_t n)
-{
-    tui_album_key_t *keys;
-    spotify_album_t *sorted;
-    size_t i;
-
-    if (n < 2U || n > TUI_LIST_MAX_ITEMS) {
-        return;
-    }
-    keys = (tui_album_key_t *)malloc(n * sizeof(*keys));
-    sorted = (spotify_album_t *)malloc(n * sizeof(*sorted));
-    if (keys == NULL || sorted == NULL) {
-        free(keys);
-        free(sorted);
-        return;
-    }
-    for (i = 0U; i < n; ++i) {
-        keys[i].album = &list[i];
-        keys[i].pos = i;
-    }
-    qsort(keys, n, sizeof(*keys), tui_album_key_cmp);
-    for (i = 0U; i < n; ++i) {
-        sorted[i] = *keys[i].album;
-    }
-    memcpy(list, sorted, n * sizeof(*list));
-    free(keys);
-    free(sorted);
-}
-
-/** Adds albums to the stage, at most `max` of them in all. @return 0, or -1 when out of memory. */
+/** Adds albums to the stage, at most `max` (<= TUI_LIST_MAX_ITEMS) of them in all. @return 0, or -1 when out of memory. */
 static int tui_stage_append(tui_dataset_t *ds, const void *items, size_t n, size_t max)
 {
-    unsigned char *grown;
-    size_t wanted;
-
     if (n > max - ds->stage_count) {
         n = max - ds->stage_count;
     }
     if (n == 0U) {
         return 0;
     }
-    wanted = ds->stage_count + n;
-    if (wanted > ds->stage_cap) {
-        size_t cap = (ds->stage_cap == 0U) ? 16U : ds->stage_cap * 2U;
-
-        while (cap < wanted) {
-            cap *= 2U;
-        }
-        grown = (unsigned char *)realloc(ds->stage, cap * sizeof(spotify_album_t));
-        if (grown == NULL) {
-            return -1;
-        }
-        ds->stage = grown;
-        ds->stage_cap = cap;
+    if (tui_grow(&ds->stage, &ds->stage_cap, ds->stage_count + n, sizeof(spotify_album_t)) != 0) {
+        return -1;
     }
     memcpy(ds->stage + ds->stage_count * sizeof(spotify_album_t), items, n * sizeof(spotify_album_t));
     ds->stage_count += n;
     return 0;
 }
 
-/** Sorts what the current series staged and appends it to the list shown. @return false when out of memory. */
+/**
+ * Appends what the current series staged to the list shown, in the order of the table, and frees the stage.
+ * @return false when out of memory (the list is then unchanged; the staged albums are gone all the same).
+ */
 static bool tui_albums_commit(tui_dataset_t *ds)
 {
     spotify_album_t *staged = (spotify_album_t *)(void *)ds->stage;
+    spotify_album_t *list;
+    tui_album_key_t *keys = NULL;
+    const size_t n = ds->stage_count;
+    const size_t room = TUI_LIST_MAX_ITEMS - ds->count;
+    const size_t take = (n < room) ? n : room;
+    bool ok = true;
     size_t i;
-    int rc;
 
-    if (ds->series == SPOTIFY_ALBUM_GROUPS_APPEARS_ON) {
-        for (i = 0U; i < ds->stage_count; ++i) {
-            staged[i].appears_on = true;
-        }
+    if (take > 0U) {
+        keys = (tui_album_key_t *)malloc(n * sizeof(*keys)); /* n <= TUI_LIST_MAX_ITEMS: no overflow */
+        ok = keys != NULL && tui_grow(&ds->items, &ds->capacity, ds->count + take, sizeof(spotify_album_t)) == 0;
     }
-    tui_albums_sort(staged, ds->stage_count);
-    rc = tui_dataset_append(ds, staged, ds->stage_count);
+    if (ok && take > 0U) {
+        for (i = 0U; i < n; ++i) {
+            staged[i].appears_on = (ds->series == SPOTIFY_ALBUM_GROUPS_APPEARS_ON);
+            keys[i].album = &staged[i];
+            keys[i].pos = i;
+        }
+        qsort(keys, n, sizeof(*keys), tui_album_key_cmp);
+        list = (spotify_album_t *)(void *)ds->items;
+        for (i = 0U; i < take; ++i) {
+            list[ds->count + i] = *keys[i].album;
+        }
+        ds->count += take;
+    }
+    free(keys);
     free(ds->stage);
     ds->stage = NULL;
     ds->stage_count = 0U;
     ds->stage_cap = 0U;
-    return rc == 0;
+    return ok;
 }
 
 /**
@@ -752,10 +737,7 @@ static void tui_albums_fail(tui_views_t *v, tui_dataset_t *ds, const char *text)
     if (ds->series == SPOTIFY_ALBUM_GROUPS_APPEARS_ON) {
         (void)tui_albums_commit(ds);
         ds->series = SPOTIFY_ALBUM_GROUPS_ALL;
-        ds->loading_more = false;
-        if (ds->state != TUI_DS_READY) {
-            ds->state = TUI_DS_READY;
-        }
+        ds->state = TUI_DS_READY; /* the own albums (maybe none) are the list */
         tui_set_notice(v, text);
         return;
     }
@@ -773,8 +755,6 @@ static void tui_albums_series_done(tui_views_t *v, tui_dataset_t *ds)
         tui_albums_fail(v, ds, "Out of memory.");
         return;
     }
-    ds->has_next = false;
-    ds->error[0] = '\0';
     if (own) {
         ds->series = SPOTIFY_ALBUM_GROUPS_APPEARS_ON;
         ds->next_offset = 0U;

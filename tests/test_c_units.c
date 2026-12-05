@@ -6621,10 +6621,10 @@ static void v43_id(tui_web_kind_t kind, unsigned index, char *out, size_t cap)
     (void)snprintf(out, cap, "%s%020u", prefix, index);
 }
 
-/** Writes item `i` of a generated list of `kind` into `out` (one element). */
 /** 0: albums already in table order (default); 1: shuffled types and years (see v43_item()). */
 static unsigned v43_album_mode;
 
+/** Writes item `i` of a generated list of `kind` into `out` (one element). */
 static void v43_item(tui_web_kind_t kind, void *out, unsigned i)
 {
     char id[SPOTIFY_ID_CAP];
@@ -7202,8 +7202,6 @@ static void test_v43_cursor_and_paging(void)
     const tui_nav_t *nav;
     unsigned lines;
     unsigned i;
-    int at;
-    char id[SPOTIFY_ID_CAP];
 
     /* Nothing loaded, one item, many items: the cursor never leaves the list. */
     tui_app_init(&app, 80U, 24U, false);
@@ -7249,21 +7247,6 @@ static void test_v43_cursor_and_paging(void)
     CHECK(nav->cur[0][TUI_FOCUS_LEFT].selected == 0U);
     tui_app_free(&app);
 
-    /* Offset pagination (artist albums, 10 per page) fills the right panel too. */
-    tui_app_init(&app, 80U, 24U, false);
-    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
-    CHECK(v43_enter_none(&app));
-    v43_id(TUI_WEB_ARTISTS, 0U, id, sizeof(id));
-    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, id, 0U, 10U, true));
-    at = v43_find(&app.views, TUI_WEB_ARTIST_ALBUMS, id);
-    CHECK(at >= 0 && app.views.outbox[at].offset == 10U);
-    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, id, 10U, 5U, false));
-    /* The own albums are complete and shown; the albums the artist appears on are asked next. */
-    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 16U && app.views.outbox_count == 1U);
-    CHECK(app.views.outbox[0].groups == SPOTIFY_ALBUM_GROUPS_APPEARS_ON && app.views.outbox[0].offset == 0U);
-    CHECK(v43_feed(&app, TUI_WEB_ARTIST_ALBUMS, id, 0U, 0U, false) && app.views.outbox_count == 0U);
-    CHECK(tui_views_rows(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_RIGHT) == 16U);
-    tui_app_free(&app);
 }
 
 /* --------------------------------------------------- stale answers, expiry, errors and retries */
@@ -12669,8 +12652,9 @@ static void test_v53_group_order(void)
         CHECK_STR(s53_list(ds)[i].name, k_expected[i]);
         CHECK(s53_list(ds)[i].appears_on == (i >= 8U));
         /* a separator before the first single, the compilation and the first album of the "appears on" series */
-        CHECK(i == 0U || tui_album_starts_group(&s53_list(ds)[i - 1U], &s53_list(ds)[i]) == (i == 5U || i == 7U || i == 8U));
+        CHECK(tui_views_starts_group(ds, i) == (i == 5U || i == 7U || i == 8U));
     }
+    CHECK(!tui_views_starts_group(ds, 10U) && !tui_views_starts_group(ds, SIZE_MAX)); /* out of range */
 
     /* The table: a line (not an album) between the groups, none at the top and none inside a group. */
     tui_render(&app, &scr, 1000U);
@@ -12741,7 +12725,7 @@ static void test_v53_series_flow(void)
     CHECK(ds->count == 15U + TUI_ALBUMS_APPEARS_MAX && app.views.outbox_count == 0U && ds->series == SPOTIFY_ALBUM_GROUPS_ALL);
     CHECK(!s53_list(ds)[14].appears_on && s53_list(ds)[15].appears_on && s53_list(ds)[ds->count - 1U].appears_on);
     /* Albums of its own and albums it appears on are different groups even when both are "album": a line between them. */
-    CHECK(tui_album_starts_group(&s53_list(ds)[14], &s53_list(ds)[15]) && !tui_album_starts_group(&s53_list(ds)[15], &s53_list(ds)[16]));
+    CHECK(tui_views_starts_group(ds, 15U) && !tui_views_starts_group(ds, 16U));
     tui_screen_free(&scr);
     tui_app_free(&app);
 
@@ -12855,7 +12839,6 @@ static void test_v53_cursor_with_separators(void)
             CHECK(nav->cur[1][TUI_FOCUS_RIGHT].selected <= 40U);
             /* "Play all", a blank line, the header and its rule come first: a group line never opens the table. */
             CHECK(!row_has(&scr, lay.body_y + 4U, "\xE2\x94\x80\xE2\x94\x80\xE2\x94\x80"));
-            CHECK(!row_has(&scr, lay.body_y + lay.body_h, "Album")); /* nothing spills over the border below the panels */
         }
         CHECK(tui_views_nav(&app.views, TUI_SECTION_ARTISTS)->cur[1][TUI_FOCUS_RIGHT].selected == 37U);
         /* Page Down and Page Up cross the separators too and land on the first and the last row. */

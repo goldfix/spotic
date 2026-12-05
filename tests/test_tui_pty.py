@@ -1673,10 +1673,10 @@ async def test_albums_are_grouped_by_type_newest_first_with_a_line_between_the_g
     assert compilation == singles[-1] + 2 and appears == [compilation + 2, compilation + 3, compilation + 4]
     lines = session.snapshot().split("\n")
     for y in (rows[-1] + 1, singles[-1] + 1, compilation + 1):
-        assert "\u2500\u2500\u2500" in lines[y] and "Album" not in lines[y].split("\u2502")[-1]
+        assert "\u2500\u2500\u2500" in lines[y].split("\u2502")[2] and "Album" not in lines[y].split("\u2502")[2]
     assert "Single" in lines[singles[0]] and "Compil." in lines[compilation] and "Album" in lines[rows[0]]
     assert "2024" in lines[rows[0]] and "2010" in lines[rows[-1]] and "2025" in lines[appears[0]]
-    # The cursor goes over the lines: from "Play all" down to the single is eleven albums away, and Enter plays that single only.
+    # The cursor walks over the lines: from "Play all", twelve steps down is the first single (Album 3), and Enter opens it.
     for _ in range(len(albums) + 1):
         session.send(KEY_DOWN)
     session.send(b"\r")

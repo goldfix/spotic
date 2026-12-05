@@ -98,12 +98,13 @@ typedef struct {
     uint64_t inflight_id;     /**< request_id awaited, 0 when none. */
     uint32_t *orig;           /**< Artists list only: where each item stood in the order Spotify sent it (capacity >= `count`). */
     /* The albums of an artist are never shown page by page: every page goes to `stage`, and when a series is
-     * complete the staged albums are sorted (see tui_album_starts_group()) and moved into `items`. */
+     * complete the staged albums are sorted (see tui_views_starts_group()) and moved into `items`; `has_next`
+     * stays false, the views ask for the next page by themselves. */
     unsigned char *stage;
     size_t stage_count;
     size_t stage_cap;
     spotify_album_groups_t series; /**< Series being loaded: OWN, then APPEARS_ON; SPOTIFY_ALBUM_GROUPS_ALL = none (done, or not an albums list). */
-    uint64_t loaded_at_ms;    /**< When the first page arrived (TTL). */
+    uint64_t loaded_at_ms;    /**< When the first page arrived (TTL; the albums of an artist: the last page). */
     uint64_t last_used;       /**< LRU stamp. */
     char error[TUI_WEB_ERROR_CAP];
 } tui_dataset_t;
@@ -206,11 +207,12 @@ int tui_dataset_append(tui_dataset_t *ds, const void *items, size_t n);
 void tui_cache_free(tui_cache_t *cache);
 
 /**
- * @brief True when `cur` is the first album of a group (Albums, Singles, Compilations, then the albums the artist only
- *        appears on) and `prev` is not of the same one: the table draws a separator line between them.
+ * @brief True when item `index` of `ds` is an album that starts a group (Albums, Singles, Compilations, then the
+ *        albums the artist only appears on) other than the one of the item before it: the table draws a separator
+ *        line above it, and the views count that line. False for any other list, for index 0 and out of range.
  *        The albums list is sorted by that group, then by release date, newest first.
  */
-bool tui_album_starts_group(const spotify_album_t *prev, const spotify_album_t *cur);
+bool tui_views_starts_group(const tui_dataset_t *ds, size_t index);
 
 /** @brief Number of datasets currently stored. */
 size_t tui_cache_count(const tui_cache_t *cache);
