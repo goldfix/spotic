@@ -637,8 +637,16 @@ static spotify_status_t spotify_token_http_error(const http_response_t *resp, ch
         return SPOTIFY_ERR_NETWORK;
     }
     if (resp->status_code == 429) {
-        (void)snprintf(message, sizeof(message),
-                       "Spotify rate limit exceeded (HTTP 429). Retry after %us.", (unsigned)resp->retry_after_s);
+        char wait[32];
+
+        spotify_format_wait(wait, sizeof(wait), resp->retry_after_s);
+        if (resp->retry_after_s >= 60U) {
+            (void)snprintf(message, sizeof(message), "Spotify rate limit exceeded (HTTP 429). Retry after %us (about %s).",
+                           (unsigned)resp->retry_after_s, wait);
+        } else {
+            (void)snprintf(message, sizeof(message), "Spotify rate limit exceeded (HTTP 429). Retry after %us.",
+                           (unsigned)resp->retry_after_s);
+        }
     } else if (spotify_parse_oauth_error(resp->body, resp->body_len, code, sizeof(code), description,
                                          sizeof(description))) {
         (void)snprintf(message, sizeof(message), "Spotify rejected the request (HTTP %ld): %s%s%s",

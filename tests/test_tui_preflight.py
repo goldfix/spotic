@@ -149,6 +149,27 @@ async def test_tui_rejects_options_of_other_commands(sdir: Path, args: tuple[str
     assert not (sdir / "data" / "pid.record").exists()
 
 
+@pytest.mark.parametrize("value", ["abc", "-1", "60001", "1.5", "1500ms", " 5"])
+async def test_tui_refuses_a_bad_web_pause(sdir: Path, value: str) -> None:
+    code, out, err = await tui(sdir, env={"SPOTIC_WEB_MIN_GAP_MS": value})
+
+    assert code == 1
+    assert "SPOTIC_WEB_MIN_GAP_MS must be between 0 and 60000" in err
+    assert "preflight ok" not in out
+    assert not (sdir / "data" / "pid.record").exists()  # refused before anything is started
+
+
+@pytest.mark.parametrize("value", ["", "0", "1500", "60000"])
+async def test_tui_accepts_a_web_pause(sdir: Path, value: str) -> None:
+    write_login(sdir)
+    with MockWebApi() as api:
+        env = {"SPOTIC_ACCOUNTS_URL": api.base_url, "SPOTIC_WEB_API_URL": api.base_url, "SPOTIC_WEB_MIN_GAP_MS": value}
+        code, out, err = await tui(sdir, env=env)
+
+    assert code == 0, err
+    assert "preflight ok" in out
+
+
 async def test_tui_rejects_a_command_argument(sdir: Path) -> None:
     code, _out, err = await tui(sdir, "extra")
 

@@ -160,6 +160,20 @@ const cJSON *spotify_json_array(const cJSON *object, const char *key)
     return cJSON_IsArray(item) ? item : NULL;
 }
 
+void spotify_format_wait(char *out, size_t cap, uint32_t seconds)
+{
+    if (out == NULL || cap == 0U) {
+        return;
+    }
+    if (seconds < 60U) {
+        (void)snprintf(out, cap, "%us", (unsigned)seconds);
+    } else if (seconds < 3600U) {
+        (void)snprintf(out, cap, "%um %us", (unsigned)(seconds / 60U), (unsigned)(seconds % 60U));
+    } else {
+        (void)snprintf(out, cap, "%uh %um", (unsigned)(seconds / 3600U), (unsigned)((seconds % 3600U) / 60U));
+    }
+}
+
 void spotify_set_error(char *err, size_t err_cap, const char *message)
 {
     size_t i = 0U;

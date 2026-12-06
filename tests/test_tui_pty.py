@@ -40,6 +40,7 @@ Coverage map (spec 4.2 sections 2.3, 2.4, 2.5, 3 and 4.3; spec 4.3 sections 2 an
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import re
 import shutil
@@ -60,6 +61,7 @@ from mock_web_api import (
     QUIRK_PLAYLIST_HIDDEN_404,
     QUIRK_PLAYLIST_NOT_FOUND,
     QUIRK_RATE_LIMITED,
+    QUIRK_RATE_LIMITED_LONG,
     QUIRK_SEARCH_NULLS,
     QUIRK_SEARCH_OMITS_SECTIONS,
     QUIRK_SERVER_ERROR,
@@ -166,7 +168,8 @@ def webapi() -> Iterator[MockWebApi]:
 
 def web_env(api: MockWebApi | None = None) -> dict[str, str]:
     server = api if api is not None else WEB_API[-1]
-    return {"SPOTIC_WEB_API_URL": server.base_url, "SPOTIC_ACCOUNTS_URL": server.base_url}
+    # The pause between two requests (10 s by default) would only slow the tests down: the one that checks it asks for its own.
+    return {"SPOTIC_WEB_API_URL": server.base_url, "SPOTIC_ACCOUNTS_URL": server.base_url, "SPOTIC_WEB_MIN_GAP_MS": "0"}
 
 
 @pytest.fixture
@@ -798,6 +801,46 @@ async def test_podcasts_descriptions_and_episodes(sdir: Path, soloist: MockSoloi
 
 
 # ------------------------------------------------------------------------- Web API trouble
+
+
+async def test_a_rate_limit_while_the_albums_load_shows_the_reason_and_the_wait(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi(quirk=QUIRK_RATE_LIMITED) as limited:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(limited))
+        assert await until(session, "Artist 14")
+        session.send(KEY_DOWN)
+        session.send(b"\r")
+        assert await until(session, "Retry after 17s")  # the panel says why it is empty, not just "Loading..."
+        text = session.snapshot()
+        assert "rate limit" in text and "Loading" not in text
+        assert len(limited.requests_to("/v1/artists/" + make_id("artist", 1) + "/albums")) == 1
+
+        # Opening the artist again inside the wait is answered locally: the reason becomes the countdown, Spotify hears nothing.
+        session.send(KEY_ESC)
+        session.send(b"\r")
+        assert await until(session, "waiting")
+        await asyncio.sleep(0.3)
+        assert len(limited.requests_to("/v1/artists/" + make_id("artist", 1) + "/albums")) == 1
+
+
+async def test_a_long_rate_limit_is_obeyed_whole_and_shown_in_hours(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    with MockWebApi(quirk=QUIRK_RATE_LIMITED_LONG) as limited:
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(limited))
+        assert await until(session, "Artist 14")
+        session.send(KEY_DOWN)
+        session.send(b"\r")
+        assert await until(session, lambda t: "Retry after 17098s" in t and "(about 4h 44m)" in t)
+        assert len(limited.requests_to("/v1/artists/" + make_id("artist", 1) + "/albums")) == 1
+
+        # Whatever is asked next is answered here with the time that is left, in hours: it is not capped at a few minutes.
+        session.send(KEY_ESC)
+        session.send(b"\r")
+        assert await until(session, lambda t: "rate limit reached" in t and "4h 44m" in t)
+        session.send(KEY_ESC)
+        session.send(b"p")  # another section: the block is global
+        session.send(b"\r")
+        assert await until(session, lambda t: "rate limit reached" in t and "4h 4" in t)
+        await asyncio.sleep(0.3)
+        assert len(limited.api_requests()) == 1
 
 
 async def test_web_api_rate_limit_is_reported_and_enter_retries_locally(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
@@ -1649,6 +1692,26 @@ def _line_of(session: PtySession, pattern: str) -> int:
         if y >= 5 and re.search(pattern, line):
             return y
     return -1
+
+
+@pytest.mark.parametrize(("gap", "least"), [("600", 0.55), ("", 9.9)])  # an empty value means the default: 10 s
+async def test_the_requests_to_spotify_keep_a_pause_between_them(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi, gap: str, least: float
+) -> None:
+    """Opening an artist makes three requests in a row (two pages of albums and the "appears on" one): each one starts
+    at least the pause after the end of the one before."""
+    session = launch_explicit(sessions, sdir, soloist, rows=40, env={**web_env(), "SPOTIC_WEB_MIN_GAP_MS": gap})
+    assert await until(session, "Artist 14")
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Artist 1 / Albums")
+    assert await until(session, "Loading albums")  # the pause is not an error: the panel keeps saying Loading
+    assert await until(session, "Appears 2", 40.0)
+    calls = [r for r in webapi.api_requests() if r.path == "/v1/artists/" + make_id("artist", 1) + "/albums"]
+    assert len(calls) == 3
+    gaps = [b.at - a.at for a, b in itertools.pairwise(calls)]
+    assert all(spacing >= least for spacing in gaps), gaps
+    assert "rate limit" not in session.snapshot()
 
 
 async def test_albums_are_grouped_by_type_newest_first_with_a_line_between_the_groups(

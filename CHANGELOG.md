@@ -173,6 +173,19 @@ prima di lanciare la skill `release-packager`.
 - `LIBRARY_ADD_*`, `library_store_add_*` e `library_store_remove_*` per `id`.
 
 ### Modificato
+- Il TUI aspetta almeno 1,5 secondi tra una richiesta a Spotify e la successiva (pagine di una lista lunga, sync, qualunque
+  richiesta; la prima dopo una pausa parte subito, `Q` interrompe l'attesa, le risposte locali dopo un 429 non
+  aspettano): il limite di frequenza di Spotify (`Spotify rate limit reached: waiting 280s...`) si raggiungeva aprendo
+  pochi artisti con molti album. `SPOTIC_WEB_MIN_GAP_MS` (0-60000) cambia la pausa. Le liste di dettaglio (album,
+  tracce, elementi di playlist, episodi) restano in memoria 1 ora invece di 5 minuti. Un 429 continua a mostrare nel
+  pannello il motivo e l'attesa (`Retry after Ns`), mentre l'attesa tra le pagine mostra solo `Loading...`.
+- La pausa tra due richieste a Spotify passa da 1,5 a 10 secondi (`SPOTIC_WEB_MIN_GAP_MS` resta modificabile, 0-60000,
+  predefinito 10000): un artista con molti album compare una pagina da 10 album ogni 10 s.
+- Dopo un HTTP 429 il TUI rispetta l'intero `Retry-After` (prima smetteva di aspettare dopo 300 s e riprovava, cosi'
+  il messaggio "waiting 114s" non diceva il tempo vero: Spotify aveva chiesto 4 ore e 53 minuti). Il blocco e'
+  globale: nessuna richiesta parte verso Spotify finche' non e' scaduto e ogni richiesta riceve subito `waiting 4h 44m
+  before the next request`. Il messaggio di Spotify mostra anche il tempo leggibile (`Retry after 17098s (about 4h
+  44m).`, anche nella CLI e nel rinnovo del token) quando l'attesa e' di un minuto o piu'.
 - Gli album di un artista sono raggruppati per tipologia (Album, Single, Compilation e, in fondo, quelli in cui l'artista compare soltanto: al massimo 100) e ordinati dal piu' recente al piu' vecchio dentro ogni gruppo, con una riga di separazione tra i gruppi. Per poterli ordinare si scaricano **tutte** le pagine prima di mostrare la lista (`Loading albums... N`): due serie di richieste, `include_groups=album,single,compilation` e poi `include_groups=appears_on` (Spotify non manda piu' `album_group`); la seconda arriva in coda, a lista gia' visibile. Se una pagina fallisce, Esc e Invio sull'artista riprendono da quella pagina. La CLI `artist-albums` non cambia.
 - Gli album di un artista hanno le colonne `Title | Type | Tracks | Year`: tipologia (`Album`, `Single`, `Compil.`) e numero di tracce (`n/a` se mancano). In un pannello stretto spariscono prima `Tracks` poi `Type` (il titolo ha sempre almeno 10 colonne); `tui_panels_columns()` gestisce fino a 4 colonne, una larghezza 0 e' una colonna nascosta.
 - Playlists e Podcasts sono mostrati in ordine alfabetico (maiuscole ASCII ignorate, lettere accentate dopo la `z`, parita' nell'ordine

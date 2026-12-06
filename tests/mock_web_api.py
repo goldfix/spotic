@@ -11,6 +11,7 @@ protocol rule implemented in ``spotic`` can be tested on its accepted *and* its 
 * ``refresh_no_rotate``      the refresh answer omits ``refresh_token``
 * ``refresh_revoked``        API answers 401 and the refresh is rejected with ``invalid_grant``
 * ``rate_limited_429``       API answers 429 with ``Retry-After: 17``
+* ``rate_limited_long``     API answers 429 with ``Retry-After: 17098`` (about 4 h 44 m)
 * ``playlist_forbidden_403`` ``GET /v1/playlists/{id}/items`` answers 403
 * ``broken_next_url``        ``/v1/me/playlists`` ``next`` points to the removed users endpoint
 * ``playlist_null_and_mixed`` playlist items hold a null item, a track and an episode
@@ -46,6 +47,7 @@ QUIRK_EXPIRED_TOKEN_ONCE = "expired_token_once"  # noqa: S105 - quirk name, not 
 QUIRK_REFRESH_NO_ROTATE = "refresh_no_rotate"
 QUIRK_REFRESH_REVOKED = "refresh_revoked"
 QUIRK_RATE_LIMITED = "rate_limited_429"
+QUIRK_RATE_LIMITED_LONG = "rate_limited_long"
 QUIRK_PLAYLIST_FORBIDDEN = "playlist_forbidden_403"
 QUIRK_PLAYLIST_NOT_FOUND = "playlist_not_found_404"
 QUIRK_BROKEN_NEXT_URL = "broken_next_url"
@@ -69,6 +71,7 @@ AUTH_CODE = "AUTHCODE-123"
 INITIAL_ACCESS_TOKEN = "AT-0"  # noqa: S105 - fake token for the mock
 INITIAL_REFRESH_TOKEN = "RT-0"  # noqa: S105 - fake token for the mock
 RETRY_AFTER_SECONDS = 17
+RETRY_AFTER_LONG_SECONDS = 17098
 GRANTED_SCOPES = "user-library-read playlist-read-private playlist-read-collaborative user-follow-read user-read-playback-position"
 ALBUM_TOTAL = 48
 PLAYLIST_TOTAL = 12
@@ -121,6 +124,7 @@ class RecordedRequest:
     query: dict[str, list[str]]
     headers: dict[str, str]
     body: str
+    at: float = 0.0  # time.monotonic() when the request arrived
 
 
 @dataclass
@@ -199,7 +203,7 @@ class MockWebApi:
         body = handler.rfile.read(length).decode("utf-8", errors="replace") if length else ""
         headers = {key.lower(): value for key, value in handler.headers.items()}
         with self._lock:
-            self.requests.append(RecordedRequest(method, split.path, parse_qs(split.query), headers, body))
+            self.requests.append(RecordedRequest(method, split.path, parse_qs(split.query), headers, body, time.monotonic()))
         try:
             if split.path == "/api/token" and method == "POST":
                 self._token(handler, body)
@@ -293,6 +297,14 @@ class MockWebApi:
                 429,
                 {"error": {"status": 429, "message": "API rate limit exceeded"}},
                 {"Retry-After": str(RETRY_AFTER_SECONDS)},
+            )
+            return
+        if quirk == QUIRK_RATE_LIMITED_LONG:
+            self._json(
+                handler,
+                429,
+                {"error": {"status": 429, "message": "API rate limit exceeded"}},
+                {"Retry-After": str(RETRY_AFTER_LONG_SECONDS)},
             )
             return
         if quirk == QUIRK_SERVER_ERROR:

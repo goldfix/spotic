@@ -940,6 +940,26 @@ static bool spotic_endpoint_given(const spotic_cli_options_t *options)
            (port != NULL && port[0] != '\0');
 }
 
+/**
+ * Reads SPOTIC_WEB_MIN_GAP_MS (0..TUI_WEB_MIN_GAP_MAX_MS): the pause between two requests of the TUI to Spotify. Unset or
+ * empty gives TUI_WEB_MIN_GAP_MS. @return 0, or -1 after printing why the value is refused.
+ */
+static int spotic_web_min_gap(uint32_t *out)
+{
+    const char *text = getenv("SPOTIC_WEB_MIN_GAP_MS");
+    unsigned long value = 0UL;
+
+    *out = (uint32_t)TUI_WEB_MIN_GAP_MS;
+    if (text == NULL || text[0] == '\0') {
+        return 0;
+    }
+    if (spotic_parse_bounded("SPOTIC_WEB_MIN_GAP_MS", text, 0UL, (unsigned long)TUI_WEB_MIN_GAP_MAX_MS, &value) != 0) {
+        return -1;
+    }
+    *out = (uint32_t)value;
+    return 0;
+}
+
 /** `spotic` without a command: checks, then the interactive UI. Returns the process exit code. */
 static int spotic_run_tui(const spotic_cli_options_t *options, const spotic_dirs_t *dirs, bool have_root,
                           bool have_data)
@@ -954,8 +974,12 @@ static int spotic_run_tui(const spotic_cli_options_t *options, const spotic_dirs
     spotify_config_t web_config;
     char web_err[SPOTIFY_ERR_CAP];
     tui_app_env_t env;
+    uint32_t web_gap_ms;
     int exit_code;
 
+    if (spotic_web_min_gap(&web_gap_ms) != 0) {
+        return SPOTIC_EXIT_USAGE;
+    }
     if (!preflight_only && !platform_tui_is_tty()) {
         fputs("spotic: interactive terminal required for TUI (run 'spotic --help' for CLI commands)\n", stderr);
         return SPOTIC_EXIT_USAGE;
@@ -1006,7 +1030,7 @@ static int spotic_run_tui(const spotic_cli_options_t *options, const spotic_dirs
             } else if (tui_soloist_start(&worker, &worker_config) != 0) {
                 fputs("spotic: cannot start the Soloist session thread\n", stderr);
                 exit_code = SPOTIC_EXIT_PROTOCOL;
-            } else if (tui_web_start(&web, &web_config) != 0) {
+            } else if (tui_web_start(&web, &web_config, web_gap_ms) != 0) {
                 fputs("spotic: cannot start the Web API thread\n", stderr);
                 tui_soloist_stop(&worker);
                 exit_code = SPOTIC_EXIT_PROTOCOL;

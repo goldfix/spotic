@@ -69,10 +69,13 @@ state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
 
 - The panels show your library, fetched from the Web API without ever blocking the UI: followed artists (and their
   albums and tracks), playlists, podcasts (and their episodes) and a Radio list. `Enter` opens the next level or plays,
-  `Esc` goes back; every list loads more pages as you scroll, and what was already loaded is kept for five minutes so
+  `Esc` goes back; every list loads more pages as you scroll, and what was already loaded is kept for one hour so
   coming back is instant. See [Terminal UI](#terminal-ui).
 - `spotic` keeps one Web API thread: slow answers never freeze the screen or the playback keys, an HTTP 429 shows its
-  `Retry-After` and is not retried before it has passed, and quitting does not wait for a request in flight.
+  `Retry-After` (also in hours and minutes when it is long) and blocks **every** request to Spotify until it has
+  passed, however many hours that is, answering locally with the time left; quitting does not wait for a request in flight. To stay
+  well below Spotify's rate limit it also waits at least 10 s between two requests (pages of a long list, a sync,
+  anything), which is why an artist with many albums fills in slowly, one page of 10 albums every 10 s (`Loading albums... N`).
 
 **Iteration 4.4 - search inside the TUI (closes Iteration 4)**
 
@@ -449,6 +452,10 @@ Environment overrides meant for the test suite: `SPOTIC_WEB_API_URL` and `SPOTIC
 the two Spotify origins. Only `https://api.spotify.com`, `https://accounts.spotify.com` and plain-HTTP
 `http://127.0.0.1:<port>` / `http://localhost:<port>` origins are accepted (exit `1` otherwise).
 
+`SPOTIC_WEB_MIN_GAP_MS` (0 to 60000, default 10000) sets the pause the TUI keeps between two requests to Spotify; the test
+suite sets it to 0. Anything else is refused with exit `1` before the terminal is touched. Lowering it only makes a
+429 more likely.
+
 ### Terminal UI
 
 ```text
@@ -515,7 +522,9 @@ is refused locally until `Retry-After` has passed.
 
 The three root lists (followed artists, playlists, podcasts; Radio shows the artists) are the content of
 `<spotic-dir>/library.json` (see [Directory layout](#directory-layout)). Albums, tracks, playlist items and episodes are
-still read live from the Web API when you open them, and kept in memory for five minutes.
+still read live from the Web API when you open them, and kept in memory for one hour (32 lists at most; the least
+recently used goes first). Leaving and coming back inside that hour asks Spotify for nothing; the cache is not kept on
+disk.
 
 `Y` starts the sync from any section and level (the keys `Q` and `Ctrl+C` still quit; everything else waits until it
 finishes, and a box shows `Fetching Artists... (50 loaded)`, then Playlists, then Podcasts). Pages are requested one at a

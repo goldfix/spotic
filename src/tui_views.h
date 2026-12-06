@@ -63,7 +63,7 @@ typedef enum {
 
 #define TUI_CACHE_DETAIL_CAP 32U       /**< Album/track/item/episode lists kept in memory. */
 #define TUI_CACHE_ROOT_CAP 3U          /**< The artists, playlists and shows lists (never evicted). */
-#define TUI_CACHE_TTL_MS 300000U       /**< Five minutes. */
+#define TUI_CACHE_TTL_MS 3600000U      /**< One hour: Spotify's rate limit is the scarce resource, the lists change rarely. */
 #define TUI_LIST_MAX_ITEMS 2000U       /**< A list never grows beyond this many items. */
 #define TUI_PRELOAD_MARGIN 3U          /**< Next page is requested when the cursor is this close to the end. */
 /** Albums an artist "appears on" that are kept, after the artist's own ones (they can be thousands). */

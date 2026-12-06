@@ -236,12 +236,39 @@ static bool tui_web_publish(tui_web_t *w, const tui_web_result_t *res)
     return stored;
 }
 
+/**
+ * Waits until `ready_at_ms` (the end of the last request plus the pause) so that two requests to Spotify are never
+ * closer than that. @return false when the worker was stopped meanwhile.
+ */
+static bool tui_web_pace(tui_web_t *w, uint64_t ready_at_ms)
+{
+    bool go = true;
+
+    platform_mutex_lock(&w->mutex);
+    for (;;) {
+        const uint64_t now = platform_now_ms();
+
+        if (w->stop) {
+            go = false;
+            break;
+        }
+        if (now >= ready_at_ms) {
+            break;
+        }
+        /* A post wakes the wait too: the loop simply goes back to sleep for what is left. */
+        (void)platform_cond_wait_ms(&w->cond, &w->mutex, (uint32_t)(ready_at_ms - now));
+    }
+    platform_mutex_unlock(&w->mutex);
+    return go;
+}
+
 static void tui_web_thread(void *arg)
 {
     tui_web_t *w = (tui_web_t *)arg;
     spotify_credentials_t creds;
     bool have_creds = false;
     uint64_t blocked_until_ms = 0U;
+    uint64_t ready_at_ms = 0U; /* when the next call to Spotify may start */
 
     memset(&creds, 0, sizeof(creds));
     http_client_set_abort_check(tui_web_abort_check, w);
@@ -275,13 +302,18 @@ static void tui_web_thread(void *arg)
         now = platform_now_ms();
         if (now < blocked_until_ms) {
             const unsigned wait_s = (unsigned)((blocked_until_ms - now + 999U) / 1000U);
+            char wait_text[32];
 
             res.status = SPOTIFY_ERR_PROTOCOL;
             res.http_status = 429L;
             res.retry_after_s = wait_s;
+            spotify_format_wait(wait_text, sizeof(wait_text), wait_s);
             (void)snprintf(res.error, sizeof(res.error),
-                           "Spotify rate limit reached: waiting %us before the next request.", wait_s);
+                           "Spotify rate limit reached: waiting %s before the next request.", wait_text);
         } else {
+            if (!tui_web_pace(w, ready_at_ms)) {
+                break; /* `res` holds nothing yet */
+            }
             if (!have_creds || !spotify_credentials_token_valid(&creds, platform_unix_time_s())) {
                 have_creds = (spotify_auth_ensure_valid_token(&w->config, &creds, res.error, sizeof(res.error)) ==
                               SPOTIFY_OK);
@@ -302,12 +334,10 @@ static void tui_web_thread(void *arg)
                     if (block_s == 0U) {
                         block_s = 1U;
                     }
-                    if (block_s > TUI_WEB_MAX_BLOCK_S) {
-                        block_s = TUI_WEB_MAX_BLOCK_S;
-                    }
                     blocked_until_ms = platform_now_ms() + (uint64_t)block_s * 1000U;
                 }
             }
+            ready_at_ms = platform_now_ms() + w->min_gap_ms; /* also after a failed login: it was a call too */
         }
         if (!tui_web_publish(w, &res)) {
             tui_web_result_free(&res);
@@ -320,9 +350,10 @@ static void tui_web_thread(void *arg)
 
 /* --------------------------------------------------------------------- API */
 
-int tui_web_start(tui_web_t *w, const spotify_config_t *config)
+int tui_web_start(tui_web_t *w, const spotify_config_t *config, uint32_t min_gap_ms)
 {
     memset(w, 0, sizeof(*w));
+    w->min_gap_ms = (min_gap_ms > TUI_WEB_MIN_GAP_MAX_MS) ? TUI_WEB_MIN_GAP_MAX_MS : min_gap_ms;
     w->config = *config;
     w->config.error_info = &w->error_info;
     if (platform_mutex_init(&w->mutex) != 0) {

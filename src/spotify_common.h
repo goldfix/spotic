@@ -77,6 +77,12 @@ const cJSON *spotify_json_object(const cJSON *object, const char *key);
 /** @brief Returns the member `key` when it is a JSON array, else NULL (also for a NULL `object`). */
 const cJSON *spotify_json_array(const cJSON *object, const char *key);
 
+/**
+ * @brief Writes a short human waiting time: `45s`, `2m 5s`, `4h 44m` (never rounds up; 0 gives `0s`).
+ * @param out Destination, always terminated when `cap` > 0 (no-op when `out` is NULL or `cap` is 0).
+ */
+void spotify_format_wait(char *out, size_t cap, uint32_t seconds);
+
 /** @brief Stores a formatted message in `err` (no-op when `err` is NULL); never overflows. */
 void spotify_set_error(char *err, size_t err_cap, const char *message);
 

@@ -855,8 +855,17 @@ static spotify_status_t spotify_api_http_error(const http_response_t *resp, long
         (void)snprintf(message, sizeof(message),
                        "Spotify rejected the Web API session (HTTP 401). Run: spotic auth-login");
     } else if (code == 429) {
-        (void)snprintf(message, sizeof(message), "Spotify Web API rate limit exceeded (HTTP 429). Retry after %us.",
-                       (unsigned)resp->retry_after_s);
+        char wait[32];
+
+        spotify_format_wait(wait, sizeof(wait), resp->retry_after_s);
+        if (resp->retry_after_s >= 60U) {
+            (void)snprintf(message, sizeof(message),
+                           "Spotify Web API rate limit exceeded (HTTP 429). Retry after %us (about %s).",
+                           (unsigned)resp->retry_after_s, wait);
+        } else {
+            (void)snprintf(message, sizeof(message), "Spotify Web API rate limit exceeded (HTTP 429). Retry after %us.",
+                           (unsigned)resp->retry_after_s);
+        }
     } else if (code >= 500) {
         (void)snprintf(message, sizeof(message), "the Spotify Web API is unavailable (HTTP %ld)", code);
         spotify_set_error(err, err_cap, message);

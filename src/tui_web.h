@@ -14,9 +14,15 @@
  * Credentials live only inside the thread: they are loaded (and refreshed when they are about to
  * expire) on the first request and wiped with spotify_credentials_wipe() on every way out.
  *
- * After an HTTP 429 the worker stops sending for the advertised `Retry-After` (at most
- * TUI_WEB_MAX_BLOCK_S): requests posted meanwhile are answered at once with a "rate limit" error, so a
- * key held down cannot hammer Spotify.
+ * The worker also paces itself: between two requests to Spotify (the token refresh counts as one) at least `min_gap_ms`
+ * pass, whoever asked for them (the pages of a long list, a sync, a key pressed twice), so a burst can never trip
+ * Spotify's rate limit. The first request after a pause goes out at once; the wait ends early when the worker is
+ * stopped. Answers given locally (see below) are not requests and are not delayed.
+ *
+ * After an HTTP 429 the worker stops sending for the whole advertised `Retry-After` (already capped at
+ * SPOTIC_MAX_RETRY_AFTER_S, 24 hours, by the header parser), for every kind of request: requests posted meanwhile
+ * are answered at once with a "rate limit" error that says how long is left, so a key held down, or a retry after a
+ * few minutes, cannot hammer Spotify and renew the penalty.
  *
  * tui_web_stop() aborts a transfer in progress (http_client_set_abort_check()), so quitting never has
  * to wait for a slow answer longer than libcurl's next progress poll (about a second).
@@ -32,8 +38,10 @@
 #define TUI_WEB_QUEUE_CAP 16U
 #define TUI_WEB_RESULT_CAP 8U
 #define TUI_WEB_ERROR_CAP 256U
-/** Longest time the worker stays silent after a 429, whatever Spotify asks for. */
-#define TUI_WEB_MAX_BLOCK_S 300U
+/** Default pause between the end of a request to Spotify and the start of the next one (any kind of request). */
+#define TUI_WEB_MIN_GAP_MS 10000U
+/** Largest pause that can be asked for (SPOTIC_WEB_MIN_GAP_MS). */
+#define TUI_WEB_MIN_GAP_MAX_MS 60000U
 
 /** What a request fetches. */
 typedef enum {
@@ -100,6 +108,7 @@ typedef struct {
     platform_mutex_t mutex;
     platform_cond_t cond;
     platform_thread_t thread;
+    uint32_t min_gap_ms;
     bool started;
     bool stop; /* under mutex */
     tui_web_request_t queue[TUI_WEB_QUEUE_CAP];
@@ -133,9 +142,11 @@ void tui_web_result_free(tui_web_result_t *res);
  * @brief Starts the thread.
  * @param w Worker (initialised here).
  * @param config Web API configuration, copied. Its `error_info` is replaced by the worker's own.
+ * @param min_gap_ms Pause between two requests to Spotify (TUI_WEB_MIN_GAP_MS; 0 = none, for tests); values above
+ *        TUI_WEB_MIN_GAP_MAX_MS are cut to it.
  * @return 0 on success, -1 when the thread cannot be created.
  */
-int tui_web_start(tui_web_t *w, const spotify_config_t *config);
+int tui_web_start(tui_web_t *w, const spotify_config_t *config, uint32_t min_gap_ms);
 
 /**
  * @brief Queues a request.

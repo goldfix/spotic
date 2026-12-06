@@ -51,12 +51,14 @@ from mock_web_api import (
     QUIRK_PLAYLIST_FORBIDDEN,
     QUIRK_PLAYLIST_NULL_AND_MIXED,
     QUIRK_RATE_LIMITED,
+    QUIRK_RATE_LIMITED_LONG,
     QUIRK_REDIRECT_302,
     QUIRK_REFRESH_NO_ROTATE,
     QUIRK_REFRESH_REVOKED,
     QUIRK_SEARCH_NULLS,
     QUIRK_SEARCH_OMITS_SECTIONS,
     QUIRK_SERVER_ERROR,
+    RETRY_AFTER_LONG_SECONDS,
     RETRY_AFTER_SECONDS,
     MockWebApi,
     make_id,
@@ -886,6 +888,14 @@ async def test_playlist_null_and_mixed_items(sdir: Path) -> None:
         items = json.loads(out)["items"]
         assert [item["item_type"] for item in items] == ["track", "episode"]
         assert items[1]["subtitle"] == "Low Level FM" and items[0]["is_local"] is False
+
+
+async def test_a_long_rate_limit_is_also_told_in_hours(sdir: Path) -> None:
+    with MockWebApi(quirk=QUIRK_RATE_LIMITED_LONG) as api:
+        write_credentials(sdir)
+        code, _, err = await web(sdir, api, "albums")
+        assert code == 3
+        assert f"Retry after {RETRY_AFTER_LONG_SECONDS}s (about 4h 44m)" in err
 
 
 async def test_rate_limit_reports_retry_after(sdir: Path) -> None:

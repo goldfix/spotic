@@ -2007,6 +2007,34 @@ static void test_http_retry_after(void)
     CHECK(http_parse_retry_after_header("Retry-After: 5999", 14U, &seconds) && seconds == 5U);
 }
 
+static void test_format_wait(void)
+{
+    char out[32];
+    char tiny[4];
+
+    spotify_format_wait(out, sizeof(out), 0U);
+    CHECK_STR(out, "0s");
+    spotify_format_wait(out, sizeof(out), 59U);
+    CHECK_STR(out, "59s");
+    spotify_format_wait(out, sizeof(out), 60U);
+    CHECK_STR(out, "1m 0s");
+    spotify_format_wait(out, sizeof(out), 125U);
+    CHECK_STR(out, "2m 5s");
+    spotify_format_wait(out, sizeof(out), 3599U);
+    CHECK_STR(out, "59m 59s");
+    spotify_format_wait(out, sizeof(out), 3600U);
+    CHECK_STR(out, "1h 0m");
+    spotify_format_wait(out, sizeof(out), 17098U);
+    CHECK_STR(out, "4h 44m");
+    spotify_format_wait(out, sizeof(out), SPOTIC_MAX_RETRY_AFTER_S);
+    CHECK_STR(out, "24h 0m");
+    memset(tiny, 'x', sizeof(tiny));
+    spotify_format_wait(tiny, sizeof(tiny), 17098U); /* cut, but always terminated */
+    CHECK(tiny[3] == '\0' && strcmp(tiny, "4h ") == 0);
+    spotify_format_wait(NULL, 5U, 5U);
+    spotify_format_wait(out, 0U, 5U);
+}
+
 static void test_http_client_rejects_bad_requests(void)
 {
     http_request_t req;
@@ -8100,7 +8128,7 @@ static void test_v43_web_worker(void)
     CHECK(tui_web_post(&idle, &req) == -1 && !tui_web_take_result(&idle, &res));
     tui_web_stop(&idle);
 
-    CHECK(tui_web_start(&worker, &cfg) == 0);
+    CHECK(tui_web_start(&worker, &cfg, 0U) == 0);
     CHECK(tui_web_post(&worker, &(tui_web_request_t){.kind = TUI_WEB_KIND_COUNT}) == -1); /* an unknown kind */
     req = v43_request(TUI_WEB_ARTISTS, 1U, "");
     memset(req.id, 'a', sizeof(req.id)); /* an id without a terminator */
@@ -8145,7 +8173,7 @@ static void test_v43_web_worker(void)
 
     /* Stopping aborts the request in flight instead of waiting for the slow answer. */
     tui_web_stop(&worker);
-    CHECK(tui_web_start(&worker, &cfg) == 0);
+    CHECK(tui_web_start(&worker, &cfg, 0U) == 0);
     req = v43_request(TUI_WEB_PLAYLISTS, 21U, "");
     CHECK(tui_web_post(&worker, &req) == 0);
     {
@@ -8166,7 +8194,7 @@ static void test_v43_web_worker(void)
     make_path(file, sizeof(file), dir, "web_auth.json");
     (void)platform_remove_file(file);
     CHECK(spotify_config_init(&cfg, dir, 8000U, err, sizeof(err)) == SPOTIFY_OK);
-    CHECK(tui_web_start(&worker, &cfg) == 0);
+    CHECK(tui_web_start(&worker, &cfg, 0U) == 0);
     req = v43_request(TUI_WEB_ARTISTS, 31U, "");
     CHECK(tui_web_post(&worker, &req) == 0);
     CHECK(v43_wait_result(&worker, &res, 8000U));
@@ -8178,6 +8206,136 @@ static void test_v43_web_worker(void)
     make_path(dir, sizeof(dir), root, "tui-web");
     (void)platform_remove_dir_recursive(dir);
 
+    hs_stop(&srv);
+    set_env_var("SPOTIC_WEB_API_URL", NULL);
+    http_client_global_cleanup();
+    platform_net_cleanup();
+}
+
+/** Pacing of the Web API worker: a pause between two requests, none for the first or for a local answer, and a stop ends it. */
+static void test_web_pacing(void)
+{
+    static const char k_artists[] = "{\"artists\":{\"limit\":50,\"total\":0,\"cursors\":{\"after\":null},\"items\":[]}}";
+    static const char k_limited[] = "{\"error\":{\"status\":429,\"message\":\"API rate limit exceeded\"}}";
+    const char *env_root = getenv("SPOTIC_TEST_TMPDIR");
+    const char *root = (env_root != NULL && env_root[0] != '\0') ? env_root : "tmp/unit-fs";
+    hs_srv_t srv;
+    spotify_config_t cfg;
+    spotify_credentials_t creds;
+    tui_web_t worker;
+    tui_web_result_t res;
+    tui_web_request_t req;
+    char err[SPOTIFY_ERR_CAP];
+    char dir[512];
+    char file[512];
+    char url[64];
+    uint64_t t0;
+    unsigned i;
+
+    CHECK(TUI_WEB_MIN_GAP_MS >= 10000U && TUI_WEB_MIN_GAP_MS <= TUI_WEB_MIN_GAP_MAX_MS); /* what the user asked for */
+    CHECK(TUI_CACHE_TTL_MS >= 3600000U);
+    CHECK(platform_net_init() == 0);
+    CHECK(http_client_global_init() == 0);
+    memset(&srv, 0, sizeof(srv));
+    srv.routes[0] = (hs_route_t){"/v1/me/following", 200, k_artists, "", 0U, 0};
+    srv.routes[1] = (hs_route_t){"/v1/me/shows", 429, k_limited, "Retry-After: 30\r\n", 0U, 0};
+    srv.routes[2] = (hs_route_t){"/v1/me/playlists", 429, k_limited, "Retry-After: 3600\r\n", 0U, 0};
+    srv.route_count = 3U;
+    CHECK(hs_start(&srv));
+    (void)snprintf(url, sizeof(url), "http://127.0.0.1:%u", (unsigned)srv.port);
+    set_env_var("SPOTIC_ACCOUNTS_URL", NULL);
+    set_env_var("SPOTIC_WEB_API_URL", url);
+    make_path(dir, sizeof(dir), root, "tui-web-pace");
+    make_path(file, sizeof(file), dir, "web_auth.json");
+    (void)platform_remove_file(file);
+    CHECK(spotify_config_init(&cfg, dir, 8000U, err, sizeof(err)) == SPOTIFY_OK);
+    fill_credentials(&creds);
+    (void)snprintf(creds.access_token, sizeof(creds.access_token), "%s", "AT-TEST");
+    creds.expires_at = (int64_t)time(NULL) + 3600;
+    CHECK(spotify_credentials_save(&cfg, &creds, err, sizeof(err)) == SPOTIFY_OK);
+
+    /* Four requests posted together leave the worker at least 3 pauses apart; the first one is not delayed. */
+    CHECK(tui_web_start(&worker, &cfg, 300U) == 0);
+    t0 = platform_now_ms();
+    for (i = 0U; i < 4U; ++i) {
+        req = v43_request(TUI_WEB_ARTISTS, 1U + i, "");
+        CHECK(tui_web_post(&worker, &req) == 0);
+    }
+    CHECK(v43_wait_result(&worker, &res, 8000U) && res.request_id == 1U && res.status == SPOTIFY_OK);
+    CHECK(platform_now_ms() - t0 < 290U); /* a pause is never added before the first call */
+    tui_web_result_free(&res);
+    for (i = 2U; i <= 4U; ++i) {
+        CHECK(v43_wait_result(&worker, &res, 8000U) && res.request_id == i && res.status == SPOTIFY_OK);
+        tui_web_result_free(&res);
+    }
+    CHECK(platform_now_ms() - t0 >= 900U && hs_hits(&srv, 0U) == 4);
+    tui_web_stop(&worker);
+
+    /* A request after a long pause goes out at once, and the pause counts from the end of the previous one. */
+    CHECK(tui_web_start(&worker, &cfg, 300U) == 0);
+    req = v43_request(TUI_WEB_ARTISTS, 11U, "");
+    CHECK(tui_web_post(&worker, &req) == 0 && v43_wait_result(&worker, &res, 8000U));
+    tui_web_result_free(&res);
+    platform_sleep_ms(400U);
+    t0 = platform_now_ms();
+    req = v43_request(TUI_WEB_ARTISTS, 12U, "");
+    CHECK(tui_web_post(&worker, &req) == 0 && v43_wait_result(&worker, &res, 8000U) && res.status == SPOTIFY_OK);
+    CHECK(platform_now_ms() - t0 < 290U);
+    tui_web_result_free(&res);
+    tui_web_stop(&worker);
+
+    /* A 429 starts the Retry-After silence: the answers given from then on are local and are not paced. */
+    CHECK(tui_web_start(&worker, &cfg, 2000U) == 0);
+    req = v43_request(TUI_WEB_SHOWS, 21U, "");
+    CHECK(tui_web_post(&worker, &req) == 0 && v43_wait_result(&worker, &res, 8000U) && res.http_status == 429L);
+    tui_web_result_free(&res);
+    t0 = platform_now_ms();
+    for (i = 0U; i < 3U; ++i) {
+        req = v43_request(TUI_WEB_ARTISTS, 22U + i, "");
+        CHECK(tui_web_post(&worker, &req) == 0);
+    }
+    for (i = 0U; i < 3U; ++i) {
+        CHECK(v43_wait_result(&worker, &res, 8000U) && res.http_status == 429L && strstr(res.error, "waiting") != NULL);
+        tui_web_result_free(&res);
+    }
+    CHECK(platform_now_ms() - t0 < 1500U && hs_hits(&srv, 1U) == 1 && hs_hits(&srv, 0U) == 6);
+    tui_web_stop(&worker);
+
+    /* A long Retry-After is obeyed whole, for every kind of request (it used to be cut to 5 minutes). */
+    CHECK(tui_web_start(&worker, &cfg, 0U) == 0);
+    req = v43_request(TUI_WEB_PLAYLISTS, 41U, "");
+    CHECK(tui_web_post(&worker, &req) == 0 && v43_wait_result(&worker, &res, 8000U));
+    CHECK(res.http_status == 429L && res.retry_after_s == 3600U);
+    CHECK(strstr(res.error, "Retry after 3600s (about 1h 0m)") != NULL);
+    tui_web_result_free(&res);
+    platform_sleep_ms(1100U); /* the answers below must count the time already gone */
+    for (i = 0U; i < 2U; ++i) {
+        req = v43_request((i == 0U) ? TUI_WEB_ARTISTS : TUI_WEB_PLAYLISTS, 42U + i, "");
+        CHECK(tui_web_post(&worker, &req) == 0 && v43_wait_result(&worker, &res, 8000U));
+        CHECK(res.http_status == 429L && res.retry_after_s >= 3590U && res.retry_after_s <= 3599U);
+        CHECK(strstr(res.error, "waiting 59m ") != NULL);
+        tui_web_result_free(&res);
+    }
+    CHECK(hs_hits(&srv, 2U) == 1 && hs_hits(&srv, 0U) == 6);
+    tui_web_stop(&worker);
+
+    /* A longer pause than the maximum is cut to it. */
+    CHECK(tui_web_start(&worker, &cfg, 4000000U) == 0 && worker.min_gap_ms == TUI_WEB_MIN_GAP_MAX_MS);
+    tui_web_stop(&worker);
+
+    /* Quitting during a pause does not wait for it. */
+    CHECK(tui_web_start(&worker, &cfg, TUI_WEB_MIN_GAP_MAX_MS) == 0);
+    req = v43_request(TUI_WEB_ARTISTS, 31U, "");
+    CHECK(tui_web_post(&worker, &req) == 0 && v43_wait_result(&worker, &res, 8000U));
+    tui_web_result_free(&res);
+    req = v43_request(TUI_WEB_ARTISTS, 32U, "");
+    CHECK(tui_web_post(&worker, &req) == 0);
+    platform_sleep_ms(200U); /* the worker is now in its pause */
+    t0 = platform_now_ms();
+    tui_web_stop(&worker);
+    CHECK(platform_now_ms() - t0 < 3000U && hs_hits(&srv, 0U) == 7);
+
+    (void)platform_remove_dir_recursive(dir);
     hs_stop(&srv);
     set_env_var("SPOTIC_WEB_API_URL", NULL);
     http_client_global_cleanup();
@@ -8197,6 +8355,7 @@ static void run_iteration_4_3_tests(void)
     test_v43_render();
     test_v43_shows_scrolling();
     test_v43_web_worker();
+    test_web_pacing();
 }
 
 /* ================================================================== Iteration 4.4: search */
@@ -9466,7 +9625,7 @@ static void test_v44_web_worker(void)
     (void)snprintf(creds.access_token, sizeof(creds.access_token), "%s", "AT-TEST");
     creds.expires_at = (int64_t)time(NULL) + 3600;
     CHECK(spotify_credentials_save(&cfg, &creds, err, sizeof(err)) == SPOTIFY_OK);
-    CHECK(tui_web_start(&worker, &cfg) == 0);
+    CHECK(tui_web_start(&worker, &cfg, 0U) == 0);
 
     /* A query without a terminator is refused before it is queued. */
     req = v43_request(TUI_WEB_SEARCH, 1U, "");
@@ -11274,7 +11433,7 @@ static void test_v52_web_worker(void)
     (void)snprintf(creds.access_token, sizeof(creds.access_token), "%s", "AT-TEST");
     creds.expires_at = platform_unix_time_s() + 3600;
     CHECK(spotify_credentials_save(&cfg, &creds, err, sizeof(err)) == SPOTIFY_OK);
-    CHECK(tui_web_start(&worker, &cfg) == 0);
+    CHECK(tui_web_start(&worker, &cfg, 0U) == 0);
 
     memset(&res, 0, sizeof(res));
     req = v43_request(TUI_WEB_GET_ARTIST, 1U, "ArtA");
@@ -12979,6 +13138,7 @@ int main(int argc, char **argv)
 
     test_http_validate_url();
     test_http_retry_after();
+    test_format_wait();
     test_http_client_rejects_bad_requests();
 
     test_spotify_sanitize_and_json();
