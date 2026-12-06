@@ -69,8 +69,8 @@ state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
 
 - The panels show your library, fetched from the Web API without ever blocking the UI: followed artists (and their
   albums and tracks), playlists, podcasts (and their episodes) and a Radio list. `Enter` opens the next level or plays,
-  `Esc` goes back; every list loads more pages as you scroll, and what was already loaded is kept for one hour so
-  coming back is instant. See [Terminal UI](#terminal-ui).
+  `Esc` goes back; every list loads more pages as you scroll, and what was already loaded is kept (in memory and on
+  disk, see [Saved lists](#saved-lists-and-e)) so coming back is instant. See [Terminal UI](#terminal-ui).
 - `spotic` keeps one Web API thread: slow answers never freeze the screen or the playback keys, an HTTP 429 shows its
   `Retry-After` (also in hours and minutes when it is long) and blocks **every** request to Spotify until it has
   passed, however many hours that is, answering locally with the time left; quitting does not wait for a request in flight. To stay
@@ -489,6 +489,7 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 | `T` | Repeat: off, then context, then track, then off again |
 | `D` | Add to the library (Artists, Playlists, Podcasts): a dialog for a Spotify web URL and an optional name; with search results on screen it saves the selected artist, playlist or podcast at once (see [Editing the library](#editing-the-library)) |
 | `X` | Remove the entry under the cursor from the local library, after a Yes/No question (level 1, or level 2 with the left panel focused) |
+| `E` | Cach(E): download again the list of the right panel, ignoring the saved copy (see [Saved lists](#saved-lists-and-e)); nothing to reload at level 1, where the lists are the local library; in the search box it is a letter, and with search results on screen it does nothing |
 | `Y` | Sync the local library from Spotify (see [Local library](#local-library-and-sync)); from the search results it closes the search first; in the search box it is a letter |
 | `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel). `A` in Artists (level 1) or `R` in Radio again switches the artists between A-Z order (the title reads `Artists (A-Z)`) and the order Spotify sends; the choice is shared by the two sections |
 | `F` or `/` | Open the search box (see below); from the results, go back to the box with the same text |
@@ -522,9 +523,27 @@ is refused locally until `Retry-After` has passed.
 
 The three root lists (followed artists, playlists, podcasts; Radio shows the artists) are the content of
 `<spotic-dir>/library.json` (see [Directory layout](#directory-layout)). Albums, tracks, playlist items and episodes are
-still read live from the Web API when you open them, and kept in memory for one hour (32 lists at most; the least
-recently used goes first). Leaving and coming back inside that hour asks Spotify for nothing; the cache is not kept on
-disk.
+read from the Web API when you open them (`Enter`) and then saved, see [Saved lists](#saved-lists-and-e).
+
+#### Saved lists and `E`
+
+Every list that `spotic` downloads (the albums of an artist, the tracks of an album, the items of a playlist, the
+episodes of a podcast) is saved as its own file in `<spotic-dir>/webcache/` (next to `library.json`: copy the folder
+to back it up). Each kind of list has its own lifetime, today a week for all of them. When you press `Enter` on an
+artist, album, playlist or podcast: a saved copy younger than its lifetime is shown at once and Spotify is **not**
+asked; no copy, or an older one, is downloaded and saved again (a list is saved as its pages arrive, so a long playlist
+you left half way goes on from where it stopped; the albums of an artist only when both series, the artist's own and
+the ones it "appears on", are in). In memory at most 32 lists are kept besides the files.
+
+- If Spotify cannot be asked (HTTP 429 block, no network, an error) and there is a saved copy, even an expired one,
+  you get that copy with a message (`Showing the copy saved 10 days ago. ...`) instead of an error panel. Opening the
+  list again asks once more.
+- `E` (Cach(E)) downloads the list of the right panel again whatever the age of the copy. The old copy stays on disk
+  until the new list is complete, so a reload that fails or is interrupted loses nothing. It does nothing while that
+  list is still loading, for a playlist whose items cannot be listed, and at level 1 (use `Y` there).
+- A saved file is only a copy: it is read as untrusted input (at most 8 MiB and 2000 items, ids validated as Base62, texts
+  sanitized, URIs rebuilt) and a damaged or edited file is ignored and downloaded again; no error is shown. Delete the
+  folder, or one file, to forget them. At most 300 files are kept (the oldest go first).
 
 `Y` starts the sync from any section and level (the keys `Q` and `Ctrl+C` still quit; everything else waits until it
 finishes, and a box shows `Fetching Artists... (50 loaded)`, then Playlists, then Podcasts). Pages are requested one at a
@@ -627,6 +646,7 @@ path that native Win32 APIs cannot resolve).
   soloist.log              output of the last daemon / run (truncated at every start)
   library.json             your library: followed artists, playlists, podcasts (written by the TUI's `Y` sync, editable)
   library.json.bak         the previous library.json, kept by every write
+  webcache/                the lists downloaded from Spotify, one JSON file each (albums_<id>.json, tracks_<id>.json, ...)
   data/                    Soloist state (-D): soloist.pid, ws.addr, ws.port, stored API key, session
   cache/                   Soloist cache (-C)
   tmp/                     download staging area, removed after every download
@@ -855,6 +875,7 @@ src/
   tui_soloist.h/.c    worker thread that owns the Soloist WebSocket for the TUI (queue, snapshot, reconnection)
   tui_web.h/.c        the TUI's Web API worker thread (the only one that calls the Web API once the UI is open)
   library_store.h/.c  the local library (library.json): strict loader, additive merge, atomic save with .bak (never prints)
+  web_cache.h/.c      the saved lists (webcache/): per-kind TTL, strict codec, atomic save, trimming (never prints, no network)
   tui_views.h/.c      in-memory cache of the lists and the navigation state machine of the four sections
   tui_panels.h/.c     draws the two panels of the current section (tables, status texts, markers)
   tui_search.h/.c     the search: text box editing (UTF-8), the flat list of results, what Enter does on each type
@@ -920,4 +941,7 @@ scripts/
   (capped at 4 MiB, JSON nesting at 32, at most 2000 entries per list, ids validated as bare Base62, texts sanitized,
   the URI rebuilt from the id), a damaged file is never rewritten, and every write is atomic with the previous file kept
   as `library.json.bak`.
+- `webcache/` files are copies of public Spotify metadata plus the contents of your playlists (owner-only permissions on
+  POSIX). They are read as untrusted input (capped at 8 MiB, 2000 items, ids validated as bare Base62 and the only thing
+  that ever builds a file name, texts sanitized, URIs rebuilt) and a bad file is simply ignored.
 - No temporary files are created outside `tmp/` (the build and test output) or `<spotic-dir>/tmp`.

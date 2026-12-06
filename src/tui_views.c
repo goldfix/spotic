@@ -124,7 +124,11 @@ bool tui_cache_fresh(const tui_dataset_t *ds, uint64_t now_ms)
     if (ds->state == TUI_DS_ERROR) {
         return false;
     }
-    return now_ms < ds->loaded_at_ms || now_ms - ds->loaded_at_ms < TUI_CACHE_TTL_MS;
+    if (ds->stale) {
+        return false; /* an expired copy that was shown for lack of anything better: ask again at the next chance */
+    }
+    return ds->aged_ms + ((now_ms < ds->loaded_at_ms) ? 0U : now_ms - ds->loaded_at_ms) <
+           (uint64_t)web_cache_ttl_s(ds->kind) * 1000U;
 }
 
 /**
@@ -537,8 +541,140 @@ static tui_dataset_t *tui_root_ensure(tui_views_t *v, tui_web_kind_t kind, uint6
     return ds;
 }
 
-/** The dataset to show: the cached one when it is still good, otherwise a new one with its first page requested. */
-static tui_dataset_t *tui_ensure(tui_views_t *v, tui_web_kind_t kind, const char *id, uint64_t now_ms)
+/* ------------------------------------------------------------- copies on disk */
+
+/** "5 min", "7 h", "9 days": how old a copy is, for a message. */
+static void tui_age_text(int64_t age_s, char *out, size_t cap)
+{
+    if (age_s < 60) {
+        (void)snprintf(out, cap, "%s", "less than a minute");
+    } else if (age_s < 3600) {
+        (void)snprintf(out, cap, "%llu min", (unsigned long long)(age_s / 60));
+    } else if (age_s < 2 * 86400) {
+        (void)snprintf(out, cap, "%llu h", (unsigned long long)(age_s / 3600));
+    } else {
+        (void)snprintf(out, cap, "%llu days", (unsigned long long)(age_s / 86400));
+    }
+}
+
+/** Makes `ds` (a fresh LOADING one, or one whose request failed) hold the list read from disk. `list` is emptied. */
+static void tui_disk_fill(tui_dataset_t *ds, web_cache_list_t *list, int64_t now_s, uint64_t now_ms)
+{
+    const int64_t age_s = now_s - list->fetched_at;
+
+    free(ds->items);
+    free(ds->stage);
+    ds->stage = NULL;
+    ds->stage_count = 0U;
+    ds->stage_cap = 0U;
+    ds->items = (unsigned char *)list->items;
+    ds->count = list->count;
+    ds->capacity = list->count;
+    list->items = NULL;
+    list->count = 0U;
+    ds->has_next = list->has_next && ds->kind != TUI_WEB_ARTIST_ALBUMS; /* the albums are only saved whole */
+    ds->next_offset = list->next_offset;
+    ds->state = TUI_DS_READY;
+    ds->error[0] = '\0';
+    ds->series = SPOTIFY_ALBUM_GROUPS_ALL;
+    ds->inflight_id = 0U;
+    ds->loading_more = false;
+    ds->fetched_s = list->fetched_at;
+    ds->aged_ms = (age_s > 0) ? (uint64_t)age_s * 1000U : 0U;
+    ds->loaded_at_ms = now_ms;
+}
+
+/** The list `kind`/`id` from disk when it is there and younger than its TTL; NULL otherwise (nothing is requested). */
+static tui_dataset_t *tui_disk_open(tui_views_t *v, tui_web_kind_t kind, const char *id, uint64_t now_ms)
+{
+    web_cache_list_t list;
+    tui_dataset_t *ds;
+    bool existed = false;
+    int64_t age_s;
+    const int64_t now_s = platform_unix_time_s();
+
+    if (v->cache_dir[0] == '\0' || !web_cache_kind_ok(kind)) {
+        return NULL;
+    }
+    if (web_cache_load(v->cache_dir, kind, id, &list, &existed, NULL, 0U) != SPOTIFY_OK || !existed) {
+        web_cache_list_free(&list);
+        return NULL;
+    }
+    age_s = now_s - list.fetched_at;
+    if (age_s >= (int64_t)web_cache_ttl_s(kind) || age_s < -WEB_CACHE_FUTURE_SLACK_S) {
+        web_cache_list_free(&list); /* expired, or dated in the future: not believed */
+        return NULL;
+    }
+    ds = tui_cache_create(&v->cache, kind, id, now_ms);
+    if (ds == NULL) {
+        web_cache_list_free(&list);
+        return NULL;
+    }
+    tui_disk_fill(ds, &list, now_s, now_ms);
+    return ds;
+}
+
+/**
+ * The first page of `ds` could not be had (`why` says why): when the disk holds a copy, even an expired one, it is
+ * shown instead of the error, marked stale, with a notice. @return true when that happened.
+ */
+static bool tui_disk_stale(tui_views_t *v, tui_dataset_t *ds, const char *why)
+{
+    web_cache_list_t list;
+    bool existed = false;
+    char age[24];
+    const int64_t now_s = platform_unix_time_s();
+
+    if (v->cache_dir[0] == '\0' || !web_cache_kind_ok(ds->kind)) {
+        return false;
+    }
+    if (web_cache_load(v->cache_dir, ds->kind, ds->id, &list, &existed, NULL, 0U) != SPOTIFY_OK || !existed) {
+        web_cache_list_free(&list);
+        return false;
+    }
+    tui_disk_fill(ds, &list, now_s, ds->loaded_at_ms);
+    ds->has_next = false; /* what the copy has is all there is: more pages would only fail again */
+    ds->stale = true;
+    tui_age_text(now_s - ds->fetched_s, age, sizeof(age));
+    (void)snprintf(v->notice, sizeof(v->notice), "Showing the copy saved %s ago. %s", age, why);
+    return true;
+}
+
+/**
+ * Writes `ds` to disk. Called when a page of a list arrives (the albums of an artist: when both series are in), so
+ * the list is READY, has its date and is never a stale copy, a playlist that cannot be listed or a half-loaded series.
+ */
+static void tui_disk_save(tui_views_t *v, tui_dataset_t *ds)
+{
+    web_cache_list_t list;
+
+    if (v->cache_dir[0] == '\0' || !web_cache_kind_ok(ds->kind)) {
+        return;
+    }
+    if (ds->defer_save) {
+        if (ds->has_next) {
+            return; /* a forced reload keeps the old copy until it is complete */
+        }
+        ds->defer_save = false;
+    }
+    list.fetched_at = ds->fetched_s;
+    list.has_next = ds->has_next;
+    list.next_offset = ds->next_offset;
+    list.items = ds->items;
+    list.count = ds->count;
+    (void)web_cache_save(v->cache_dir, ds->kind, ds->id, &list, NULL, 0U); /* best effort: not kept is not an error */
+}
+
+void tui_views_set_cache_dir(tui_views_t *v, const char *dir)
+{
+    (void)snprintf(v->cache_dir, sizeof(v->cache_dir), "%s", (dir != NULL) ? dir : "");
+}
+
+/**
+ * The dataset to show: the one in memory when it is still good, else the copy on disk when that is, otherwise a new
+ * one with its first page requested. `force` skips both (and defers the writing, see tui_dataset_t::defer_save).
+ */
+static tui_dataset_t *tui_ensure_ex(tui_views_t *v, tui_web_kind_t kind, const char *id, uint64_t now_ms, bool force)
 {
     tui_dataset_t *ds;
 
@@ -546,10 +682,10 @@ static tui_dataset_t *tui_ensure(tui_views_t *v, tui_web_kind_t kind, const char
         return tui_root_ensure(v, kind, now_ms);
     }
     ds = tui_cache_get(&v->cache, kind, id);
-    if (ds != NULL && tui_cache_fresh(ds, now_ms)) {
+    if (!force && ds != NULL && tui_cache_fresh(ds, now_ms)) {
         return ds;
     }
-    if (ds != NULL && kind == TUI_WEB_ARTIST_ALBUMS && ds->state == TUI_DS_ERROR && ds->series == SPOTIFY_ALBUM_GROUPS_OWN &&
+    if (!force && ds != NULL && kind == TUI_WEB_ARTIST_ALBUMS && ds->state == TUI_DS_ERROR && ds->series == SPOTIFY_ALBUM_GROUPS_OWN &&
         ds->inflight_id == 0U) {
         /* A page of the artist's own albums failed: the pages already staged are kept, go on from the one that failed. */
         ds->state = TUI_DS_LOADING;
@@ -560,18 +696,31 @@ static tui_dataset_t *tui_ensure(tui_views_t *v, tui_web_kind_t kind, const char
         }
         return ds;
     }
+    if (!force) {
+        ds = tui_disk_open(v, kind, id, now_ms);
+        if (ds != NULL) {
+            return ds;
+        }
+    }
     ds = tui_cache_create(&v->cache, kind, id, now_ms);
     if (ds == NULL) {
         return NULL;
     }
+    ds->defer_save = force;
     if (kind == TUI_WEB_ARTIST_ALBUMS) {
         ds->series = SPOTIFY_ALBUM_GROUPS_OWN;
     }
     if (!tui_post_page(v, ds)) {
         ds->state = TUI_DS_ERROR;
         (void)snprintf(ds->error, sizeof(ds->error), "%s", "Too many pending requests.");
+        (void)tui_disk_stale(v, ds, "Too many pending requests.");
     }
     return ds;
+}
+
+static tui_dataset_t *tui_ensure(tui_views_t *v, tui_web_kind_t kind, const char *id, uint64_t now_ms)
+{
+    return tui_ensure_ex(v, kind, id, now_ms, false);
 }
 
 /** Asks for another page when the cursor is near the end of what is loaded, or the viewport is not full. */
@@ -743,6 +892,7 @@ static void tui_albums_fail(tui_views_t *v, tui_dataset_t *ds, const char *text)
     }
     ds->state = TUI_DS_ERROR;
     (void)snprintf(ds->error, sizeof(ds->error), "%s", text);
+    (void)tui_disk_stale(v, ds, text); /* a saved copy, however old, beats an error panel */
 }
 
 /** The current series is complete: its albums join the list, and the "appears on" series starts after the own one. */
@@ -758,15 +908,18 @@ static void tui_albums_series_done(tui_views_t *v, tui_dataset_t *ds)
     if (own) {
         ds->series = SPOTIFY_ALBUM_GROUPS_APPEARS_ON;
         ds->next_offset = 0U;
-        if (tui_post_page(v, ds)) {
-            if (ds->count > 0U) {
-                ds->state = TUI_DS_READY; /* the artist's own albums are shown while the others load */
-            }
+        if (!tui_post_page(v, ds)) {
+            tui_albums_fail(v, ds, "Too many pending requests."); /* the own albums are shown, the rest is missing */
             return;
         }
+        if (ds->count > 0U) {
+            ds->state = TUI_DS_READY; /* the artist's own albums are shown while the others load */
+        }
+        return;
     }
     ds->series = SPOTIFY_ALBUM_GROUPS_ALL;
     ds->state = TUI_DS_READY;
+    tui_disk_save(v, ds); /* both series are in: the list is whole */
 }
 
 /** A page of the current series arrived. */
@@ -933,6 +1086,9 @@ bool tui_views_take_request(tui_views_t *v, tui_web_request_t *out)
     return true;
 }
 
+static void tui_resolve_open(tui_views_t *v);
+static void tui_apply_want(tui_views_t *v);
+
 void tui_views_request_failed(tui_views_t *v, const tui_web_request_t *req)
 {
     tui_dataset_t *ds = tui_cache_peek(&v->cache, req->kind, req->id);
@@ -944,13 +1100,16 @@ void tui_views_request_failed(tui_views_t *v, const tui_web_request_t *req)
     ds->loading_more = false;
     if (ds->kind == TUI_WEB_ARTIST_ALBUMS) {
         tui_albums_fail(v, ds, "The Web API worker is busy.");
-        return;
-    }
-    if (ds->count == 0U) {
+    } else if (ds->count == 0U) {
         ds->state = TUI_DS_ERROR;
         (void)snprintf(ds->error, sizeof(ds->error), "%s", "The Web API worker is busy.");
+        (void)tui_disk_stale(v, ds, "The Web API worker is busy.");
     } else {
         tui_set_notice(v, "The Web API worker is busy.");
+    }
+    if (ds->stale) { /* a list that was asking has never been a copy: it has just become one */
+        tui_resolve_open(v);
+        tui_apply_want(v);
     }
 }
 
@@ -1083,6 +1242,9 @@ bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web
     if (res->kind == TUI_WEB_ARTIST_ALBUMS) {
         if (tui_web_result_page(res, &info, &items)) {
             ds->loaded_at_ms = now_ms;
+            if (ds->fetched_s == 0) {
+                ds->fetched_s = platform_unix_time_s();
+            }
             tui_albums_page(v, ds, info, items);
         } else {
             tui_albums_fail(v, ds, res->error);
@@ -1103,12 +1265,14 @@ bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web
         }
         if (first_page) {
             ds->loaded_at_ms = now_ms;
+            ds->fetched_s = platform_unix_time_s();
         }
         ds->state = TUI_DS_READY;
         ds->error[0] = '\0';
         /* A page without items ends the list whatever it claims: no endless requests. */
         ds->has_next = info->has_next && info->count > 0U && ds->count < TUI_LIST_MAX_ITEMS;
         ds->next_offset = info->next_offset;
+        tui_disk_save(v, ds);
     } else if ((res->http_status == 403L || res->http_status == 404L) && res->kind == TUI_WEB_PLAYLIST_ITEMS) {
         /* 403: another user's playlist (Development Mode); 404: usually a playlist made by Spotify. Either
          * way the items cannot be listed, but "Play all" still plays the playlist through Soloist. */
@@ -1124,8 +1288,14 @@ bool tui_views_apply_result(tui_views_t *v, tui_section_t section, const tui_web
         } else {
             ds->state = TUI_DS_ERROR;
             (void)snprintf(ds->error, sizeof(ds->error), "%s", res->error);
+            if (!tui_disk_stale(v, ds, res->error)) {
+                return true;
+            }
+            /* the copy is on screen: the opened entity and the wanted item are looked for in it, like in a page */
         }
-        return true;
+        if (!ds->stale) {
+            return true;
+        }
     }
     tui_resolve_open(v);
     tui_apply_want(v);
@@ -1414,6 +1584,36 @@ bool tui_views_remove_root_item(tui_views_t *v, tui_section_t section, size_t in
         tui_fix_scroll(v, (tui_section_t)navs[n], TUI_FOCUS_LEFT);
         tui_fix_scroll(v, (tui_section_t)navs[n], TUI_FOCUS_RIGHT);
     }
+    return true;
+}
+
+bool tui_views_refresh(tui_views_t *v, tui_section_t section, uint64_t now_ms)
+{
+    tui_nav_t *nav = tui_nav_mut(v, section);
+    tui_panel_desc_t desc;
+    const tui_dataset_t *ds;
+
+    if (nav == NULL) {
+        return false;
+    }
+    if (!tui_views_panel(v, section, TUI_FOCUS_RIGHT, &desc) || !web_cache_kind_ok(desc.kind)) {
+        tui_set_notice(v, "Nothing to reload here. Press Y to sync the library.");
+        return true;
+    }
+    ds = tui_cache_peek(&v->cache, desc.kind, desc.id);
+    if (desc.kind == TUI_WEB_PLAYLIST_ITEMS && (nav->open_restricted || (ds != NULL && ds->play_only))) {
+        tui_set_notice(v, "The items of this playlist cannot be listed.");
+        return true;
+    }
+    if (ds != NULL && ds->inflight_id != 0U) {
+        tui_set_notice(v, "This list is still loading.");
+        return true;
+    }
+    (void)tui_ensure_ex(v, desc.kind, desc.id, now_ms, true);
+    nav->cur[nav->level - 1U][TUI_FOCUS_RIGHT] = (tui_cursor_t){0U, 0U};
+    tui_fix_scroll(v, section, TUI_FOCUS_LEFT);
+    tui_fix_scroll(v, section, TUI_FOCUS_RIGHT);
+    tui_pump(v, section);
     return true;
 }
 
@@ -1760,6 +1960,7 @@ tui_section_t tui_views_open(tui_views_t *v, const tui_open_target_t *target, tu
         }
     }
     *focus = TUI_FOCUS_RIGHT;
+    tui_resolve_open(v); /* a list read from disk is there at once: the entity may be in it */
     tui_apply_want(v);
     tui_fix_scroll(v, section, TUI_FOCUS_LEFT);
     tui_fix_scroll(v, section, TUI_FOCUS_RIGHT);

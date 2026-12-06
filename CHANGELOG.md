@@ -172,7 +172,30 @@ prima di lanciare la skill `release-packager`.
   carattere largo sul bordo destro) e gli stati del dialogo; Help con `D` e `X`.
 - `LIBRARY_ADD_*`, `library_store_add_*` e `library_store_remove_*` per `id`.
 
+### Aggiunto (Iterazione 5.5: le liste scaricate restano su disco)
+- Le quattro liste di dettaglio (album di un artista, tracce di un album, elementi di una playlist, episodi di un
+  podcast) sono salvate in `<spotic-dir>/webcache/`, un file JSON per lista (`albums_<id>.json`, `tracks_<id>.json`,
+  `items_<id>.json`, `episodes_<id>.json`), accanto a `library.json`. Ogni tipo di lista ha il suo TTL (tabella unica
+  in `web_cache_ttl_s()`, per ora 7 giorni per tutti): premendo `Invio` su un artista, un album, una playlist o un
+  podcast, una copia piu' giovane del TTL si mostra subito senza chiedere nulla a Spotify; assente o scaduta, la lista
+  si scarica e si salva. Si salva a ogni pagina (una playlist lunga lasciata a meta' riprende da dove si era
+  fermata); gli album di un artista solo quando le due serie (propri e "appears on") sono complete.
+- Se Spotify non risponde (429, rete, errore) e c'e' una copia, anche scaduta, si mostra quella con un messaggio
+  (`Showing the copy saved 10 days ago. ...`) al posto del pannello di errore.
+- `E` (Cach(E)): riscarica la lista del pannello destro ignorando la copia. La vecchia copia resta su disco finche' la
+  nuova non e' completa (un ricaricamento fallito o interrotto non perde nulla). Non fa nulla (solo un messaggio) al
+  livello 1, per una playlist non elencabile e mentre la lista si sta ancora caricando; con i risultati della ricerca
+  aperti non fa nulla, nella casella di ricerca e' una lettera. Compare nell'Help.
+- `web_cache.{h,c}`: codec rigoroso (versione, tipo e id del file devono corrispondere alla lista, id Base62 nudi, testi
+  sanificati, URI ricostruiti, al massimo 2000 elementi e 8 MiB), scrittura atomica riservata al proprietario, al
+  massimo 300 file (i piu' vecchi per primi, un file rovinato per primo). Un file rovinato, modificato a mano o troppo
+  grande e' ignorato e la lista si riscarica: non e' mai un errore.
+
 ### Modificato
+- La cache in RAM delle liste di dettaglio usa lo stesso TTL del file (7 giorni, non piu' 1 ora); l'eta' di una copia
+  letta da disco conta contro il TTL (`tui_dataset_t::aged_ms`).
+- Se la seconda serie degli album (quelli in cui l'artista compare soltanto) non si puo' nemmeno richiedere (coda piena)
+  si mostrano gli album propri con un messaggio, come per una serie fallita; prima il caso era silenzioso.
 - Il TUI aspetta almeno 1,5 secondi tra una richiesta a Spotify e la successiva (pagine di una lista lunga, sync, qualunque
   richiesta; la prima dopo una pausa parte subito, `Q` interrompe l'attesa, le risposte locali dopo un 429 non
   aspettano): il limite di frequenza di Spotify (`Spotify rate limit reached: waiting 280s...`) si raggiungeva aprendo

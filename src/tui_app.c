@@ -59,6 +59,8 @@ static const char *const k_help_lines[] = {
     "  D         Add by web URL (or save from search)",
     "  X         Remove item from local library",
     "  Y         Sync artists, playlists & podcasts",
+    "  E         Reload the list on the right from",
+    "            Spotify (Cach(E): ignores saved copy)",
     "",
     "System",
     "  H or F1   Open or close this help",
@@ -1218,6 +1220,13 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
             tui_app_open_delete(app);
         }
         break;
+    case 'e':
+        if (!tui_search_active(&app->search)) {
+            (void)tui_views_refresh(&app->views, app->section, app->now_ms);
+            tui_app_take_notice(app);
+            app->dirty = true;
+        }
+        break;
     case 'y':
         if (tui_search_active(&app->search)) {
             tui_app_close_search(app); /* like a section key: the results make room */
@@ -1268,6 +1277,14 @@ int tui_app_run(const tui_app_env_t *env)
     tui_app_init(&app, cols, rows, tui_ascii_wanted());
     if (env->library != NULL) {
         tui_app_set_library(&app, env->library, env->spotic_dir);
+    }
+    {
+        char cache_dir[SPOTIC_PATH_CAP];
+
+        /* The downloaded lists are kept next to library.json (web_cache.h). */
+        if (web_cache_dir_path(env->spotic_dir, cache_dir, sizeof(cache_dir))) {
+            tui_views_set_cache_dir(&app.views, cache_dir);
+        }
     }
     if (tui_screen_init(&screen, cols, rows) != 0) {
         platform_tui_leave();

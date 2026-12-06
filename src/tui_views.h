@@ -20,7 +20,11 @@
  * with a "Play all" row (index 0) where the section has one.
  *
  * Cache: datasets keyed by (kind, id), every page appended as it arrives. At most TUI_CACHE_DETAIL_CAP
- * detail lists are kept (the least recently used is evicted first), each valid for TUI_CACHE_TTL_MS. The three
+ * detail lists are kept in memory (the least recently used is evicted first), each valid for the TTL of its kind
+ * (web_cache_ttl_s(), 7 days today). When a cache directory is set (tui_views_set_cache_dir()) every
+ * list that is downloaded is also saved there (web_cache.h) and opening a list that is not in memory reads it back
+ * while it is younger than its TTL; an older copy is only used when Spotify cannot be asked (the dataset is then
+ * `stale`). The three
  * root lists (artists, playlists, shows) are not fetched: they are the local library (library_store.h), loaded
  * by tui_views_load_library(), never evicted and never expired. The TTL is checked only when a view is (re)opened, so a list that expires
  * while it is on screen stays visible. Views refer to datasets by key, never by pointer, so an eviction
@@ -32,8 +36,10 @@
  */
 
 #include "library_store.h"
+#include "platform.h"
 #include "spotify_api.h"
 #include "tui_web.h"
+#include "web_cache.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -63,7 +69,6 @@ typedef enum {
 
 #define TUI_CACHE_DETAIL_CAP 32U       /**< Album/track/item/episode lists kept in memory. */
 #define TUI_CACHE_ROOT_CAP 3U          /**< The artists, playlists and shows lists (never evicted). */
-#define TUI_CACHE_TTL_MS 3600000U      /**< One hour: Spotify's rate limit is the scarce resource, the lists change rarely. */
 #define TUI_LIST_MAX_ITEMS 2000U       /**< A list never grows beyond this many items. */
 #define TUI_PRELOAD_MARGIN 3U          /**< Next page is requested when the cursor is this close to the end. */
 /** Albums an artist "appears on" that are kept, after the artist's own ones (they can be thousands). */
@@ -105,6 +110,10 @@ typedef struct {
     size_t stage_cap;
     spotify_album_groups_t series; /**< Series being loaded: OWN, then APPEARS_ON; SPOTIFY_ALBUM_GROUPS_ALL = none (done, or not an albums list). */
     uint64_t loaded_at_ms;    /**< When the first page arrived (TTL; the albums of an artist: the last page). */
+    uint64_t aged_ms;         /**< Age of a list read from disk when it was read: it counts against the TTL. */
+    int64_t fetched_s;        /**< Unix time of the first page (0 = not yet); what the disk copy is dated with. */
+    bool stale;               /**< Shown from an expired disk copy because Spotify could not be asked: never fresh, never saved. */
+    bool defer_save;          /**< A forced reload: nothing is written until the whole list is here (the old copy stays meanwhile). */
     uint64_t last_used;       /**< LRU stamp. */
     char error[TUI_WEB_ERROR_CAP];
 } tui_dataset_t;
@@ -175,6 +184,7 @@ typedef struct {
     tui_web_request_t outbox[TUI_VIEWS_OUTBOX_CAP];
     unsigned outbox_count;
     char notice[TUI_VIEWS_NOTICE_CAP];        /**< A short message for the user (taken with tui_views_take_notice()). */
+    char cache_dir[SPOTIC_PATH_CAP];          /**< Where the lists are kept on disk; empty = nowhere (unit tests). */
 } tui_views_t;
 
 /* ------------------------------------------------------------------- cache */
@@ -261,6 +271,22 @@ bool tui_views_select_root_id(tui_views_t *v, tui_section_t section, const char 
  * @return false when `section` has no root list or `index` is out of range.
  */
 bool tui_views_remove_root_item(tui_views_t *v, tui_section_t section, size_t index, tui_focus_t *focus);
+
+/**
+ * @brief Sets the directory of the on-disk copies of the detail lists (web_cache_dir_path()); "" or NULL = none.
+ *        Reading and writing there are best effort: a missing, damaged or unwritable file only means the list is
+ *        downloaded (or not kept).
+ */
+void tui_views_set_cache_dir(tui_views_t *v, const char *dir);
+
+/**
+ * @brief Cach(E): downloads again the list of the right panel, ignoring both the memory and the disk copy. The
+ *        old copy on disk stays until the new list is complete, and is shown (as stale) if Spotify cannot answer.
+ *        Nothing happens (but a notice) at level 1, where the lists are the local library (Y syncs them), for a
+ *        playlist whose items cannot be listed and while that list is still loading.
+ * @return true when the picture changed (also for a notice).
+ */
+bool tui_views_refresh(tui_views_t *v, tui_section_t section, uint64_t now_ms);
 
 /** @brief Frees the cache. */
 void tui_views_free(tui_views_t *v);
