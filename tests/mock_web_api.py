@@ -143,9 +143,12 @@ class MockWebApi:
     playlist_total: int = PLAYLIST_TOTAL
     show_total: int = SHOW_TOTAL
     appears_total: int = APPEARS_ON_TOTAL
+    artist_album_total: int = ARTIST_ALBUM_TOTAL  # the artist's own albums (include_groups=album,single,compilation)
+    artist_album_total_later: int | None = None  # when set, every answer after the first one reports this total instead
     name_suffix: str = ""  # appended to every name served: a "renamed on Spotify" switch for the sync tests
     delay_s: float = 0.0  # pause before every API answer (lets a test look at the sync box)
     _api_calls: int = 0
+    _own_album_calls: int = 0
     _server: http.server.ThreadingHTTPServer | None = None
     _thread: threading.Thread | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -366,7 +369,7 @@ class MockWebApi:
             if groups == "appears_on":
                 return self._page(f"artists/{parts[1]}/albums", self.appears_total, limit, offset, self._appears_album)
             make = self._album if groups is None else self._artist_album
-            return self._page(f"artists/{parts[1]}/albums", ARTIST_ALBUM_TOTAL, limit, offset, make)
+            return self._page(f"artists/{parts[1]}/albums", self._own_albums_total(), limit, offset, make)
         if len(parts) == 3 and parts[0] == "shows" and parts[2] == "episodes":
             return self._page(f"shows/{parts[1]}/episodes", EPISODE_TOTAL, limit, offset, self._episode)
         if len(parts) == 2 and parts[0] == "episodes":
@@ -486,6 +489,15 @@ class MockWebApi:
         if self.quirk == QUIRK_HOSTILE_ANSI_NAMES:
             return f"{HOSTILE_NAME} {label} {index}{self.name_suffix}"
         return f"{label} {index}{self.name_suffix}"
+
+    def _own_albums_total(self) -> int:
+        """The `total` of the artist's own albums: the list can be made to change between two pages."""
+        with self._lock:
+            self._own_album_calls += 1
+            calls = self._own_album_calls
+        if self.artist_album_total_later is not None and calls > 1:
+            return self.artist_album_total_later
+        return self.artist_album_total
 
     def _page(self, endpoint: str, total: int, limit: int, offset: int, make: Any) -> dict[str, Any]:
         total = 0 if self.quirk == QUIRK_EMPTY else total

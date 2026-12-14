@@ -64,6 +64,7 @@ typedef struct {
     uint32_t limit;        /**< The requested page size. */
     uint32_t offset;       /**< Requested offset (offset mode). */
     uint32_t total;        /**< Total number of items on the server (as reported). */
+    bool has_total;        /**< The server did send `total` (otherwise `total` is derived from what was fetched: not comparable). */
     size_t count;          /**< Number of usable elements in the item array. */
     uint32_t fetched;      /**< Elements the server returned, including skipped ones (offset mode). */
     bool has_next;         /**< More data is available. */

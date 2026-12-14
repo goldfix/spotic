@@ -75,7 +75,11 @@ state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
   `Retry-After` (also in hours and minutes when it is long) and blocks **every** request to Spotify until it has
   passed, however many hours that is, answering locally with the time left; quitting does not wait for a request in flight. To stay
   well below Spotify's rate limit it also waits at least 10 s between two requests (pages of a long list, a sync,
-  anything), which is why an artist with many albums fills in slowly, one page of 10 albums every 10 s (`Loading albums... N`).
+  anything), which is why an artist with many albums fills in slowly, one page of 10 albums every 10 s (`Loading albums... N`, and
+  `Loading appearances... N` while the albums the artist only appears on are fetched after its own). The grey loading line
+  stays on the last row of the panel, so it is always visible. While the albums of one artist are still downloading,
+  opening another artist that has to be fetched from Spotify is refused with a notice that names the artist in progress:
+  wait until its albums are whole, then open it (a copy already on this computer waits too).
 
 **Iteration 4.4 - search inside the TUI (closes Iteration 4)**
 
@@ -110,7 +114,7 @@ state, a thread and terminal layer, a cell renderer. See [Layout](#layout).
 - Both write `library.json` and keep the previous file as `library.json.bak`. An `id` already in the library is not
   added again (a message tells so).
 
-Not yet implemented (roadmap): renaming an entry, a response cache on disk for the drill-down lists, artist biography, `seek`/`volume`, queue handling and library changes on
+Not yet implemented (roadmap): renaming an entry, artist biography, `seek`/`volume`, queue handling and library changes on
 Spotify (save, follow).
 
 ## Quick start
@@ -531,16 +535,33 @@ Every list that `spotic` downloads (the albums of an artist, the tracks of an al
 episodes of a podcast) is saved as its own file in `<spotic-dir>/webcache/` (next to `library.json`: copy the folder
 to back it up). Each kind of list has its own lifetime, today a week for all of them. When you press `Enter` on an
 artist, album, playlist or podcast: a saved copy younger than its lifetime is shown at once and Spotify is **not**
-asked; no copy, or an older one, is downloaded and saved again (a list is saved as its pages arrive, so a long playlist
-you left half way goes on from where it stopped; the albums of an artist only when both series, the artist's own and
-the ones it "appears on", are in). In memory at most 32 lists are kept besides the files.
+asked; no copy, or an older one, is downloaded and saved again. A list is saved **page by page** as the pages arrive and
+the file says whether the list is whole (`complete`) or where it stopped, so a long playlist you left half way, or an
+artist whose albums you closed `spotic` in the middle of, goes on from the saved pages after a restart and does not
+download them again (the albums of an artist come in two series, the artist's own and the ones it "appears on", and the
+file remembers which one it was in). The age of a half list is the age of its first page: a week later it is downloaded
+from the start. In memory at most 32 lists are kept besides the files.
 
-- If Spotify cannot be asked (HTTP 429 block, no network, an error) and there is a saved copy, even an expired one,
-  you get that copy with a message (`Showing the copy saved 10 days ago. ...`) instead of an error panel. Opening the
-  list again asks once more.
+- **The lists are checked while they download.** Every page of a list says how many items the list has (`total`).
+  Spotify does not promise that the order stays the same while you read, so when a page says another total than the
+  first page of that download (also the first page asked after a restart, against the one in the file) the list changed:
+  what was read is dropped and the list starts again from its first page, with a message. After two restarts the panel
+  says that the list kept changing (Esc and Enter ask again). A file without a total (every file saved by an earlier
+  version) is not believed and is downloaded again. Not seen: an item added and another removed during the same
+  download, on opposite sides of a page boundary, leave the total as it was.
+- A list that Spotify has more of than `spotic` takes (the 2000 items of a list, the first 100 albums the artist appears
+  on) is saved as final but not `complete`.
+- If Spotify cannot be asked (HTTP 429 block, no network, an error) and there is a **whole** saved copy, even an expired
+  one, you get that copy with a message (`Showing the copy saved 10 days ago. ...`) instead of an error panel. A half
+  list is never shown as if it were the list: the panel says why nothing is there (for instance the rate limit) and that
+  the saved copy is incomplete; the file stays and the next download goes on from it. Opening the list again asks once
+  more.
 - `E` (Cach(E)) downloads the list of the right panel again whatever the age of the copy. The old copy stays on disk
-  until the new list is complete, so a reload that fails or is interrupted loses nothing. It does nothing while that
-  list is still loading, for a playlist whose items cannot be listed, and at level 1 (use `Y` there).
+  until the new list is complete, so a reload that fails or is interrupted loses nothing. For the albums of an artist,
+  which take minutes, the old list stays on screen (`Reloading... N` in the last row) and the new one, both series,
+  replaces it when it is whole; if it cannot be finished a message says why and the old list stays. For the other lists
+  the panel says `Loading...` as for a first visit. `E` does nothing while that list is still loading, for a playlist
+  whose items cannot be listed, and at level 1 (use `Y` there).
 - A saved file is only a copy: it is read as untrusted input (at most 8 MiB and 2000 items, ids validated as Base62, texts
   sanitized, URIs rebuilt) and a damaged or edited file is ignored and downloaded again; no error is shown. Delete the
   folder, or one file, to forget them. At most 300 files are kept (the oldest go first).

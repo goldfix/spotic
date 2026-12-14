@@ -434,6 +434,13 @@ static void tui_app_send(tui_app_t *app, const tui_web_request_t *req)
 /** Shows `target` in its section (the search closes) and gives the focus to the panel that has it. */
 static void tui_app_open_target(tui_app_t *app, const tui_open_target_t *target)
 {
+    if (target->kind == TUI_OPEN_ARTIST || target->kind == TUI_OPEN_ALBUM) {
+        const char *artist = (target->kind == TUI_OPEN_ALBUM) ? target->artist_id : target->id;
+
+        if (tui_views_albums_busy(&app->views, artist)) { /* the search stays open: the loop turns the notice into a toast */
+            return;
+        }
+    }
     app->section = tui_views_open(&app->views, target, &app->focus, app->now_ms);
     tui_search_close(&app->search);
     app->dirty = true;

@@ -8,6 +8,8 @@
  *
  * Left panel: a title, a blank line and one name per line. Right panel: an optional "Play all" row, then
  * a table (header, rule, rows) or a status text ("Loading...", an error with a retry hint, a notice).
+ * While a list still has pages to come, the last row of its panel is kept for the grey loading text (the
+ * viewport counts one row less: tui_views_viewport_lines()), so the text is seen even when the list is long.
  * Dates are `YYYY-MM-DD` as Spotify gives them (albums show the year only), durations `MM:SS`
  * (`H:MM:SS` from one hour). Every string comes from Spotify already sanitised and is drawn through
  * tui_screen_put_text(), which turns whatever remains into `?`.

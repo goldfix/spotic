@@ -192,7 +192,10 @@ char *web_cache_to_json(tui_web_kind_t kind, const char *id, const web_cache_lis
     size_t len;
 
     if (!web_cache_kind_ok(kind) || !wc_id_ok(id) || l == NULL || l->count > WEB_CACHE_MAX_ITEMS ||
-        (l->count > 0U && l->items == NULL) || l->fetched_at < 0) {
+        (l->count > 0U && l->items == NULL) || l->fetched_at < 0 || (l->complete && l->has_next) ||
+        (l->has_next && l->total == 0U && l->series != WEB_CACHE_SERIES_APPEARS_ON) ||
+        (kind == TUI_WEB_ARTIST_ALBUMS && l->has_next != (l->series != WEB_CACHE_SERIES_NONE)) ||
+        (kind != TUI_WEB_ARTIST_ALBUMS && (l->series != WEB_CACHE_SERIES_NONE || l->appears_total != 0U))) {
         return NULL;
     }
     root = cJSON_CreateObject();
@@ -203,6 +206,11 @@ char *web_cache_to_json(tui_web_kind_t kind, const char *id, const web_cache_lis
         cJSON_AddStringToObject(root, "kind", wc_tag(kind)) == NULL || cJSON_AddStringToObject(root, "id", id) == NULL ||
         cJSON_AddNumberToObject(root, "fetched_at", (double)l->fetched_at) == NULL ||
         cJSON_AddBoolToObject(root, "has_next", l->has_next) == NULL ||
+        cJSON_AddBoolToObject(root, "complete", l->complete) == NULL ||
+        cJSON_AddNumberToObject(root, "total", (double)l->total) == NULL ||
+        (kind == TUI_WEB_ARTIST_ALBUMS && cJSON_AddNumberToObject(root, "appears_total", (double)l->appears_total) == NULL) ||
+        (l->series != WEB_CACHE_SERIES_NONE &&
+         cJSON_AddStringToObject(root, "series", (l->series == WEB_CACHE_SERIES_OWN) ? "own" : "appears_on") == NULL) ||
         cJSON_AddNumberToObject(root, "next_offset", (double)l->next_offset) == NULL) {
         ok = false;
     }
@@ -418,7 +426,7 @@ static bool wc_read_item(tui_web_kind_t kind, const cJSON *el, void *out, char *
     }
 }
 
-/** Header members (version, kind, id, fetched_at, has_next, next_offset); the items are read by the caller. */
+/** Header members (version, kind, id, fetched_at, has_next, next_offset, total, complete); the items are read by the caller. */
 static bool wc_read_header(const cJSON *root, tui_web_kind_t kind, const char *id, web_cache_list_t *out, char *why)
 {
     const cJSON *version = cJSON_GetObjectItemCaseSensitive(root, "version");
@@ -444,7 +452,90 @@ static bool wc_read_header(const cJSON *root, tui_web_kind_t kind, const char *i
         return false;
     }
     out->fetched_at = (int64_t)fetched->valuedouble;
-    return wc_rd_flag(root, "has_next", &out->has_next, why) && wc_rd_u32(root, "next_offset", &out->next_offset, why);
+    /* A file without these two (every file before this check existed) cannot be trusted to be whole or resumed. */
+    if (cJSON_GetObjectItemCaseSensitive(root, "total") == NULL || cJSON_GetObjectItemCaseSensitive(root, "complete") == NULL) {
+        (void)snprintf(why, WC_WHY_CAP, "\"total\" or \"complete\" is missing (an old file): downloaded again");
+        return false;
+    }
+    if (!wc_rd_flag(root, "has_next", &out->has_next, why) || !wc_rd_u32(root, "next_offset", &out->next_offset, why) ||
+        !wc_rd_u32(root, "total", &out->total, why) || !wc_rd_flag(root, "complete", &out->complete, why)) {
+        return false;
+    }
+    if (out->complete && out->has_next) {
+        (void)snprintf(why, WC_WHY_CAP, "a list cannot be complete and have a next page");
+        return false;
+    }
+    out->series = WEB_CACHE_SERIES_NONE;
+    out->appears_total = 0U;
+    if (kind == TUI_WEB_ARTIST_ALBUMS) {
+        const cJSON *series = cJSON_GetObjectItemCaseSensitive(root, "series");
+
+        if (!wc_rd_u32(root, "appears_total", &out->appears_total, why)) {
+            return false;
+        }
+        if (series != NULL) {
+            if (!cJSON_IsString(series) || series->valuestring == NULL ||
+                (strcmp(series->valuestring, "own") != 0 && strcmp(series->valuestring, "appears_on") != 0)) {
+                (void)snprintf(why, WC_WHY_CAP, "\"series\" must be \"own\" or \"appears_on\"");
+                return false;
+            }
+            out->series = (strcmp(series->valuestring, "own") == 0) ? WEB_CACHE_SERIES_OWN : WEB_CACHE_SERIES_APPEARS_ON;
+        }
+    }
+    return true;
+}
+
+/**
+ * The place a partial list goes on from must follow its items and lie inside the total of the series it is in:
+ * otherwise a resumed download would repeat items, skip some, or never end.
+ */
+static bool wc_partial_ok(tui_web_kind_t kind, web_cache_list_t *l, const unsigned char *items, size_t count, char *why)
+{
+    size_t shown = count; /* items of the series the download is in */
+    uint32_t total = l->total;
+    bool ok;
+
+    if (!l->has_next) {
+        l->series = WEB_CACHE_SERIES_NONE; /* a series only means something while the list is partial */
+        return true;
+    }
+    if (count == 0U) {
+        (void)snprintf(why, WC_WHY_CAP, "a partial list needs its items");
+        return false;
+    }
+    if (kind == TUI_WEB_ARTIST_ALBUMS) {
+        size_t appears = 0U;
+        size_t i;
+
+        if (l->series == WEB_CACHE_SERIES_NONE) {
+            (void)snprintf(why, WC_WHY_CAP, "a partial list of albums needs \"series\"");
+            return false;
+        }
+        for (i = 0U; i < count; ++i) {
+            if (((const spotify_album_t *)(const void *)items)[i].appears_on) {
+                ++appears;
+            }
+        }
+        if (l->series == WEB_CACHE_SERIES_OWN && appears != 0U) {
+            (void)snprintf(why, WC_WHY_CAP, "an album the artist appears on in the first series");
+            return false;
+        }
+        if (l->series == WEB_CACHE_SERIES_APPEARS_ON) {
+            shown = appears;
+            total = l->appears_total;
+        }
+    } else {
+        l->series = WEB_CACHE_SERIES_NONE;
+    }
+    if (l->series == WEB_CACHE_SERIES_APPEARS_ON && total == 0U) {
+        ok = (l->next_offset == 0U); /* that series was not asked yet */
+    } else {
+        ok = total > 0U && l->next_offset >= shown && l->next_offset < total;
+    }
+    if (!ok) {
+        (void)snprintf(why, WC_WHY_CAP, "the next page does not follow the items");
+    }
+    return ok;
 }
 
 spotify_status_t web_cache_from_json(const char *json, size_t len, tui_web_kind_t kind, const char *id,
@@ -497,6 +588,12 @@ spotify_status_t web_cache_from_json(const char *json, size_t len, tui_web_kind_
         }
     }
     cJSON_Delete(root);
+    if (ok && count >= WEB_CACHE_MAX_ITEMS) {
+        out->has_next = false; /* a list never grows past the cap, whatever the file says */
+    }
+    if (ok) {
+        ok = wc_partial_ok(kind, out, items, count, why);
+    }
     if (!ok) {
         free(items);
         memset(out, 0, sizeof(*out));
@@ -505,9 +602,6 @@ spotify_status_t web_cache_from_json(const char *json, size_t len, tui_web_kind_
     }
     out->items = items;
     out->count = count;
-    if (count >= WEB_CACHE_MAX_ITEMS) {
-        out->has_next = false; /* a list never grows past the cap, whatever the file says */
-    }
     return SPOTIFY_OK;
 }
 

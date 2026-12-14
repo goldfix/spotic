@@ -10,6 +10,11 @@
  * album, the items of a playlist and the episodes of a show. Search results, the lookups of the Add dialog and
  * errors never are, and the three root lists are the local library (library_store.h).
  *
+ * A list is written as each page arrives, so a download that stops (a restart, a failure) is resumed from the file:
+ * `has_next` and `next_offset` say where, `complete` says whether every item of `total` is there (a list cut short by a
+ * cap is final but not complete), and the albums of an artist, which come in two series, add `series` and
+ * `appears_total`. `total` is what Spotify reported with the first page: the views compare every later page with it,
+ * and a file without `total` and `complete` (an older file) is refused and downloaded again. *
  * A file is a copy of what the Web API returned, nothing more: it is *untrusted* (the user may edit or damage it) and
  * it is *disposable*. A file that cannot be read or does not pass the checks of web_cache_from_json() is ignored
  * and the list is downloaded again; nothing here is ever fatal (unlike library.json, which is the user's own).
@@ -39,11 +44,22 @@
 /** A file saying it was downloaded more than this many seconds in the future is not believed (the clock went back). */
 #define WEB_CACHE_FUTURE_SLACK_S 3600
 
+/** Albums of an artist only: which of the two downloads (see tui_views.h) a partial file stopped in. */
+typedef enum {
+    WEB_CACHE_SERIES_NONE = 0,   /**< Not an albums list, or a list that is not partial. */
+    WEB_CACHE_SERIES_OWN,        /**< Still in the artist's own albums: `items` are the pages so far, in arrival order. */
+    WEB_CACHE_SERIES_APPEARS_ON  /**< In the albums the artist appears on: the own albums (sorted) come first, then the pages so far. */
+} web_cache_series_t;
+
 /** A cached list. `items` is a heap array of `count` elements of tui_web_item_size(kind) bytes. */
 typedef struct {
     int64_t fetched_at;     /**< Unix time (seconds) when the first page was downloaded. */
     bool has_next;          /**< The list is partial: the next page starts at `next_offset`. */
     uint32_t next_offset;
+    uint32_t total;         /**< The `total` Spotify reported for the list when it was downloaded (the base of the coherence check). */
+    bool complete;          /**< Every item of `total` is here. false: partial (`has_next`) or cut short (a cap, an empty page). */
+    uint32_t appears_total; /**< Albums of an artist only: the `total` of the "appears on" series (0 = not asked yet or none). */
+    web_cache_series_t series; /**< Albums of an artist only, and only with `has_next`: where the download stopped. */
     void *items;
     size_t count;
 } web_cache_list_t;

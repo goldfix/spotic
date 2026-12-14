@@ -172,6 +172,37 @@ prima di lanciare la skill `release-packager`.
   carattere largo sul bordo destro) e gli stati del dialogo; Help con `D` e `X`.
 - `LIBRARY_ADD_*`, `library_store_add_*` e `library_store_remove_*` per `id`.
 
+### Aggiunto (Iterazione 5.6: liste salvate a pagine e controllo del `total`)
+
+- Le liste di dettaglio (album di un artista, tracce di un album, elementi di una playlist, episodi di un podcast) si salvano
+  **a ogni pagina**, non solo a lista intera: una playlist lunga lasciata a meta' e gli album di un artista chiusi con `Q` a
+  meta' riprendono dalle pagine salvate al riavvio, senza riscaricarle. Il file dice se la lista e' intera (`complete`) o dove
+  si e' fermata (`has_next`, `next_offset` e, per gli album, `series`: la serie propria o quella "appare in"); la scadenza di 7
+  giorni parte dalla prima pagina. Gli album salvati parziali tengono gli album propri gia' ordinati e le pagine della seconda
+  serie in ordine di arrivo.
+- Ogni pagina riporta il `total` della lista (`spotify_page_info_t::has_total` dice se Spotify lo ha mandato davvero). Spotify non
+  garantisce l'ordine e la stabilita' della paginazione: se una pagina ha un `total` diverso da quello della prima pagina di
+  quello scaricamento (o, dopo un riavvio, diverso da quello scritto nel file) la lista e' cambiata, si butta quanto letto e si
+  riparte dalla prima pagina con un avviso (`The list changed on Spotify while it was loading...`). Al massimo 2 riavvii
+  (`TUI_LIST_MAX_RESTARTS`), poi un errore (`The list kept changing...`) che Esc e Invio ritentano. Per gli album il
+  controllo e' **per serie**: la serie propria e quella "appare in" hanno ciascuna il proprio `total`, e se cambia la seconda si
+  riparte solo da quella. Rischio residuo dichiarato: un'aggiunta e una rimozione nello stesso scaricamento, ai due lati di un
+  confine di pagina, lasciano il `total` com'era e non si vedono.
+- Un file di una versione precedente (senza `total` e `complete`) e' sbagliato e la lista si riscarica da zero; il codec rifiuta
+  anche una lista "intera" con una pagina successiva, una lista parziale senza elementi e un `next_offset` che non segue gli
+  elementi o che esce dal `total` (ripetuti o saltati alla ripresa). Una lista che Spotify ha piu' lunga di quanto `spotic`
+  prende (tetto di 2000 elementi, i primi 100 album "appare in", una pagina vuota che dice di averne altre) si salva finale ma
+  non `complete`.
+- Una copia **parziale** non si mostra mai al posto della lista: quando Spotify non risponde (429, rete, errore) il pannello
+  d'errore dice perche' e che la copia salvata e' incompleta (`... The saved copy of this list is incomplete.`), e il file resta
+  per la prossima volta. Una copia intera, anche scaduta, si mostra come prima.
+- `E` sugli album di un artista **non svuota piu' lo schermo**: la vecchia lista resta visibile con `Reloading... N` nell'ultima
+  riga e il file non si tocca; la nuova (le due serie insieme, con un solo ordinamento) la sostituisce quando e' intera. Se non
+  si riesce a finirla (errore, coda piena, 3 cambi del `total`) un avviso dice perche' (`The list was not reloaded: ...`) e
+  resta la vecchia. Le altre liste restano come prima (`Loading...`, il vecchio file resta finche' la nuova non e' intera).
+- Superata la scelta C del 2026-12-06: gli album non si salvano piu' solo a serie complete, quindi chiudere durante la seconda
+  serie non perde piu' la discografia gia' scaricata.
+
 ### Aggiunto (Iterazione 5.5: le liste scaricate restano su disco)
 - Le quattro liste di dettaglio (album di un artista, tracce di un album, elementi di una playlist, episodi di un
   podcast) sono salvate in `<spotic-dir>/webcache/`, un file JSON per lista (`albums_<id>.json`, `tracks_<id>.json`,
@@ -194,6 +225,18 @@ prima di lanciare la skill `release-packager`.
 ### Modificato
 - La cache in RAM delle liste di dettaglio usa lo stesso TTL del file (7 giorni, non piu' 1 ora); l'eta' di una copia
   letta da disco conta contro il TTL (`tui_dataset_t::aged_ms`).
+- Mentre si carica la seconda serie degli album (quelli in cui l'artista compare soltanto, richiesti dopo i propri) il pannello
+  dice `Loading appearances... N` invece del solo `Loading...`: la lista dell'artista e' gia' sullo schermo, quindi il testo deve
+  dire cosa sta arrivando, e N e' quanti album di quella serie sono gia' stati scaricati. La prima serie resta `Loading albums... N`.
+- Un solo artista alla volta scarica gli album. Mentre gli album di un artista sono ancora in arrivo, aprire un altro artista
+  (`Invio` sull'elenco o un risultato della ricerca) mostra un avviso che nomina l'artista in corso (`The albums of <nome>
+  are still downloading: finish them first.`, o senza nome se il nome dell'artista manca o non ci sta): il secondo non si apre
+  e nessuna richiesta parte verso Spotify, nemmeno per
+  un artista gia' in memoria o su disco; la ricerca resta aperta. Lo stesso artista si puo' riaprire. Serve a non spingere
+  Spotify verso il limite di frequenza.
+- Il "Loading..." in fondo a un pannello con pagine ancora in arrivo (`Loading albums... N`, `Loading appearances... N`) occupa
+  l'ultima riga del pannello, riservata: prima, con un artista con molti album, la scritta stava dopo l'ultimo album, cioe' fuori
+  schermo, e durante la seconda serie non si vedeva.
 - Se la seconda serie degli album (quelli in cui l'artista compare soltanto) non si puo' nemmeno richiedere (coda piena)
   si mostrano gli album propri con un messaggio, come per una serie fallita; prima il caso era silenzioso.
 - Il TUI aspetta almeno 1,5 secondi tra una richiesta a Spotify e la successiva (pagine di una lista lunga, sync, qualunque

@@ -384,6 +384,7 @@ static spotify_status_t spotify_parse_page_root(const cJSON *root, const spotify
 
     has_total = spotify_json_get_u32(paging, "total", &total);
     parsed.is_cursor = spec->cursor;
+    parsed.has_total = has_total;
     parsed.limit = req_limit;
     parsed.count = produced;
     parsed.fetched = (uint32_t)fetched;

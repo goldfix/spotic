@@ -71,6 +71,8 @@ typedef enum {
 #define TUI_CACHE_ROOT_CAP 3U          /**< The artists, playlists and shows lists (never evicted). */
 #define TUI_LIST_MAX_ITEMS 2000U       /**< A list never grows beyond this many items. */
 #define TUI_PRELOAD_MARGIN 3U          /**< Next page is requested when the cursor is this close to the end. */
+/** A list whose `total` changes while it downloads is started again from zero, at most this many times. */
+#define TUI_LIST_MAX_RESTARTS 2U
 /** Albums an artist "appears on" that are kept, after the artist's own ones (they can be thousands). */
 #define TUI_ALBUMS_APPEARS_MAX 100U
 #define TUI_VIEWS_OUTBOX_CAP 8U
@@ -98,6 +100,10 @@ typedef struct {
     size_t capacity;
     bool has_next;
     uint32_t next_offset;
+    uint32_t total;      /**< `total` of the list as the first page of this download reported it: every later page must agree. */
+    bool has_total;      /**< `total` is known (Spotify sent it); without it the list cannot be checked, so no partial copy is saved. */
+    bool truncated;      /**< Spotify has more items than were taken (the 2000 cap, an empty page): the list is never `complete`. */
+    unsigned restarts;   /**< Times this download started over because `total` changed (at most TUI_LIST_MAX_RESTARTS). */
     bool play_only;      /**< The items of a playlist are not readable (HTTP 403 or 404): play-only. */
     bool loading_more;        /**< A page after the first one is in flight. */
     uint64_t inflight_id;     /**< request_id awaited, 0 when none. */
@@ -109,11 +115,17 @@ typedef struct {
     size_t stage_count;
     size_t stage_cap;
     spotify_album_groups_t series; /**< Series being loaded: OWN, then APPEARS_ON; SPOTIFY_ALBUM_GROUPS_ALL = none (done, or not an albums list). */
+    uint32_t own_total;       /**< Albums: `total` of the artist's own series (known once that series started: see `own_has_total`). */
+    bool own_has_total;
+    uint32_t appears_total;   /**< Albums: `total` of the "appears on" series once it is done (the baseline of the series being loaded is `total`). */
+    bool reloading;           /**< Albums, after `E`: `items` is still the old list; the new one (both series) is staged and replaces it when whole. */
+    size_t stage_own;         /**< Albums, while reloading: how many staged albums belong to the own series (0 otherwise). */
     uint64_t loaded_at_ms;    /**< When the first page arrived (TTL; the albums of an artist: the last page). */
     uint64_t aged_ms;         /**< Age of a list read from disk when it was read: it counts against the TTL. */
     int64_t fetched_s;        /**< Unix time of the first page (0 = not yet); what the disk copy is dated with. */
     bool stale;               /**< Shown from an expired disk copy because Spotify could not be asked: never fresh, never saved. */
     bool defer_save;          /**< A forced reload: nothing is written until the whole list is here (the old copy stays meanwhile). */
+    char name[SPOTIFY_NAME_CAP]; /**< Albums of an artist: the artist's name, for the messages about its download ("" otherwise). */
     uint64_t last_used;       /**< LRU stamp. */
     char error[TUI_WEB_ERROR_CAP];
 } tui_dataset_t;
@@ -287,6 +299,15 @@ void tui_views_set_cache_dir(tui_views_t *v, const char *dir);
  * @return true when the picture changed (also for a notice).
  */
 bool tui_views_refresh(tui_views_t *v, tui_section_t section, uint64_t now_ms);
+
+/**
+ * @brief True when the albums of another artist are still downloading (and a notice says so).
+ *
+ * Only one artist's albums are downloaded at a time: while they are in flight no other artist is opened, copy or not,
+ * so Spotify is never asked for a second list meanwhile. `artist_id` is the artist about to be opened; its own albums
+ * never count as busy (it can be opened again).
+ */
+bool tui_views_albums_busy(tui_views_t *v, const char *artist_id);
 
 /** @brief Frees the cache. */
 void tui_views_free(tui_views_t *v);

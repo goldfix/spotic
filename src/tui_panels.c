@@ -347,6 +347,31 @@ static const unsigned char *tui_item(const tui_dataset_t *ds, size_t index)
     return ds->items + index * tui_web_item_size(ds->kind);
 }
 
+/**
+ * The text of a panel that is still loading. The albums of an artist come in two series (its own, then the ones it
+ * appears on) and are counted while they are staged; the text of the second series has to say what is loading, since
+ * the list of the artist is already on screen. Every other list has nothing to count.
+ */
+static void tui_loading_text(const tui_dataset_t *ds, char *out, size_t cap)
+{
+    if (ds != NULL && ds->kind == TUI_WEB_ARTIST_ALBUMS && ds->reloading) {
+        /* The old list is on screen while the new one comes (both series count): one short word for both. */
+        if (ds->stage_count > 0U) {
+            (void)snprintf(out, cap, "Reloading... %u", (unsigned)ds->stage_count);
+        } else {
+            (void)snprintf(out, cap, "%s", "Reloading...");
+        }
+        return;
+    }
+    if (ds != NULL && ds->kind == TUI_WEB_ARTIST_ALBUMS && ds->stage_count > 0U) {
+        const char *what = (ds->series == SPOTIFY_ALBUM_GROUPS_APPEARS_ON) ? "Loading appearances" : "Loading albums";
+
+        (void)snprintf(out, cap, "%s... %u", what, (unsigned)ds->stage_count);
+        return;
+    }
+    (void)snprintf(out, cap, "%s", "Loading...");
+}
+
 /** "Loading...", an error with its retry hint, or an empty-list text, inside `area`. */
 static void tui_draw_status(tui_screen_t *scr, const tui_rect_t *area, const tui_dataset_t *ds)
 {
@@ -358,11 +383,9 @@ static void tui_draw_status(tui_screen_t *scr, const tui_rect_t *area, const tui
         return;
     }
     if (ds == NULL || ds->state == TUI_DS_LOADING) {
-        char text[32] = "Loading...";
+        char text[32];
 
-        if (ds != NULL && ds->kind == TUI_WEB_ARTIST_ALBUMS && ds->stage_count > 0U) { /* the albums are shown all at once */
-            (void)snprintf(text, sizeof(text), "Loading albums... %u", (unsigned)ds->stage_count);
-        }
+        tui_loading_text(ds, text, sizeof(text));
         (void)tui_screen_put_text(scr, area->x, area->y, area->w, text, k_dim, true);
     } else if (ds->state == TUI_DS_ERROR) {
         const unsigned max_lines = (area->h > 2U) ? ((area->h - 1U > 4U) ? 4U : area->h - 1U) : 1U;
@@ -428,6 +451,8 @@ static void tui_draw_left(const tui_app_t *app, tui_screen_t *scr, const tui_lay
     size_t i;
     size_t opened = TUI_IDX_NONE;
     tui_cursor_t cur;
+    bool reserve;
+    unsigned rows;
 
     if (nav == NULL || !tui_views_panel(v, app->section, TUI_FOCUS_LEFT, &desc)) {
         return;
@@ -446,7 +471,10 @@ static void tui_draw_left(const tui_app_t *app, tui_screen_t *scr, const tui_lay
         tui_draw_status(scr, &area, ds);
         return;
     }
-    for (i = cur.scroll_top; i < ds->count && i - cur.scroll_top < area.h; ++i) {
+    /* The last row is "Loading..." while pages are still coming (tui_geometry() leaves it out of the viewport). */
+    reserve = ds->loading_more && area.h > 1U;
+    rows = reserve ? area.h - 1U : area.h;
+    for (i = cur.scroll_top; i < ds->count && i - cur.scroll_top < rows; ++i) {
         const unsigned y = area.y + (unsigned)(i - cur.scroll_top);
         tui_style_t style = k_plain;
         const bool radio_active = tui_is_radio_active(app, ds, i);
@@ -465,8 +493,11 @@ static void tui_draw_left(const tui_app_t *app, tui_screen_t *scr, const tui_lay
         (void)tui_screen_put_text(scr, area.x + gutter, y, area.w - gutter, tui_panels_item_name(ds->kind, tui_item(ds, i)),
                                   style, true);
     }
-    if (ds->loading_more && i - cur.scroll_top < area.h) {
-        (void)tui_screen_put_text(scr, area.x, area.y + (unsigned)(i - cur.scroll_top), area.w, "Loading...", k_dim, true);
+    if (reserve) {
+        char text[32];
+
+        tui_loading_text(ds, text, sizeof(text));
+        (void)tui_screen_put_text(scr, area.x, area.y + area.h - 1U, area.w, text, k_dim, true);
     }
 }
 
@@ -552,6 +583,8 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
     unsigned x;
     unsigned y = lay->body_y;
     unsigned table_y;
+    bool reserve;
+    unsigned list_end;
     const unsigned end = lay->body_y + lay->body_h;
     size_t i;
 
@@ -604,6 +637,9 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
     tui_screen_hline(scr, area.x, y + 1U, area.w, k_dim);
     y += 2U;
     table_y = y;
+    /* The last row is "Loading..." while pages are still coming (tui_geometry() leaves it out of the viewport). */
+    reserve = ds->loading_more && area.h > 3U;
+    list_end = reserve ? end - 1U : end;
     for (i = cur.scroll_top; i < ds->count; ++i) {
         tui_style_t style = k_plain;
         const bool radio_active = tui_is_radio_active(app, ds, i);
@@ -613,7 +649,7 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
         const unsigned gap = tui_views_starts_group(ds, i) ? 1U : 0U;
         const unsigned needed = ((ds->kind == TUI_WEB_SHOWS) ? height - 1U : height) + gap; /* the blank separator may be cut */
 
-        if (y + needed > end) {
+        if (y + needed > list_end) {
             break;
         }
         if (gap > 0U) {
@@ -630,8 +666,11 @@ static void tui_draw_right(const tui_app_t *app, tui_screen_t *scr, const tui_la
         tui_draw_row(app, scr, &area, y, ds, i, height, style, gutter, radio_active);
         y += height;
     }
-    if (ds->loading_more && y < end) {
-        (void)tui_screen_put_text(scr, area.x, y, area.w, "Loading...", k_dim, true);
+    if (reserve) {
+        char text[32];
+
+        tui_loading_text(ds, text, sizeof(text));
+        (void)tui_screen_put_text(scr, area.x, end - 1U, area.w, text, k_dim, true);
     }
 }
 

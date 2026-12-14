@@ -654,6 +654,8 @@ async def test_artists_other_entries_and_left_panel_choices(sdir: Path, soloist:
     session.send(KEY_DOWN)
     session.send(b"\r")
     assert await until(session, "Artist 2 / Albums")
+    # Only one artist's albums download at a time: the second one waits until the "appears on" series is in too.
+    assert await until(session, lambda t: "Loading" not in t)
     # Back on the left, another artist: its albums replace the current ones at the same level.
     session.send(KEY_TAB)
     session.send(KEY_DOWN)
@@ -667,6 +669,28 @@ async def test_artists_other_entries_and_left_panel_choices(sdir: Path, soloist:
     session.send(b"a")
     assert await until(session, lambda t: "Artist 3 /" not in t and "Artist 14" in t)
     assert webapi.requests_to("/v1/me/following") == []  # the list is the library, never fetched
+
+
+async def test_a_second_artist_waits_while_the_first_one_downloads(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    """Enter on a second artist while the albums of the first one are still coming: a notice, no request, no level change."""
+    with MockWebApi() as api:
+        api.delay_s = 1.5
+        session = launch_explicit(sessions, sdir, soloist, env=web_env(api))
+        assert await until(session, "Artist 14")
+        session.send(KEY_TAB)
+        session.send(KEY_DOWN)
+        session.send(KEY_DOWN)
+        session.send(b"\r")
+        assert await until(session, "Artist 2 / Albums")  # its albums are on their way
+        session.send(KEY_TAB)
+        session.send(KEY_DOWN)
+        session.send(b"\r")
+        assert await until(session, "still downloading")
+        assert "Artist 2" in session.snapshot() and "finish them first" in session.snapshot()
+        assert "Artist 3 /" not in session.snapshot()
+        assert api.requests_to(f"/v1/artists/{make_id('artist', 3)}/albums") == []
+        session.send(KEY_CTRL_C)
+        assert await exit_code(session) == 0
 
 
 def artist_rows_in_order(text: str, first: str, second: str) -> bool:
@@ -1723,6 +1747,8 @@ def saved_albums(sdir: Path, artist: str, age_days: float, names: tuple[str, ...
         "fetched_at": int(time.time() - age_days * 86400),
         "has_next": False,
         "next_offset": 0,
+        "total": len(names),
+        "complete": True,
         "items": [
             {"id": make_id("album", 40 + n), "name": name, "album_type": "album", "release_date": "2020-01-01", "total_tracks": 7}
             for n, name in enumerate(names)
@@ -1792,12 +1818,15 @@ async def test_cach_e_loads_the_list_again_and_only_where_there_is_a_list(
     document = json.loads(path.read_text(encoding="utf-8"))
     document["fetched_at"] = stamp
     path.write_text(json.dumps(document), encoding="utf-8")
+    webapi.delay_s = 0.3  # long enough to see the old list while the new one comes
     session.send(b"e")
-    assert await until(session, "Loading albums")
-    assert await until(session, "Appears 2")
-    assert await until(session, lambda t: "Loading" not in t)
+    assert await until(session, "Reloading")
+    assert "Album 0" in session.snapshot() and "Appears 2" in session.snapshot()  # the old list stays on screen
+    assert json.loads(path.read_text(encoding="utf-8"))["fetched_at"] == stamp  # and so does its file
+    assert await until(session, lambda t: "Reloading" not in t)
     assert len(webapi.requests_to(albums)) == 2 * first
     assert json.loads(path.read_text(encoding="utf-8"))["fetched_at"] > stamp + 900
+    assert "Album 0" in session.snapshot() and "Appears 2" in session.snapshot()
 
 
 async def test_a_saved_copy_is_used_while_it_is_young_and_shown_when_spotify_will_not_answer(
@@ -1828,6 +1857,85 @@ async def test_a_saved_copy_is_used_while_it_is_young_and_shown_when_spotify_wil
         assert "copy saved 10 days ago" in text and "Loading" not in text and "Press Enter to retry" not in text
         assert len(limited.requests_to("/v1/artists/" + artist + "/albums")) == 1
         assert path.read_text(encoding="utf-8") == before  # the file was not touched
+
+
+def partial_albums(sdir: Path, artist: str, *, own_pages: int, total: int, age_days: float = 0.5) -> Path:
+    """The file of an artist whose own albums stopped after `own_pages` pages of ten (the way the TUI keeps them)."""
+    document = {
+        "version": 1,
+        "kind": "albums",
+        "id": artist,
+        "fetched_at": int(time.time() - age_days * 86400),
+        "has_next": True,
+        "next_offset": own_pages * 10,
+        "total": total,
+        "complete": False,
+        "appears_total": 0,
+        "series": "own",
+        "items": [
+            {"id": make_id("album", n), "name": f"Album {n}", "album_type": "album", "release_date": "2020-01-01", "total_tracks": 7}
+            for n in range(own_pages * 10)
+        ],
+    }
+    path = sdir / "webcache" / f"albums_{artist}.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+async def test_a_download_that_stopped_half_way_goes_on_from_the_saved_pages(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi
+) -> None:
+    artist = make_id("artist", 1)
+    albums = "/v1/artists/" + artist + "/albums"
+    path = partial_albums(sdir, artist, own_pages=1, total=15)
+    session = launch_explicit(sessions, sdir, soloist, rows=40)
+    assert await until(session, "Artist 14")
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Appears 2")
+    assert await until(session, lambda t: "Loading" not in t)
+    calls = webapi.requests_to(albums)
+    assert len(calls) == 2  # the second page of the own albums, and the "appears on" series: not the first page again
+    assert calls[0].query["offset"] == ["10"] and calls[0].query["limit"] == ["10"]
+    assert "include_groups" in calls[0].query and calls[0].query["include_groups"] != ["appears_on"]
+    assert calls[1].query["include_groups"] == ["appears_on"] and calls[1].query["offset"] == ["0"]
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert document["complete"] is True and document["has_next"] is False and "series" not in document
+    assert document["total"] == 15 and document["appears_total"] == 3 and len(document["items"]) == 18
+
+
+async def test_a_list_that_changes_while_it_loads_is_downloaded_again_from_the_start(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    artist = make_id("artist", 1)
+    albums = "/v1/artists/" + artist + "/albums"
+    with MockWebApi(artist_album_total_later=16) as changing:  # the first page says 15, every later one 16
+        session = launch_explicit(sessions, sdir, soloist, rows=40, env=web_env(changing))
+        assert await until(session, "Artist 14")
+        session.send(KEY_DOWN)
+        session.send(b"\r")
+        assert await until(session, "Appears 2")
+        assert await until(session, lambda t: "Loading" not in t)
+        calls = [(r.query["offset"][0], r.query["include_groups"][0]) for r in changing.requests_to(albums)]
+        # page 1 (15), page 2 (16: the list changed), page 1 and page 2 again (16), then the "appears on" series
+        assert [offset for offset, _ in calls[:4]] == ["0", "10", "0", "10"] and calls[4][1] == "appears_on"
+        assert len(calls) == 5
+        document = json.loads((sdir / "webcache" / f"albums_{artist}.json").read_text(encoding="utf-8"))
+        assert document["complete"] is True and document["total"] == 16 and len(document["items"]) == 19
+
+
+async def test_a_saved_half_list_is_not_shown_when_spotify_will_not_answer(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
+    artist = make_id("artist", 1)
+    path = partial_albums(sdir, artist, own_pages=1, total=15, age_days=10)  # too old to be resumed
+    before = path.read_text(encoding="utf-8")
+    with MockWebApi(quirk=QUIRK_RATE_LIMITED) as limited:
+        session = launch_explicit(sessions, sdir, soloist, rows=40, env=web_env(limited))
+        assert await until(session, "Artist 14")
+        session.send(KEY_DOWN)
+        session.send(b"\r")
+        assert await until(session, "rate limit")
+        text = session.snapshot()
+        assert "incomplete" in text and "Album 0" not in text and "Press Enter to retry" in text
+        assert path.read_text(encoding="utf-8") == before  # the file is left as it was
 
 
 async def test_a_damaged_saved_list_is_ignored_and_replaced(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
