@@ -17,6 +17,8 @@ La skill non dipende dal progetto che la ospita: per riusarla altrove basta copi
 
 Se una convenzione manca, lo script lo segnala come `WARN`/`ERR` e indica cosa aggiungere.
 
+Configurazione facoltativa **del progetto** (non della skill): `.agents/memory-updater.ignore`, un pattern `fnmatch` per riga (`#` = commento) con i percorsi che i documenti citano ma che non esistono nel repository perche' li crea il programma a runtime (file di configurazione utente, cache, database locali). Senza, ogni citazione genererebbe un `ERR` fisso e i veri errori si perderebbero nel rumore: l'obiettivo e' una base di partenza a **0 ERR**.
+
 ## Quando usarla
 
 | Situazione | Modalita' |
@@ -40,11 +42,14 @@ La compressione e' lossy: tutto cio' che non e' scritto in `AGENTS.md` / `MEMORY
 Regole di scrittura:
 - **Date reali** (`date +%F`), mai stimate. Un blocco di log per sessione.
 - Roadmap con checkbox `- [ ]` / `- [x]` (non emoji).
-- **Niente numeri fragili** (conteggi di file, righe, versioni) se non servono: invecchiano subito.
+- **Niente numeri fragili** (conteggi di file, righe, test, versioni) se non servono: invecchiano subito. Il controllo li cerca in `AGENTS.md` e `README.md`.
+- **Documenti leggeri:** chi riparte a freddo legge `AGENTS.md` e `MEMORY.md` per intero, quindi ogni voce superata va condensata o tolta (resta la decisione e il perche', non la cronaca). Lo stato corrente e' una fotografia: se supera qualche decina di righe la cronologia sta nel posto sbagliato (va nel log). Il controllo avvisa oltre soglia (dimensione dei documenti, righe dello stato).
 - **Niente segreti** (chiavi, token, contenuto di `.env` / `key.json`).
 - Non duplicare: se l'informazione sta gia' in un file, rimanda a quel file.
 - Nessuna annotazione in `MEMORY.md` per singole consultazioni della documentazione: solo decisioni, problemi e stato.
 - Le sezioni di `MEMORY.md` si cercano **per titolo**, non per numero.
+- Le voci del log seguono un solo ordine cronologico (tutte dalla piu' recente o tutte dalla piu' vecchia).
+- Una data scritta "a memoria" sbaglia: l'orologio di sistema (`date +%F`) e' l'unica fonte, anche per la data dello stato corrente.
 - Nello stato corrente i file **non ancora esistenti** (proposte, cose da creare) si scrivono senza backtick: tra backtick il controllo di coerenza li tratta come percorsi reali e li segnala.
 
 ## Aggiornamento ordinario
@@ -98,17 +103,21 @@ Limite: la skill funziona solo se viene ingaggiata *prima* della compressione. U
 ## Controllo di coerenza
 
 ```bash
-python3 .agents/skills/memory-updater/scripts/check_consistency.py          # esito 1 se ci sono ERR
+python3 .agents/skills/memory-updater/scripts/check_consistency.py          # esito 1 se ci sono ERR (`python` dove manca `python3`)
 python3 .agents/skills/memory-updater/scripts/check_consistency.py --strict # esito 1 anche con WARN
 ```
 
-Lo script (solo libreria standard, parametro `--root` per altri progetti) verifica:
+Lo script (solo libreria standard) usa come root la cartella che contiene la skill, da qualunque directory sia lanciato; `--root` la sostituisce. Verifica:
 - fence markdown bilanciati in `README.md`, `MEMORY.md`, `AGENTS.md` e negli `SKILL.md`;
 - skill: frontmatter valido, `name` uguale alla cartella, tabella skill di `AGENTS.md` uguale alle cartelle reali;
 - dipendenze (solo se esiste `pyproject.toml`, altrimenti saltato): nessun duplicato, `AGENTS.md` non cita dipendenze inesistenti;
-- percorsi citati in `AGENTS.md` e nella sezione di stato corrente esistenti sul disco (le frasi con "non", "rimosso", "eliminato"... sono ignorate, perche' parlano di cose che non devono esistere);
+- percorsi citati in `AGENTS.md` e nella sezione di stato corrente esistenti sul disco, anche se ignorati da git (`tmp/`, ...); le frasi con "non", "rimosso", "eliminato"... sono ignorate (parlano di cose che non devono esistere), come gli elenchi di alternative senza estensione (`start/poll/stop`, `n/a`) e i percorsi di `.agents/memory-updater.ignore`;
 - albero directory di `AGENTS.md` coerente con il disco;
-- `MEMORY.md`: sezioni obbligatorie, sezione di stato corrente completa, data del checkpoint non anteriore alle modifiche ai file del progetto (euristica su mtime: dopo un clone fresco puo' dare falsi `WARN`), niente date future nel log, roadmap con checkbox;
+- `MEMORY.md`: sezioni obbligatorie, sezione di stato corrente completa e non oltre soglia di righe, data del checkpoint non nel futuro, non anteriore al log e non anteriore alle modifiche ai file del progetto (con git: commit successivi alla data piu' file non committati con mtime recente; senza git: solo mtime), log senza date future e in ordine, roadmap con checkbox;
+- segreti nei documenti (chiavi private, token GitHub/AWS/Slack/`sk-`, assegnazioni `token=<valore lungo>`): solo file, riga e tipo, il valore non viene mai stampato;
+- dimensione di `AGENTS.md` e `MEMORY.md` (lettura a freddo) e numeri fragili;
 - riepilogo informativo delle modifiche git non committate, da riportare in *Modifiche non committate*.
 
-Gli `ERR` vanno corretti; i `WARN` vanno valutati caso per caso. Lo script non sostituisce il test a freddo: controlla la coerenza formale, non la completezza.
+Gli `ERR` vanno corretti (un percorso legittimamente assente va nel file `.ignore`, non lasciato come errore); i `WARN` vanno valutati caso per caso.
+
+Limiti noti: le dipendenze si controllano solo con `pyproject.toml`; il controllo dei percorsi e' sintattico (un nome inventato ma plausibile con un'estensione nota viene visto, un identificatore senza estensione no); l'albero di `AGENTS.md` si confronta con il disco solo per le voci elencate e per il primo livello, non per i file mancanti nelle sottocartelle. Lo script non sostituisce il test a freddo: controlla la coerenza formale, non la completezza.

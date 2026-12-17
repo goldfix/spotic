@@ -19,7 +19,12 @@ ROOT = Path(__file__).resolve().parents[4]
 
 # Regole in ordine: la prima che combacia vince. Quello che non combacia va in "other".
 GROUPS: list[tuple[str, list[str]]] = [
-    ("tui", ["tui_*"]),
+    # La TUI e' divisa per responsabilita': "--only tui" li prende tutti (vedi match_group).
+    ("tui_views", ["tui_views*", "tui_panels*"]),  # stato di navigazione, cache in RAM/disco, pannelli
+    ("tui_search", ["tui_search*", "tui_modal*"]),  # ricerca, campo di testo, dialoghi Add/Delete
+    ("tui_workers", ["tui_web*", "tui_soloist*"]),  # i due thread (Web API, WebSocket di Soloist)
+    ("tui_shell", ["tui_*"]),  # app, render, screen, preflight
+    ("library", ["library_store*", "web_cache*"]),  # file su disco: library.json e webcache/
     ("spotify", ["spotify_*"]),
     ("soloist", ["soloist_*"]),
     ("platform", ["platform*"]),
@@ -33,6 +38,11 @@ def group_of(name: str) -> str:
         if any(fnmatch.fnmatch(name, p) for p in patterns):
             return group
     return DEFAULT_GROUP
+
+
+def match_group(group: str, wanted: list[str]) -> bool:
+    """`--only tui` prende anche tui_views, tui_search, ...: un nome combacia con se' e con i suoi sottogruppi."""
+    return any(group == w or group.startswith(w + "_") for w in wanted)
 
 
 def collect(src: Path) -> dict[str, list[Path]]:
@@ -73,7 +83,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--src", default="src", help="cartella dei sorgenti (default: src)")
     ap.add_argument("--out", default="tmp/review", help="cartella di output (default: tmp/review)")
-    ap.add_argument("--only", nargs="*", metavar="GRUPPO", help="solo questi gruppi (es. tui spotify)")
+    ap.add_argument("--only", nargs="*", metavar="GRUPPO", help="solo questi gruppi (es. tui_views spotify; \"tui\" = tutti i tui_*)")
     ap.add_argument("--max-kb", type=int, default=0, help="divide i gruppi piu' grandi di N KiB (0 = mai)")
     ap.add_argument("--list", action="store_true", help="mostra i gruppi senza scrivere nulla")
     args = ap.parse_args()
@@ -90,16 +100,16 @@ def main() -> int:
 
     groups = collect(src)
     if args.only:
-        unknown = sorted(set(args.only) - set(groups))
+        unknown = sorted(w for w in args.only if not any(match_group(g, [w]) for g in groups))
         if unknown:
             print(f"errore: gruppi sconosciuti: {', '.join(unknown)} (disponibili: {', '.join(sorted(groups))})", file=sys.stderr)
             return 1
-        groups = {g: f for g, f in groups.items() if g in args.only}
+        groups = {g: f for g, f in groups.items() if match_group(g, args.only)}
 
     if args.list:
         for g, files in groups.items():
             kb = sum(f.stat().st_size for f in files) / 1024
-            print(f"{g:9} {len(files):3} file {kb:8.1f} KiB  " + " ".join(f.name for f in files))
+            print(f"{g:11} {len(files):3} file {kb:8.1f} KiB  " + " ".join(f.name for f in files))
         return 0
 
     if out.exists():

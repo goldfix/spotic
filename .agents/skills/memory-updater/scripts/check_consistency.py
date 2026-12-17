@@ -13,7 +13,14 @@ Controlli:
      dalla root o come suffisso di un file del progetto (es. `SKILL.md`, `scripts/x.py`);
      le frasi che parlano di cose rimosse/vietate, es. "Non cercare `docs/`", sono ignorate
   5. albero directory di AGENTS.md coerente con il disco
-  6. struttura di MEMORY.md: sezioni obbligatorie, sezione "Stato corrente" completa e non vecchia
+  6. struttura di MEMORY.md: sezioni obbligatorie, sezione "Stato corrente" completa, non vecchia e non troppo
+     lunga, date coerenti (stato non nel futuro, log in ordine)
+  7. segreti scritti per sbaglio nei documenti (chiavi private, token noti, assegnazioni `token=<valore lungo>`)
+  8. dimensione dei documenti letti a freddo (AGENTS.md, MEMORY.md) e numeri fragili (conteggi di test, file...)
+
+Percorsi che esistono solo a runtime (file creati dal programma, cartelle di cache...) si dichiarano in
+`.agents/memory-updater.ignore` (un pattern fnmatch per riga, `#` per i commenti): non vengono piu' segnalati.
+Il file e' del progetto, non della skill: la skill resta copiabile cosi' com'e'.
 
 Livelli: OK, INFO, WARN (da valutare), ERR (da correggere). Exit code 1 se c'e' almeno un ERR
 (o un WARN con --strict).
@@ -23,10 +30,11 @@ Uso:
 """
 
 import argparse
+import fnmatch
 import re
 import subprocess
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 try:
@@ -47,6 +55,22 @@ TOPLEVEL_ALLOWED = {"LICENSE", "uv.lock", ".gitignore", ".python-version", ".pi"
 # Etichette attese nella sezione "Stato corrente e ripartenza" di MEMORY.md.
 STATE_LABELS = ("Obiettivo", "Fatto", "In corso", "Modifiche non committate", "Prossimi passi", "Decisioni e domande aperte", "Note per la ripartenza")
 MEMORY_SECTIONS = ("Descrizione", "Stato corrente", "Decisioni", "Roadmap", "Problemi", "Log")
+
+IGNORE_REL = Path(".agents/memory-updater.ignore")
+# Un lettore a freddo legge AGENTS.md e MEMORY.md per intero: oltre queste soglie conviene condensare.
+DOC_WARN_KIB = 60
+STATE_WARN_LINES = 100
+# Segreti: i primi sono certi (ERR), l'ultimo e' un'euristica (WARN). Il valore trovato non viene mai stampato.
+SECRET_PATTERNS = (
+    ("ERR", "chiave privata", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("ERR", "token GitHub", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,}\b")),
+    ("ERR", "chiave AWS", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("ERR", "chiave 'sk-'", re.compile(r"\bsk-[A-Za-z0-9_\-]{20,}\b")),
+    ("ERR", "token Slack", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b")),
+    ("WARN", "assegnazione di un segreto", re.compile(r"(?i)\b(?:api[_-]?key|secret|token|password|passwd)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9/+_\-]{20,}")),
+)
+# Conteggi che invecchiano subito ("120 test", "73 controlli"); cercati solo nei documenti stabili, non nel log.
+FRAGILE_NUMBER = re.compile(r"\b\d{2,}\s+(?:test|tests|check|checks|controlli|mutanti|mutants|passed|passati)\b", re.IGNORECASE)
 
 TREE_LINE = re.compile(r"^(?P<prefix>(?:│   |    )*)(?:├── |└── )(?P<rest>.+)$")
 
@@ -115,6 +139,55 @@ def path_exists(root: Path, rel: Path, files: list[str]) -> bool:
         return True
     needle = f"/{rel.as_posix()}/"
     return any(needle in f"/{f}/" for f in files)
+
+
+def ignored_files(root: Path) -> list[str]:
+    """File presenti sul disco ma ignorati da git (es. `tmp/`, `.env`): sono percorsi validi per i documenti."""
+    res = run_git(root, "ls-files", "--others", "--ignored", "--exclude-standard")
+    if res is not None and res.returncode == 0:
+        return [line for line in res.stdout.splitlines() if line]
+    return []
+
+
+def load_allowed_missing(root: Path) -> list[str]:
+    """Pattern (fnmatch) dei percorsi che non esistono nel repository ma sono legittimi (file creati a runtime)."""
+    text = read_text(root / IGNORE_REL) or ""
+    return [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+def is_allowed_missing(token: str, patterns: list[str]) -> bool:
+    bare = token.rstrip("/")
+    return any(fnmatch.fnmatch(t, p) or fnmatch.fnmatch(t, p.rstrip("/")) for p in patterns for t in (token, bare))
+
+
+def is_name_list(root: Path, token: str) -> bool:
+    """`start/poll/stop`, `n/a`: senza estensione, senza barra finale e con il primo componente inesistente non e' un percorso."""
+    if token.endswith("/") or token.endswith(PATH_EXTENSIONS):
+        return False
+    return not (root / token.split("/")[0]).exists()
+
+
+def changed_since(root: Path, since: date, files: list[str]) -> list[Path]:
+    """File del progetto (esclusi i documenti di memoria) modificati dopo `since`.
+
+    Con git: i file dei commit successivi alla data (affidabile anche dopo un clone fresco) piu' quelli non
+    committati con mtime successivo. Senza git: solo l'mtime (euristica).
+    """
+    names: set[str] = set()
+    res = run_git(root, "log", f"--since={(since + timedelta(days=1)).isoformat()}", "--name-only", "--pretty=format:")
+    if res is not None and res.returncode == 0:
+        names.update(line for line in res.stdout.splitlines() if line)
+        status = run_git(root, "status", "--short")
+        for line in (status.stdout.splitlines() if status is not None and status.returncode == 0 else []):
+            path = root / line[3:].split(" -> ")[-1].strip().strip('"')
+            if path.is_file() and datetime.fromtimestamp(path.stat().st_mtime).date() > since:
+                names.add(path.relative_to(root).as_posix())
+        paths = [root / n for n in names if n not in DOC_FILES and "__pycache__" not in n]
+    else:
+        paths = [root / f for f in files if f not in DOC_FILES and "__pycache__" not in f]
+        paths = [p for p in paths if p.is_file() and datetime.fromtimestamp(p.stat().st_mtime).date() > since]
+    existing = [p for p in paths if p.is_file()]
+    return sorted(existing, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
 def fenced_ranges(lines: list[str]) -> list[tuple[int, int]]:
@@ -262,7 +335,7 @@ def path_candidates(line: str, in_fence: bool) -> list[str]:
     return result
 
 
-def check_paths(root: Path, label: str, text: str, files: list[str], rep: Report) -> None:
+def check_paths(root: Path, label: str, text: str, files: list[str], allowed: list[str], rep: Report) -> None:
     lines = text.splitlines()
     ranges = fenced_ranges(lines)
     tree_ranges = [r for r in ranges if any(("├──" in ln or "└──" in ln) for ln in lines[r[0] : r[1] + 1])]
@@ -276,8 +349,10 @@ def check_paths(root: Path, label: str, text: str, files: list[str], rep: Report
         tokens = [tok for sent in sentences if not NEGATION.search(sent) for tok in path_candidates(sent, in_fence)]
         for token in dict.fromkeys(tokens):
             rel = Path(token.rstrip("/"))
+            if is_name_list(root, token):
+                continue
             checked += 1
-            if path_exists(root, rel, files) or is_ignored(root, rel):
+            if path_exists(root, rel, files) or is_allowed_missing(token, allowed) or is_ignored(root, rel):
                 continue
             errors += 1
             rep.add(rep.missing_level, f"{label}:{i + 1}: percorso '{token}' non esiste")
@@ -285,7 +360,7 @@ def check_paths(root: Path, label: str, text: str, files: list[str], rep: Report
         rep.add("OK", f"{label}: {checked} percorsi citati, tutti esistenti")
 
 
-def check_tree(root: Path, agents_text: str | None, rep: Report) -> None:
+def check_tree(root: Path, agents_text: str | None, allowed: list[str], rep: Report) -> None:
     if agents_text is None:
         return
     section = find_section(split_sections(agents_text), "Struttura")
@@ -310,7 +385,7 @@ def check_tree(root: Path, agents_text: str | None, rep: Report) -> None:
 
     missing = 0
     for rel in entries:
-        if not (root / rel).exists() and not is_ignored(root, rel):
+        if not (root / rel).exists() and not is_ignored(root, rel) and not is_allowed_missing(rel.as_posix(), allowed):
             missing += 1
             rep.add(rep.missing_level, f"albero di AGENTS.md: '{rel}' non esiste")
     if entries and not missing:
@@ -326,13 +401,6 @@ def check_tree(root: Path, agents_text: str | None, rep: Report) -> None:
         rep.add("WARN", f"'{name}' esiste al primo livello ma non compare nell'albero di AGENTS.md")
 
 
-def sources_modified_after(root: Path, since: date, files: list[str]) -> list[Path]:
-    """File del progetto (esclusi i documenti di memoria) modificati dopo la data indicata (euristica su mtime)."""
-    paths = [root / f for f in files if f not in DOC_FILES and "__pycache__" not in f]
-    newer = [p for p in paths if p.is_file() and datetime.fromtimestamp(p.stat().st_mtime).date() > since]
-    return sorted(newer, key=lambda p: p.stat().st_mtime, reverse=True)
-
-
 def check_memory(root: Path, memory_text: str | None, files: list[str], rep: Report) -> None:
     if memory_text is None:
         return
@@ -346,11 +414,15 @@ def check_memory(root: Path, memory_text: str | None, files: list[str], rep: Rep
         rep.add("WARN", "MEMORY.md: la roadmap usa emoji (🔲/✅) invece delle checkbox '- [ ]' / '- [x]'")
 
     log = find_section(sections, "Log")
+    log_dates: list[date] = []
     if log:
         today = date.today()
         for found in re.findall(r"^###\s+(\d{4}-\d{2}-\d{2})", log[1], re.MULTILINE):
             if date.fromisoformat(found) > today:
                 rep.add("WARN", f"MEMORY.md: voce di log con data futura {found} (usa la data reale)")
+            log_dates.append(date.fromisoformat(found))
+        if log_dates != sorted(log_dates) and log_dates != sorted(log_dates, reverse=True):
+            rep.add("WARN", "MEMORY.md: le voci del log non sono in ordine cronologico (tutte dalla piu' recente o tutte dalla piu' vecchia)")
 
     state = find_section(sections, "Stato corrente")
     if state is None:
@@ -363,12 +435,57 @@ def check_memory(root: Path, memory_text: str | None, files: list[str], rep: Rep
         rep.add("ERR", f"MEMORY.md '{state[0]}': manca '**Aggiornato il:** YYYY-MM-DD'")
         return
     checkpoint = date.fromisoformat(match.group(1))
-    newer = sources_modified_after(root, checkpoint, files)
+    if checkpoint > date.today():
+        rep.add("ERR", f"MEMORY.md '{state[0]}': 'Aggiornato il' {checkpoint} e' nel futuro (usa la data reale: `date +%F`)")
+    if log_dates and max(log_dates) > checkpoint:
+        rep.add("WARN", f"MEMORY.md: il log ha una voce del {max(log_dates)}, piu' recente dello stato corrente ({checkpoint})")
+    lines = len(state[1].strip().splitlines())
+    if lines > STATE_WARN_LINES:
+        rep.add("WARN", f"MEMORY.md '{state[0]}': {lines} righe (soglia {STATE_WARN_LINES}): la sezione si sovrascrive a ogni checkpoint, "
+                        "la cronologia va nel log e le scelte nelle decisioni")
+    newer = changed_since(root, checkpoint, files)
     if newer:
         names = ", ".join(str(p.relative_to(root)) for p in newer[:3])
         rep.add("WARN", f"file modificati dopo il checkpoint del {checkpoint} (es. {names}): stato corrente da aggiornare?")
     else:
         rep.add("OK", f"stato corrente aggiornato al {checkpoint}, nessun file modificato dopo il checkpoint")
+
+
+def check_secrets(root: Path, rep: Report) -> None:
+    """Cerca segreti nei documenti (mai stampa il valore, solo file, riga e tipo)."""
+    targets = [root / name for name in DOC_FILES] + sorted((root / SKILLS_REL).glob("*/SKILL.md"))
+    found = 0
+    for path in targets:
+        text = read_text(path)
+        if text is None:
+            continue
+        for number, line in enumerate(text.splitlines(), 1):
+            for level, kind, pattern in SECRET_PATTERNS:
+                if pattern.search(line):
+                    found += 1
+                    rep.add(level, f"{path.relative_to(root)}:{number}: possibile segreto ({kind}); il valore non viene mostrato")
+                    break
+    if not found:
+        rep.add("OK", "nessun segreto riconoscibile nei documenti")
+
+
+def check_size(agents_text: str | None, memory_text: str | None, readme_text: str | None, rep: Report) -> None:
+    """Dimensione dei documenti letti a freddo e numeri fragili nei documenti stabili."""
+    sizes = {n: len(t.encode("utf-8")) / 1024 for n, t in (("AGENTS.md", agents_text), ("MEMORY.md", memory_text)) if t is not None}
+    for name, kib in sizes.items():
+        if kib > DOC_WARN_KIB:
+            rep.add("WARN", f"{name}: {kib:.0f} KiB (soglia {DOC_WARN_KIB}): chi riparte a freddo lo legge per intero, conviene condensare "
+                            "(voci superate, cronologia gia' nel log, dettagli che stanno meglio nel codice)")
+    if sizes and all(k <= DOC_WARN_KIB for k in sizes.values()):
+        rep.add("OK", f"dimensione dei documenti letti a freddo: {', '.join(f'{n} {k:.0f} KiB' for n, k in sizes.items())}")
+
+    hits: list[str] = []
+    for name, text in (("AGENTS.md", agents_text), ("README.md", readme_text)):
+        for number, line in enumerate((text or "").splitlines(), 1):
+            for match in FRAGILE_NUMBER.finditer(line):
+                hits.append(f"{name}:{number} '{match.group(0)}'")
+    if hits:
+        rep.add("WARN", f"{len(hits)} numeri fragili (conteggi che invecchiano): " + "; ".join(hits[:3]) + ("; ..." if len(hits) > 3 else ""))
 
 
 def report_git_state(root: Path, rep: Report) -> None:
@@ -391,9 +508,15 @@ def report_git_state(root: Path, rep: Report) -> None:
 # --------------------------------------------------------------------------- main
 
 
+def default_root() -> Path:
+    """La root che contiene `.agents/skills/memory-updater/`, cosi' lo script funziona da qualunque cartella."""
+    candidate = Path(__file__).resolve().parents[4]
+    return candidate if (candidate / "AGENTS.md").is_file() else Path.cwd()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verifica coerenza di AGENTS.md / MEMORY.md / README.md con lo stato del progetto.")
-    parser.add_argument("--root", type=Path, default=Path.cwd(), help="root del progetto (default: directory corrente)")
+    parser.add_argument("--root", type=Path, default=default_root(), help="root del progetto (default: quella che contiene la skill, altrimenti la directory corrente)")
     parser.add_argument("--strict", action="store_true", help="exit code 1 anche in presenza di WARN")
     args = parser.parse_args()
     root = args.root.resolve()
@@ -406,17 +529,21 @@ def main() -> int:
         rep.add("WARN", "la root non e' un repository git: controlli sui file ignorati e sullo stato git limitati")
 
     files = project_files(root)
+    known = files + ignored_files(root)
+    allowed = load_allowed_missing(root)
     check_fences(root, rep)
     check_skills(root, agents_text, rep)
     check_dependencies(root, agents_text, rep)
     if agents_text is not None:
-        check_paths(root, "AGENTS.md", agents_text, files, rep)
+        check_paths(root, "AGENTS.md", agents_text, known, allowed, rep)
     if memory_text is not None:
         state = find_section(split_sections(memory_text), "Stato corrente")
         if state is not None:
-            check_paths(root, "MEMORY.md[stato corrente]", state[1], files, rep)
-    check_tree(root, agents_text, rep)
+            check_paths(root, "MEMORY.md[stato corrente]", state[1], known, allowed, rep)
+    check_tree(root, agents_text, allowed, rep)
     check_memory(root, memory_text, files, rep)
+    check_secrets(root, rep)
+    check_size(agents_text, memory_text, read_text(root / "README.md"), rep)
     report_git_state(root, rep)
 
     c = rep.counts

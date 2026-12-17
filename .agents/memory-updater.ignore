@@ -1,0 +1,4 @@
+# Percorsi citati nei documenti che esistono solo a runtime (creati da spotic): pattern fnmatch, uno per riga.
+web_auth.json
+library.json
+webcache/
