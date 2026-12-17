@@ -559,9 +559,10 @@ from the start. In memory at most 32 lists are kept besides the files.
 - `E` (Cach(E)) downloads the list of the right panel again whatever the age of the copy. The old copy stays on disk
   until the new list is complete, so a reload that fails or is interrupted loses nothing. For the albums of an artist,
   which take minutes, the old list stays on screen (`Reloading... N` in the last row) and the new one, both series,
-  replaces it when it is whole; if it cannot be finished a message says why and the old list stays. For the other lists
-  the panel says `Loading...` as for a first visit. `E` does nothing while that list is still loading, for a playlist
-  whose items cannot be listed, and at level 1 (use `Y` there).
+  replaces it when it is whole (the cursor goes back to the top; an album you opened meanwhile stays open); if it cannot
+  be finished a message says why and the old list stays. Opening the artist again meanwhile does not restart it. For
+  the other lists the panel says `Loading...` as for a first visit. `E` does nothing while that list is still loading,
+  for a playlist whose items cannot be listed, and at level 1 (use `Y` there).
 - A saved file is only a copy: it is read as untrusted input (at most 8 MiB and 2000 items, ids validated as Base62, texts
   sanitized, URIs rebuilt) and a damaged or edited file is ignored and downloaded again; no error is shown. Delete the
   folder, or one file, to forget them. At most 300 files are kept (the oldest go first).

@@ -200,6 +200,11 @@ prima di lanciare la skill `release-packager`.
   riga e il file non si tocca; la nuova (le due serie insieme, con un solo ordinamento) la sostituisce quando e' intera. Se non
   si riesce a finirla (errore, coda piena, 3 cambi del `total`) un avviso dice perche' (`The list was not reloaded: ...`) e
   resta la vecchia. Le altre liste restano come prima (`Loading...`, il vecchio file resta finche' la nuova non e' intera).
+- Revisione del 2026-12-17: quando la nuova lista di album sostituisce la vecchia il cursore della tabella torna in cima e
+  l'album aperto nel frattempo si ritrova per id (prima restava l'indice della vecchia lista, che poteva indicare un altro
+  album); riaprire lo stesso artista durante il ricaricamento di una copia scaduta non riparte piu' da zero (una lista con
+  una richiesta in corso non viene mai sostituita); gli album "appare in" tagliati dal tetto di 2000 rendono la lista non
+  `complete`.
 - Superata la scelta C del 2026-12-06: gli album non si salvano piu' solo a serie complete, quindi chiudere durante la seconda
   serie non perde piu' la discografia gia' scaricata.
 

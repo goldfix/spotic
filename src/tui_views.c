@@ -121,6 +121,9 @@ bool tui_cache_fresh(const tui_dataset_t *ds, uint64_t now_ms)
     if (ds->state == TUI_DS_LOADING) {
         return true;
     }
+    if (ds->inflight_id != 0U) {
+        return true; /* still downloading (more pages, a reload of a stale copy): never replaced half way */
+    }
     if (ds->state == TUI_DS_ERROR) {
         return false;
     }
@@ -580,7 +583,7 @@ static void tui_disk_fill(tui_dataset_t *ds, web_cache_list_t *list, int64_t now
     ds->capacity = list->count;
     list->items = NULL;
     list->count = 0U;
-    ds->has_next = list->has_next && ds->kind != TUI_WEB_ARTIST_ALBUMS; /* the albums are only saved whole */
+    ds->has_next = list->has_next && ds->kind != TUI_WEB_ARTIST_ALBUMS; /* the albums go on through tui_albums_resume() */
     ds->next_offset = list->next_offset;
     ds->total = list->total;
     ds->has_total = true; /* the codec refuses a file without it */
@@ -1070,6 +1073,9 @@ static bool tui_albums_commit(tui_dataset_t *ds)
     }
     if (ok) {
         ds->count = base + take;
+        if (take < n) {
+            ds->truncated = true; /* the cap left out some "appears on" albums: the list is not complete */
+        }
     }
     free(keys);
     tui_albums_drop_stage(ds);
@@ -1157,6 +1163,26 @@ static void tui_albums_restart(tui_views_t *v, tui_dataset_t *ds)
     tui_set_notice(v, "The list changed on Spotify while it was loading: loading it again from the start.");
 }
 
+/**
+ * The albums of an artist were replaced by a reload: an index into the old list may name another album now. The
+ * table starts again from its top and the album open at level 3 is looked for again by its id (tui_resolve_open(),
+ * which the caller runs); an album that is gone stays open with no row of its own, like one opened from the search.
+ */
+static void tui_albums_replaced(tui_views_t *v, const tui_dataset_t *ds)
+{
+    tui_nav_t *nav = tui_nav_mut(v, TUI_SECTION_ARTISTS);
+
+    /* Today no other artist can be open meanwhile (one artist's albums at a time): the id is checked all the same. */
+    if (nav == NULL || nav->level < 2U || strcmp(nav->open_id[0], ds->id) != 0) {
+        return;
+    }
+    nav->cur[1][TUI_FOCUS_RIGHT] = (tui_cursor_t){0U, 0U};
+    if (nav->level == 3U) {
+        nav->open_idx[1] = TUI_IDX_NONE;
+        nav->cur[2][TUI_FOCUS_LEFT] = (tui_cursor_t){0U, 0U};
+    }
+}
+
 /** The current series is complete: its albums join the list, and the "appears on" series starts after the own one. */
 static void tui_albums_series_done(tui_views_t *v, tui_dataset_t *ds)
 {
@@ -1203,6 +1229,7 @@ static void tui_albums_series_done(tui_views_t *v, tui_dataset_t *ds)
         ds->reloading = false;
         ds->stale = false;
         ds->aged_ms = 0U;
+        tui_albums_replaced(v, ds);
     }
     ds->series = SPOTIFY_ALBUM_GROUPS_ALL;
     ds->state = TUI_DS_READY;

@@ -13976,7 +13976,8 @@ static void test_w55_albums(void)
     s53_album(&appears[0], 3U, "Guest A", "album", "2019-01-01");
     s53_album(&appears[1], 4U, "Guest B", "album", "2018-01-01");
 
-    /* Nothing is written while the list is half there: the own series first, the "appears on" series last. */
+    /* These pages do not carry Spotify's total, so nothing is written while the list is half there (a half list could
+     * not be checked when it is resumed: test_x56_albums_saved_and_resumed); the own series first, then "appears on". */
     w55_open_artist(&app, dir, artist, sizeof(artist));
     CHECK(v43_find(&app.views, TUI_WEB_ARTIST_ALBUMS, artist) >= 0);
     CHECK(s53_answer(&app, artist, own, 3U, false, NULL));
@@ -14015,7 +14016,7 @@ static void test_w55_albums(void)
           ds->series == SPOTIFY_ALBUM_GROUPS_OWN && app.views.outbox_count == 1U && app.views.outbox[0].offset == 5U);
     tui_app_free(&app);
 
-    /* When the second series cannot even be asked for, the own albums are shown with a notice, and nothing is saved. */
+    /* When the second series cannot even be asked for, the own albums are shown with a notice (no total: nothing saved). */
     (void)platform_remove_dir_recursive(dir);
     w55_open_artist(&app, dir, artist, sizeof(artist));
     CHECK(w55_answer_outbox_full(&app, artist, own, 3U));
@@ -14025,7 +14026,7 @@ static void test_w55_albums(void)
     CHECK(!platform_file_exists(dir));
     tui_app_free(&app);
 
-    /* An "appears on" series that fails leaves the list on screen but not on disk: it is incomplete. */
+    /* An "appears on" series that fails leaves the list on screen; without a total it is not on disk either. */
     (void)platform_remove_dir_recursive(dir);
     w55_open_artist(&app, dir, artist, sizeof(artist));
     CHECK(s53_answer(&app, artist, own, 3U, false, NULL));
@@ -14973,11 +14974,90 @@ static void test_x56_albums_reload_of_a_stale_copy(void)
     v43_ch(&app, 'e'); /* the copy stays on screen while Spotify is asked again */
     ds = s53_ds(&app, artist);
     CHECK(ds != NULL && ds->reloading && ds->stale && ds->count == 4U);
+    /* Esc and Enter on the same artist meanwhile: the reload goes on, nothing else is asked. */
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(v43_enter_none(&app));
+    ds = s53_ds(&app, artist);
+    CHECK(ds != NULL && ds->reloading && ds->stale && ds->count == 4U && app.views.outbox_count == 1U);
     CHECK(v43_feed(&app, k, artist, 0U, 2U, false));
     CHECK(v43_feed(&app, k, artist, 0U, 1U, false));
     ds = s53_ds(&app, artist);
     CHECK(ds != NULL && !ds->reloading && !ds->stale && ds->aged_ms == 0U && ds->count == 3U && tui_cache_fresh(ds, app.now_ms));
     tui_app_free(&app);
+}
+
+/* A reload replaces the albums: the indices into the old list are found again by id (or dropped when the album is gone). */
+static void test_x56_albums_reload_replaces_the_indices(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    char artist[SPOTIFY_ID_CAP];
+    char album[SPOTIFY_ID_CAP];
+    tui_app_t app;
+    web_cache_list_t l;
+    const tui_dataset_t *ds;
+    const tui_nav_t *nav;
+    const tui_web_kind_t k = TUI_WEB_ARTIST_ALBUMS;
+    unsigned i;
+
+    w55_dirs("x56_reload_idx", base, sizeof(base), dir, sizeof(dir));
+    v43_id(TUI_WEB_ARTISTS, 0U, artist, sizeof(artist));
+    w55_save(dir, k, artist, platform_unix_time_s() - 3600, false, 0U, 5U); /* Album 0 .. Album 4 */
+
+    /* E, then Album 2 is opened while the new list loads; the new one has no Album 0, so Album 2 moves up a row. */
+    w55_open_artist(&app, dir, artist, sizeof(artist));
+    v43_ch(&app, 'e');
+    for (i = 0U; i < 3U; ++i) {
+        v43_tap(&app, TUI_KEY_DOWN);
+    }
+    CHECK(v43_enter_none(&app));
+    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+    v43_id(k, 2U, album, sizeof(album));
+    CHECK(nav->level == 3U && nav->open_idx[1] == 2U && strcmp(nav->open_id[1], album) == 0);
+    CHECK(v43_feed(&app, k, artist, 1U, 4U, false));
+    CHECK(v43_feed(&app, k, artist, 200U, 1U, false));
+    ds = s53_ds(&app, artist);
+    CHECK(ds != NULL && !ds->reloading && ds->count == 5U);
+    CHECK(nav->open_idx[1] == 1U && ds != NULL && strcmp(s53_list(ds)[1].id, album) == 0);
+    CHECK(nav->cur[2][TUI_FOCUS_LEFT].selected == 1U && nav->cur[1][TUI_FOCUS_RIGHT].selected == 2U);
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(nav->level == 2U && nav->cur[1][TUI_FOCUS_RIGHT].selected == 2U);
+
+    /* At level 2 the table starts again from the top. */
+    v43_ch(&app, 'e');
+    for (i = 0U; i < 4U; ++i) {
+        v43_tap(&app, TUI_KEY_DOWN);
+    }
+    CHECK(nav->cur[1][TUI_FOCUS_RIGHT].selected == 4U);
+    CHECK(v43_feed(&app, k, artist, 1U, 4U, false));
+    CHECK(v43_feed(&app, k, artist, 200U, 1U, false));
+    CHECK(nav->level == 2U && nav->cur[1][TUI_FOCUS_RIGHT].selected == 0U);
+
+    /* The album open at level 3 is not in the new list: it stays open with no row of its own, and Esc still works. */
+    v43_ch(&app, 'e');
+    v43_tap(&app, TUI_KEY_DOWN);
+    v43_tap(&app, TUI_KEY_DOWN);
+    CHECK(v43_enter_none(&app)); /* Album 2 */
+    CHECK(nav->level == 3U && nav->open_idx[1] == 1U && nav->cur[2][TUI_FOCUS_LEFT].selected == 1U);
+    CHECK(v43_feed(&app, k, artist, 3U, 3U, false));
+    CHECK(v43_feed(&app, k, artist, 200U, 1U, false));
+    CHECK(nav->level == 3U && nav->open_idx[1] == TUI_IDX_NONE && nav->cur[2][TUI_FOCUS_LEFT].selected == 0U);
+    v43_tap(&app, TUI_KEY_ESC);
+    CHECK(nav->level == 2U && nav->cur[1][TUI_FOCUS_RIGHT].selected == 0U);
+    tui_app_free(&app);
+
+    /* The "appears on" albums that do not fit the 2000 cap are left out: the list is final but not complete. */
+    (void)platform_remove_dir_recursive(base);
+    w55_dirs("x56_reload_idx", base, sizeof(base), dir, sizeof(dir));
+    w55_open_artist(&app, dir, artist, sizeof(artist));
+    CHECK(v43_feed(&app, k, artist, 0U, TUI_LIST_MAX_ITEMS - 5U, false));
+    CHECK(v43_feed(&app, k, artist, 2500U, 10U, false));
+    ds = s53_ds(&app, artist);
+    CHECK(ds != NULL && ds->count == TUI_LIST_MAX_ITEMS && ds->truncated && ds->series == SPOTIFY_ALBUM_GROUPS_ALL);
+    CHECK(w55_load(dir, k, artist, &l) && l.count == TUI_LIST_MAX_ITEMS && !l.complete && !l.has_next);
+    web_cache_list_free(&l);
+    tui_app_free(&app);
+    (void)platform_remove_dir_recursive(base);
 }
 
 static void run_iteration_5_6_tests(void)
@@ -14990,6 +15070,7 @@ static void run_iteration_5_6_tests(void)
     test_x56_albums_total_changed();
     test_x56_albums_reload();
     test_x56_albums_reload_of_a_stale_copy();
+    test_x56_albums_reload_replaces_the_indices();
 }
 
 /* A page asked for while the cursor sits on the last row takes a row of the viewport for "Loading...": the cursor must

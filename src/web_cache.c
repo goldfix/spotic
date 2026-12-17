@@ -524,8 +524,6 @@ static bool wc_partial_ok(tui_web_kind_t kind, web_cache_list_t *l, const unsign
             shown = appears;
             total = l->appears_total;
         }
-    } else {
-        l->series = WEB_CACHE_SERIES_NONE;
     }
     if (l->series == WEB_CACHE_SERIES_APPEARS_ON && total == 0U) {
         ok = (l->next_offset == 0U); /* that series was not asked yet */

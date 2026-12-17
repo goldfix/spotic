@@ -14,7 +14,8 @@
  * `has_next` and `next_offset` say where, `complete` says whether every item of `total` is there (a list cut short by a
  * cap is final but not complete), and the albums of an artist, which come in two series, add `series` and
  * `appears_total`. `total` is what Spotify reported with the first page: the views compare every later page with it,
- * and a file without `total` and `complete` (an older file) is refused and downloaded again. *
+ * and a file without `total` and `complete` (an older file) is refused and downloaded again.
+ *
  * A file is a copy of what the Web API returned, nothing more: it is *untrusted* (the user may edit or damage it) and
  * it is *disposable*. A file that cannot be read or does not pass the checks of web_cache_from_json() is ignored
  * and the list is downloaded again; nothing here is ever fatal (unlike library.json, which is the user's own).
