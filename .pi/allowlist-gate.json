@@ -38,7 +38,8 @@
     "shell:date *",
     "shell:s=open *",
     "shell:print *",
-    "shell:uv run *"
+    "shell:uv run *",
+    "shell:python -B -m pytest tests *"
   ],
   "deny": []
 }

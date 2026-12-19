@@ -495,7 +495,7 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 | `X` | Remove the entry under the cursor from the local library, after a Yes/No question (level 1, or level 2 with the left panel focused) |
 | `E` | Cach(E): download again the list of the right panel, ignoring the saved copy (see [Saved lists](#saved-lists-and-e)); nothing to reload at level 1, where the lists are the local library; in the search box it is a letter, and with search results on screen it does nothing |
 | `Y` | Sync the local library from Spotify (see [Local library](#local-library-and-sync)); from the search results it closes the search first; in the search box it is a letter |
-| `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel). `A` in Artists (level 1) or `R` in Radio again switches the artists between A-Z order (the title reads `Artists (A-Z)`) and the order Spotify sends; the choice is shared by the two sections |
+| `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel). `A` in Artists (level 1) or `R` in Radio again switches the artists between A-Z order (the default; the title reads `Artists (A-Z)`) and the order of the local library; the choice is shared by the two sections |
 | `F` or `/` | Open the search box (see below); from the results, go back to the box with the same text |
 | `Tab` | Move the focus between the two panels |
 | `Up` `Down` | Move the cursor of the focused panel by one row (nothing is played or fetched, except the next page near the end of what is loaded) |
@@ -511,7 +511,7 @@ What the panels show (every text is English):
 
 | Section | Levels |
 | :--- | :--- |
-| Artists | artists (name, genres or `n/a`; the list is the local library, up to 2000, and can be sorted A-Z with `A`; names are compared without regard to the case of ASCII letters, accented letters come after `z`) > albums of the artist (`Play all`; title, type `Album`/`Single`/`Compil.`, number of tracks and year, where a narrow terminal drops Tracks first and then Type; **all** the albums are loaded before they are shown and grouped as Albums, Singles, Compilations and, last, the albums the artist only appears on (at most 100), newest first inside each group, with a line between the groups) > tracks of the album (`Play all`, title, duration); at level 3 the left panel lists the albums, and choosing another one there loads its tracks |
+| Artists | artists (name, genres or `n/a`; the list is the local library, up to 2000, and is A-Z by default, `A` brings back the order of the library; names are compared without regard to the case of ASCII letters, accented letters come after `z`) > albums of the artist (`Play all`; title, type `Album`/`Single`/`Compil.`, number of tracks and year, where a narrow terminal drops Tracks first and then Type; **all** the albums are loaded before they are shown and grouped as Albums, Singles, Compilations and, last, the albums the artist only appears on (at most 100), newest first inside each group, with a line between the groups) > tracks of the album (`Play all`, title, duration); at level 3 the left panel lists the albums, and choosing another one there loads its tracks |
 | Playlists | playlists (in alphabetical order since the program started; owner, `[play only]` when Spotify hides the items) > items (`Play all`, title, artist, duration; a local file is shown as `(local)` and cannot be played) |
 | Podcasts | shows (in alphabetical order since the program started; title and description over two or three lines) > episodes (title with `[played]`, release date, duration; there is no `Play all`: a show is not playable) |
 | Radio | the same artists as Artists; `Enter` starts that artist's radio (`spotify:station:artist:<id>`), stays on the list and marks the artist being listened to in both panels |
@@ -587,7 +587,7 @@ most 2000 entries; what does not fit is counted in the message.
 Playlists and Podcasts are shown in alphabetical order (the case of ASCII letters is ignored, accented letters come after `z`,
 equal names keep the order of the file). The order is applied once, when the program starts: an entry added with `D` appears at
 the end of its list and one removed with `X` just disappears, and the list is put in order again at the next start (the
-file is written in that order the first time something is saved). Artists keep the order of the file (or A-Z with `A`).
+file is written in that order the first time something is saved). Artists are A-Z too (`A` shows them in the order of the file).
 
 You may edit `library.json` by hand (a JSON document with `version`, `artists`, `playlists` and `podcasts`, each entry
 having an `id` and a `name`; the rest is optional). Entries are listed in file order. An `id` must appear only once in a list (the same

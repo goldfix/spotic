@@ -24,10 +24,10 @@
  * ASCII on purpose: arrows would not survive an ASCII-only terminal. */
 static const char *const k_help_lines[] = {
     "Sections",
-    "  A         Artists (again: A-Z / Spotify order)",
+    "  A         Artists (again: library order / A-Z)",
     "  P         Playlists",
     "  C         Podcasts",
-    "  R         Radio (again: A-Z / Spotify order)",
+    "  R         Radio (again: library order / A-Z)",
     "  F or /    Search the catalog (see below)",
     "",
     "Navigation",

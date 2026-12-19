@@ -208,6 +208,11 @@ prima di lanciare la skill `release-packager`.
 - Superata la scelta C del 2026-12-06: gli album non si salvano piu' solo a serie complete, quindi chiudere durante la seconda
   serie non perde piu' la discografia gia' scaricata.
 
+### Modificato (2026-12-17: artisti in ordine alfabetico)
+
+- Gli artisti (Artists e Radio) partono in ordine alfabetico (`Artists (A-Z)`); `A` (gia' in Artists) o `R` (gia' in Radio) torna
+  all'ordine della libreria e di nuovo A-Z. Il file `library.json` non cambia ordine. Il Help dice `(again: library order / A-Z)`.
+
 ### Aggiunto (Iterazione 5.5: le liste scaricate restano su disco)
 - Le quattro liste di dettaglio (album di un artista, tracce di un album, elementi di una playlist, episodi di un
   podcast) sono salvate in `<spotic-dir>/webcache/`, un file JSON per lista (`albums_<id>.json`, `tracks_<id>.json`,

@@ -41,7 +41,14 @@ MUTANTS = [
         "        if (app->section == TUI_SECTION_RADIO && !tui_search_active(&app->search)) {\n            (void)tui_views_toggle_artist_order(&app->views, TUI_SECTION_ARTISTS);",
         None,
     ),
-    (A, '    "  R         Radio (again: A-Z / Spotify order)",', '    "  R         Radio",', None),
+    (A, '    "  R         Radio (again: library order / A-Z)",', '    "  R         Radio",', None),
+    (V, "    v->artists_sorted = true; /* A-Z from the start;", "    v->artists_sorted = false; /* A-Z from the start;", None),  # the default
+    (
+        V,
+        "    if (v->artists_sorted) {\n        tui_artists_reorder(v); /* new artists take their place",
+        "    if (false) {\n        tui_artists_reorder(v); /* new artists take their place",
+        None,
+    ),
 ]
 
 from mutlib import run_mutants  # noqa: E402

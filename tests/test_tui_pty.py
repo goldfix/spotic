@@ -233,6 +233,13 @@ async def exit_code(session: PtySession, seconds: float = 8.0) -> int | None:
     return await asyncio.to_thread(session.wait_exit, seconds)
 
 
+async def library_order(session: PtySession) -> None:
+    """The artists start A-Z; A (already in Artists) brings back the order of the library, which these tests were written for."""
+    assert await until(session, "Artists (A-Z)")
+    session.send(b"a")
+    assert await until(session, lambda t: "(A-Z)" not in t and "Artists" in t)
+
+
 def row(session: PtySession, y: int) -> str:
     return session.snapshot().split("\n")[y]
 
@@ -647,6 +654,7 @@ async def test_artists_drill_down_paginates_and_plays(sdir: Path, soloist: MockS
 async def test_artists_other_entries_and_left_panel_choices(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
     session = launch_explicit(sessions, sdir, soloist)
     assert await until(session, "Artist 14")
+    await library_order(session)
 
     # Tab moves the focus; Enter on the right panel works like Enter on the left one.
     session.send(KEY_TAB)
@@ -677,6 +685,7 @@ async def test_a_second_artist_waits_while_the_first_one_downloads(sdir: Path, s
         api.delay_s = 1.5
         session = launch_explicit(sessions, sdir, soloist, env=web_env(api))
         assert await until(session, "Artist 14")
+        await library_order(session)
         session.send(KEY_TAB)
         session.send(KEY_DOWN)
         session.send(KEY_DOWN)
@@ -700,22 +709,21 @@ def artist_rows_in_order(text: str, first: str, second: str) -> bool:
     return 0 <= rows[first] < rows[second]
 
 
-async def test_a_and_r_again_switch_between_a_z_and_spotify_order(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
+async def test_a_and_r_again_switch_between_a_z_and_the_library_order(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
     session = launch_explicit(sessions, sdir, soloist)
     assert await until(session, "Artist 14")
-    assert artist_rows_in_order(session.snapshot(), "Artist 2", "Artist 10")  # Spotify's order first
-
-    session.send(b"a")  # already in Artists: change the order
-    assert await until(session, "Artists (A-Z)")
-    assert await until(session, lambda t: artist_rows_in_order(t, "Artist 10", "Artist 2"))
-    session.send(b"r")  # from another section: only selects, the order is the same list
-    assert await until(session, lambda t: "Radio Artists" in t and "Artists (A-Z)" in t)
+    assert "Artists (A-Z)" in session.snapshot()  # A-Z is the default
     assert artist_rows_in_order(session.snapshot(), "Artist 10", "Artist 2")
-    session.send(b"R")  # already in Radio: back to Spotify's order
+
+    session.send(b"a")  # already in Artists: back to the order of the library
     assert await until(session, lambda t: "(A-Z)" not in t and artist_rows_in_order(t, "Artist 2", "Artist 10"))
+    session.send(b"r")  # from another section: only selects, the order is the same list
+    assert await until(session, lambda t: "Radio Artists" in t and "(A-Z)" not in t)
+    assert artist_rows_in_order(session.snapshot(), "Artist 2", "Artist 10")
+    session.send(b"R")  # already in Radio: A-Z again
+    assert await until(session, lambda t: "Artists (A-Z)" in t and artist_rows_in_order(t, "Artist 10", "Artist 2"))
     session.send(b"a")  # a different section's key: selects Artists, does not change the order
-    assert await until(session, lambda t: "(F)ind / Search:" in t and "Artists" in t)
-    assert "(A-Z)" not in session.snapshot()
+    assert await until(session, lambda t: "(F)ind / Search:" in t and "Artists (A-Z)" in t)
     assert webapi.requests_to("/v1/me/following") == []  # sorting is local and the list is the library
     assert await exit_code(session, 0.2) is None
 
@@ -723,6 +731,7 @@ async def test_a_and_r_again_switch_between_a_z_and_spotify_order(sdir: Path, so
 async def test_radio_starts_the_station_and_marks_the_artist(sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi) -> None:
     session = launch_explicit(sessions, sdir, soloist)
     assert await until(session, "Artist 14")
+    await library_order(session)
 
     session.send(b"r")
     assert await until(session, "Radio Artists")
@@ -1279,6 +1288,7 @@ async def test_sync_adds_updates_keeps_local_items_and_rotates_the_backup(sdir: 
         api.delay_s = 0.15
         session = launch_explicit(sessions, sdir, soloist, env=web_env(api))
         assert await until(session, "Artist 14")
+        await library_order(session)
 
         session.send(b"y")
         assert await until(session, "Syncing Library")
@@ -1389,8 +1399,10 @@ def row_of(session: PtySession, text: str) -> int:
     return -1
 
 
-async def test_playlists_and_podcasts_are_alphabetical_the_artists_keep_the_file_order(sdir: Path, soloist: MockSoloist, sessions: list[PtySession]) -> None:
-    """Playlists and Podcasts are sorted when the program starts (case ignored); the file and the artists are not."""
+async def test_artists_playlists_and_podcasts_are_alphabetical_and_the_file_keeps_its_order(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession]
+) -> None:
+    """Artists, Playlists and Podcasts are sorted when the program starts (case ignored); the file is not."""
     document = library_document(artists=0, playlists=0, shows=0)
     document["artists"] = [{"id": make_id("artist", 800 + i), "name": n} for i, n in enumerate(["Zed Band", "abe Band"])]
     document["playlists"] = [
@@ -1402,7 +1414,7 @@ async def test_playlists_and_podcasts_are_alphabetical_the_artists_keep_the_file
     write_library(sdir, document)
     session = launch_explicit(sessions, sdir, soloist)
     assert await until(session, "Zed Band")
-    assert row_of(session, "Zed Band") < row_of(session, "abe Band")
+    assert 0 < row_of(session, "abe Band") < row_of(session, "Zed Band")
     session.send(b"p")
     assert await until(session, "Zebra mix")
     assert 0 < row_of(session, "apple mix") < row_of(session, "Mango mix") < row_of(session, "Zebra mix")

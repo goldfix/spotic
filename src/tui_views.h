@@ -187,7 +187,7 @@ typedef struct {
 typedef struct {
     tui_cache_t cache;
     tui_nav_t nav[4];                         /**< Artists, Playlists, Podcasts, Radio. */
-    bool artists_sorted;                      /**< The artists list (Artists and Radio) is in A-Z order instead of Spotify's. */
+    bool artists_sorted;                      /**< The artists list (Artists and Radio) is in A-Z order (the default) instead of the library order. */
     char radio_id[SPOTIFY_ID_CAP];            /**< Artist whose radio was started from the Radio section. */
     char radio_name[SPOTIFY_NAME_CAP];
     unsigned cols;

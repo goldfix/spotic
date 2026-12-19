@@ -5271,6 +5271,14 @@ static bool press(tui_app_t *app, tui_input_event_t ev, tui_scmd_t *cmd)
     return tui_app_handle_key(app, &ev, cmd);
 }
 
+/** A test app whose artists are in the order of the library: what most tests were written for. The real default is A-Z
+ * (see test_artists_default_a_z); the tests of the order itself ask for it with a key. */
+static void v43_app_init(tui_app_t *app, unsigned cols, unsigned rows, bool ascii)
+{
+    tui_app_init(app, cols, rows, ascii);
+    app->views.artists_sorted = false;
+}
+
 static bool press_none(tui_app_t *app, tui_input_event_t ev)
 {
     tui_scmd_t cmd;
@@ -5331,7 +5339,7 @@ static void test_tui_key_map(void)
                                       TUI_SECTION_RADIO, TUI_SECTION_RADIO};
     size_t i;
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(app.section == TUI_SECTION_ARTISTS && app.focus == TUI_FOCUS_LEFT && app.views.nav[0].level == 1U);
     CHECK(!app.help_open && !app.should_quit && app.dirty);
 
@@ -5376,13 +5384,13 @@ static void test_tui_key_map(void)
     CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.should_quit);
     CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.should_quit);
     CHECK(press_none(&app, key_char('q')) && app.should_quit);
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(press_none(&app, key_char('Q')) && app.should_quit);
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(press_none(&app, key_of(TUI_KEY_CTRL_C)) && app.should_quit);
 
     /* Space: pause only while "playing", resume in every other state (never a stop). */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     app_set_state(&app, "playing", false, SOLOIST_REPEAT_OFF);
     CHECK(press(&app, key_of(TUI_KEY_SPACE), &cmd) && cmd.kind == TUI_SCMD_PAUSE);
     {
@@ -5465,7 +5473,7 @@ static void test_tui_help_popup(void)
     }
 
     /* Open with H or F1, close with H, F1 or Esc; the scroll restarts at the top. */
-    tui_app_init(&app, 60U, 16U, false);
+    v43_app_init(&app, 60U, 16U, false);
     CHECK(tui_app_help_max_scroll(&app) == tui_help_line_count() - 9U);
     CHECK(press_none(&app, key_char('h')) && app.help_open);
     CHECK(press_none(&app, key_of(TUI_KEY_DOWN)) && app.help_scroll == 1U);
@@ -5517,7 +5525,7 @@ static void test_tui_help_popup(void)
 
     /* Q still quits from inside Help, Ctrl+C too. */
     CHECK(press_none(&app, key_char('q')) && app.should_quit);
-    tui_app_init(&app, 60U, 16U, false);
+    v43_app_init(&app, 60U, 16U, false);
     app.help_open = true;
     CHECK(press_none(&app, key_of(TUI_KEY_CTRL_C)) && app.should_quit);
     CHECK(!press(&app, key_char('q'), &cmd));
@@ -5530,7 +5538,7 @@ static void test_tui_app_sync_and_tick(void)
     soloist_event_t ev;
 
     memset(&snap, 0, sizeof(snap));
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
 
     /* Same version: nothing copied, nothing dirty. */
     app.dirty = false;
@@ -5616,7 +5624,7 @@ static void app_with_song(tui_app_t *app, unsigned cols, unsigned rows, bool asc
 {
     soloist_event_t ev;
 
-    tui_app_init(app, cols, rows, ascii);
+    v43_app_init(app, cols, rows, ascii);
     CHECK(soloist_parse_event(STATE_JSON, strlen(STATE_JSON), &ev) == SOLOIST_EVENT_PLAYBACK_STATE);
     CHECK(soloist_playback_apply_event(&app->snap.playback, &ev, 1000U, 0U));
     app->snap.connected = true;
@@ -5710,7 +5718,7 @@ static void test_tui_layout_text_and_now_playing(void)
     app.ascii = false;
 
     /* No track: placeholders; any non-playing status shows the pause icon. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     (void)tui_format_now_playing(&app, 5000U, 100U, out, sizeof(out));
     CHECK_STR(out, "00:00 | No Song | 00:00 | \xE2\x8F\xB8 | SHF:OFF | RPT:OFF");
     app_set_state(&app, "buffering", true, SOLOIST_REPEAT_CONTEXT);
@@ -7090,7 +7098,7 @@ static void test_v43_artists_drill_down(void)
     char al0[SPOTIFY_ID_CAP];
     char al1[SPOTIFY_ID_CAP];
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
     v43_id(TUI_WEB_ARTISTS, 3U, a3, sizeof(a3));
     v43_id(TUI_WEB_ARTIST_ALBUMS, 0U, al0, sizeof(al0));
@@ -7197,7 +7205,7 @@ static void test_v43_visible_lists_survive_eviction(void)
     char al[SPOTIFY_ID_CAP];
     unsigned i;
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
     v43_id(TUI_WEB_ARTISTS, 0U, a0, sizeof(a0));
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
@@ -7249,7 +7257,7 @@ static void test_v43_cursor_and_paging(void)
     unsigned i;
 
     /* Nothing loaded, one item, many items: the cursor never leaves the list. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
     lines = tui_views_viewport_lines(&app.views, TUI_SECTION_ARTISTS, TUI_FOCUS_LEFT);
     CHECK(lines == 14U); /* 16 body rows minus the title and the blank line */
@@ -7268,7 +7276,7 @@ static void test_v43_cursor_and_paging(void)
     CHECK(nav->cur[0][TUI_FOCUS_LEFT].selected == 0U);
     tui_app_free(&app);
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 100U, false));
     for (i = 0U; i < 12U; ++i) {
@@ -7362,7 +7370,7 @@ static void test_v43_stale_expiry_and_errors(void)
     tui_app_free(&app);
 
     /* The root lists are the library: they never expire and are never requested. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 3U, false));
     app.now_ms = 10U * TEST_LIST_TTL_MS;
     v43_ch(&app, 'p');
@@ -7424,7 +7432,7 @@ static void test_v43_playlists(void)
     char id[SPOTIFY_ID_CAP];
     char title[256];
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_PLAYLISTS);
     v43_ch(&app, 'p');
     CHECK(app.section == TUI_SECTION_PLAYLISTS && v43_find(&app.views, TUI_WEB_PLAYLISTS, "") < 0); /* the library: no request */
@@ -7485,7 +7493,7 @@ static void test_v43_podcasts_and_radio(void)
     char id[SPOTIFY_ID_CAP];
     char title[256];
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_PODCASTS);
     v43_ch(&app, 'c');
     CHECK(v43_feed(&app, TUI_WEB_SHOWS, "", 0U, 4U, false));
@@ -7891,7 +7899,7 @@ static void test_v43_shows_scrolling(void)
     unsigned i;
     unsigned lines;
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_PODCASTS);
     v43_ch(&app, 'c');
     CHECK(v43_feed(&app, TUI_WEB_SHOWS, "", 0U, 12U, false));
@@ -8643,7 +8651,7 @@ static void test_v44_typing_keys(void)
     const char *letters = "apqstrhfcQSTH/";
     size_t i;
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     app.views.outbox_count = 0U; /* the request of the start list is not part of this test */
     app.section = TUI_SECTION_PLAYLISTS;
     app_set_state(&app, "playing", false, SOLOIST_REPEAT_OFF);
@@ -8709,7 +8717,7 @@ static void test_v44_results_navigation(void)
     uint64_t old_id;
     unsigned step;
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     s = &app.search;
     v44_search(&app, "daft punk");
     CHECK(s->mode == TUI_SEARCH_RESULTS && s->state == TUI_SEARCH_LOADING && s->inflight_id != 0U);
@@ -8873,7 +8881,7 @@ static void test_v44_enter_actions(void)
     spotify_track_t *track;
     spotify_album_t *album;
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     v44_search(&app, "q");
     CHECK(v44_feed_search(&app, k_v44_two, 0U, true));
     s = app.search; /* a copy: tui_search_enter() only reads (the lists are shared, nothing is freed here) */
@@ -8998,7 +9006,7 @@ static void test_v44_open_results(void)
     tui_app_free(&app);
 
     /* The cursor goes on the track once it shows up, even on a later page; the user moving first cancels it. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 6U, false));
     v44_search(&app, "song");
     CHECK(v44_feed_search(&app, counts, 0U, false));
@@ -9018,7 +9026,7 @@ static void test_v44_open_results(void)
     v43_tap(&app, TUI_KEY_ESC);
     tui_app_free(&app);
 
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 6U, false));
     v44_search(&app, "song");
     CHECK(v44_feed_search(&app, counts, 0U, false));
@@ -9034,7 +9042,7 @@ static void test_v44_open_results(void)
     tui_app_free(&app);
 
     /* A track that never turns up (the list ends without it) leaves the cursor on "Play all". */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     v44_search(&app, "song");
     CHECK(v44_feed_search(&app, counts, 0U, false));
     v43_tap(&app, TUI_KEY_DOWN);
@@ -9047,7 +9055,7 @@ static void test_v44_open_results(void)
     tui_app_free(&app);
 
     /* An artist that is not followed: level 2 with nothing highlighted on the left; Esc keeps the list where it was. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 2U, false)); /* only artists 0 and 1 are followed */
     v43_tap(&app, TUI_KEY_DOWN);
     counts[TUI_SR_TRACKS] = 0U;
@@ -9071,7 +9079,7 @@ static void test_v44_open_results(void)
     tui_app_free(&app);
 
     /* Its list shows up later with the artist in it: the highlight appears by itself. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     v44_search(&app, "band");
     CHECK(v44_feed_search(&app, counts, 0U, false));
     v43_tap(&app, TUI_KEY_DOWN);
@@ -9083,7 +9091,7 @@ static void test_v44_open_results(void)
     tui_app_free(&app);
 
     /* A playlist the user cannot read is opened play-only, without asking for its items. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     memset(counts, 0, sizeof(counts));
     counts[TUI_SR_PLAYLISTS] = 3U;
     v44_search(&app, "mix");
@@ -9098,7 +9106,7 @@ static void test_v44_open_results(void)
     tui_app_free(&app);
 
     /* A readable playlist and a podcast ask for their lists. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     v44_search(&app, "mix");
     CHECK(v44_feed_search(&app, counts, 0U, false));
     CHECK(v43_enter_none(&app));
@@ -9106,7 +9114,7 @@ static void test_v44_open_results(void)
     CHECK(nav->level == 2U && !nav->open_restricted && v43_find(&app.views, TUI_WEB_PLAYLIST_ITEMS, nav->open_id[0]) >= 0);
     tui_app_free(&app);
 
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     memset(counts, 0, sizeof(counts));
     counts[TUI_SR_SHOWS] = 2U;
     v44_search(&app, "pod");
@@ -9124,7 +9132,7 @@ static void test_v44_open_results(void)
     tui_app_free(&app);
 
     /* An episode: its podcast is asked for first; the search stays open meanwhile. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     memset(counts, 0, sizeof(counts));
     counts[TUI_SR_EPISODES] = 3U;
     v44_search(&app, "talk");
@@ -9176,7 +9184,7 @@ static void test_v44_open_results(void)
     tui_app_free(&app);
 
     /* A lookup that fails says why and leaves the search as it is; closing the search forgets the lookup. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     v44_search(&app, "talk");
     CHECK(v44_feed_search(&app, counts, 0U, false));
     CHECK(v43_enter_none(&app) && app.search.lookup_id != 0U);
@@ -9211,7 +9219,7 @@ static void test_v44_errors(void)
     uint64_t first_id;
 
     /* A failed first page shows its error; Enter asks again with a new id. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     app.views.outbox_count = 0U; /* the request of the start list is not part of this story */
     v44_search(&app, "oops");
     first_id = app.search.inflight_id;
@@ -9253,7 +9261,7 @@ static void test_v44_errors(void)
 
     /* The worker cannot take a request: the search says so instead of waiting for ever. */
     tui_app_free(&app);
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     app.views.outbox_count = 0U;
     v44_search(&app, "busy");
     CHECK(v43_take(&app.views, TUI_WEB_SEARCH, "", &req));
@@ -9267,7 +9275,7 @@ static void test_v44_errors(void)
     tui_app_free(&app);
 
     /* No results at all. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     v44_search(&app, "zzz");
     {
         const unsigned none[TUI_SEARCH_TYPES] = {0U, 0U, 0U, 0U, 0U, 0U};
@@ -9285,7 +9293,7 @@ static void test_v44_toast_dismissed_by_a_key(void)
 {
     tui_app_t app;
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     tui_app_set_toast(&app, "Something happened", 1000U);
     app.now_ms = 1500U;
     CHECK(tui_app_toast_active(&app, 1500U));
@@ -9716,6 +9724,36 @@ static void vao_names(const tui_app_t *app, char *out, size_t cap)
     }
 }
 
+/* The default: the artists are A-Z from the first screen, in Artists and in Radio, and a library that grows keeps them so. */
+static void test_artists_default_a_z(void)
+{
+    tui_app_t app;
+    char names[256];
+    char title[64];
+    tui_panel_desc_t desc;
+    const tui_nav_t *nav;
+
+    tui_app_init(&app, 80U, 24U, false);
+    CHECK(app.views.artists_sorted);
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
+    vao_names(&app, names, sizeof(names));
+    CHECK_STR(names, "0,1,10,11,2,3,4,5,6,7,8,9"); /* text order: "Artist 10" before "Artist 2" */
+    tui_views_title(&app.views, TUI_SECTION_ARTISTS, title, sizeof(title));
+    CHECK_STR(title, "Artists (A-Z)");
+    CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 12U, 3U, false)); /* a sync adds artists: they take their place */
+    vao_names(&app, names, sizeof(names));
+    CHECK_STR(names, "0,1,10,11,12,13,14,2,3,4,5,6,7,8,9");
+    CHECK(press_none(&app, key_char('r')) && app.section == TUI_SECTION_RADIO); /* only selects: the list is shared */
+    CHECK(tui_views_panel(&app.views, TUI_SECTION_RADIO, TUI_FOCUS_LEFT, &desc) && strcmp(desc.title, "Artists (A-Z)") == 0);
+    CHECK(press_none(&app, key_char('a')) && app.section == TUI_SECTION_ARTISTS && app.views.artists_sorted);
+    CHECK(press_none(&app, key_char('a')) && !app.views.artists_sorted); /* A again: the order of the library */
+    vao_names(&app, names, sizeof(names));
+    CHECK_STR(names, "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14");
+    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+    CHECK(nav->level == 1U);
+    tui_app_free(&app);
+}
+
 static void test_artist_order(void)
 {
     tui_app_t app;
@@ -9725,7 +9763,7 @@ static void test_artist_order(void)
     unsigned step;
 
     /* The first press of A (already in Artists) sorts A-Z, the cursor follows its artist, the second restores Spotify's order. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
     vao_names(&app, names, sizeof(names));
@@ -9758,7 +9796,7 @@ static void test_artist_order(void)
         tui_dataset_t *ds;
         size_t i;
 
-        tui_app_init(&app, 80U, 24U, false);
+        v43_app_init(&app, 80U, 24U, false);
         CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 5U, false));
         ds = tui_cache_peek(&app.views.cache, TUI_WEB_ARTISTS, "");
         for (i = 0U; ds != NULL && i < 5U; ++i) {
@@ -9778,7 +9816,7 @@ static void test_artist_order(void)
     }
 
     /* Artists added later (a sync) land in the chosen order, whichever section is on screen, with no request. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(press_none(&app, key_char('a')) && app.views.artists_sorted); /* sorted before anything arrived */
     CHECK(press_none(&app, key_char('p')) && app.section == TUI_SECTION_PLAYLISTS);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false)); /* the library grows while Playlists is on screen */
@@ -9790,7 +9828,7 @@ static void test_artist_order(void)
     tui_app_free(&app);
 
     /* Radio shares the list: R already in Radio changes the order for both, and every cursor into the list follows. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
     CHECK(press_none(&app, key_char('r')) && app.section == TUI_SECTION_RADIO && !app.views.artists_sorted);
     v43_tap(&app, TUI_KEY_DOWN);
@@ -9806,7 +9844,7 @@ static void test_artist_order(void)
     tui_app_free(&app);
 
     /* An artist opened at level 2 stays the opened one, whatever the order. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
     v43_tap(&app, TUI_KEY_DOWN);
     v43_tap(&app, TUI_KEY_DOWN); /* "Artist 2" */
@@ -9826,7 +9864,7 @@ static void test_artist_order(void)
     tui_app_free(&app);
 
     /* The search results take the keys A and R as they always did: they close the search and select the section. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
     tui_search_open(&app.search);
     app.search.mode = TUI_SEARCH_RESULTS;
@@ -9838,7 +9876,7 @@ static void test_artist_order(void)
     tui_app_free(&app);
 
     /* In a long list the artist stays on screen after the change, about the middle of the panel. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 60U, false));
     CHECK(press_none(&app, key_char('r')));
     for (step = 0U; step < 40U; ++step) {
@@ -9879,6 +9917,7 @@ static void run_iteration_4_4_tests(void)
     test_v44_resize_everywhere();
     test_v44_parsers();
     test_v44_web_worker();
+    test_artists_default_a_z();
     test_artist_order();
 }
 
@@ -10609,7 +10648,7 @@ static void test_v51_library_in_views(void)
     size_t k;
 
     /* The start screen asks for nothing and every root list is ready, empty and never requested. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     CHECK(app.views.outbox_count == 0U);
     for (k = 0U; k < 3U; ++k) {
         static const tui_web_kind_t kinds[3] = {TUI_WEB_ARTISTS, TUI_WEB_PLAYLISTS, TUI_WEB_SHOWS};
@@ -10625,7 +10664,7 @@ static void test_v51_library_in_views(void)
     tui_app_free(&app);
 
     /* A loaded library shows at once, with the fields the panels need; the local library is the source. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     library_store_init(&lib);
     a = lib51_artist("Ar00000000000000000000", "Local", "g");
     CHECK(library_store_add_artist(&lib, &a) == 0);
@@ -10670,7 +10709,7 @@ static void test_v51_sync_flow(void)
     s51_dir(dir, sizeof(dir), "flow");
     make_path(lib_path, sizeof(lib_path), dir, "library.json");
     make_path(bak_path, sizeof(bak_path), dir, "library.json.bak");
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     s51_set_empty_library(&app, dir);
     CHECK(library_store_add_artist(&app.library, &local_only) == 0);
     tui_views_load_library(&app.views, &app.library, 0U);
@@ -10768,7 +10807,7 @@ static void test_v51_sync_failures(void)
 
     s51_dir(dir, sizeof(dir), "fail");
     make_path(lib_path, sizeof(lib_path), dir, "library.json");
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     s51_set_empty_library(&app, dir);
     CHECK(library_store_add_artist(&app.library, &a) == 0);
     CHECK(library_store_save(dir, &app.library, NULL, 0U) == SPOTIFY_OK);
@@ -10841,7 +10880,7 @@ static void test_v51_sync_failures(void)
     free(before);
 
     /* A library that cannot be saved is neither replaced in memory nor on screen. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     s51_set_empty_library(&app, lib_path); /* "directory" is the library file itself: creating it fails */
     CHECK(s51_y(&app));
     CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 2U, false, NULL));
@@ -10852,7 +10891,7 @@ static void test_v51_sync_failures(void)
     tui_app_free(&app);
 
     /* No directory at all (unit tests, never the real program): the merge works in memory only. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     s51_set_empty_library(&app, NULL);
     CHECK(s51_y(&app));
     CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 2U, false, NULL));
@@ -10862,7 +10901,7 @@ static void test_v51_sync_failures(void)
     tui_app_free(&app);
 
     /* A page without items ends its list even when it claims there is more (no endless requests). */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     s51_set_empty_library(&app, NULL);
     CHECK(s51_y(&app));
     CHECK(s51_answer(&app, TUI_WEB_ARTISTS, 0U, 0U, true, NULL));
@@ -10877,7 +10916,7 @@ static void test_v51_sync_cap(void)
     unsigned i;
     spotify_artist_t a;
 
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     s51_set_empty_library(&app, NULL);
     for (i = 0U; i < LIBRARY_MAX_ITEMS - 1U; ++i) {
         char id[SPOTIFY_ID_CAP];
@@ -10902,7 +10941,7 @@ static void test_v51_keys_while_syncing(void)
     tui_scmd_t cmd;
     tui_input_event_t resize = key_of(TUI_KEY_RESIZE);
 
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     s51_set_empty_library(&app, NULL);
     CHECK(s51_y(&app));
     CHECK(app.views.outbox_count == 1U);
@@ -10925,13 +10964,13 @@ static void test_v51_keys_while_syncing(void)
     CHECK(press_none(&app, key_char('q')) && app.should_quit);
     tui_app_free(&app);
 
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     s51_set_empty_library(&app, NULL);
     CHECK(s51_y(&app) && press_none(&app, key_of(TUI_KEY_CTRL_C)) && app.should_quit);
     tui_app_free(&app);
 
     /* Y works from every section and level; Y is text in the search box and closes the results. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     s51_set_empty_library(&app, NULL);
     {
         static const char keys[4] = {'a', 'p', 'c', 'r'};
@@ -10954,7 +10993,7 @@ static void test_v51_keys_while_syncing(void)
     tui_app_free(&app);
 
     /* With Help open Y does nothing. */
-    tui_app_init(&app, 100U, 30U, false);
+    v43_app_init(&app, 100U, 30U, false);
     v43_ch(&app, 'h');
     CHECK(app.help_open && s51_y(&app) && !tui_library_sync_active(&app) && app.views.outbox_count == 0U);
     tui_app_free(&app);
@@ -10970,7 +11009,7 @@ static void test_v51_sync_refreshes_views(void)
     size_t name_at;
 
     /* The A-Z order survives a sync and the cursor stays on the artist it was on. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     s51_set_empty_library(&app, NULL);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 12U, false));
     CHECK(press_none(&app, key_char('a')) && app.views.artists_sorted);
@@ -10995,7 +11034,7 @@ static void test_v51_sync_refreshes_views(void)
     tui_app_free(&app);
 
     /* An opened playlist keeps its place when the list grows. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     s51_set_empty_library(&app, NULL);
     v43_ch(&app, 'p');
     CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 2U, false));
@@ -11014,7 +11053,7 @@ static void test_v51_sync_refreshes_views(void)
     tui_app_free(&app);
 
     /* An entity opened from the search that was not in the library is found as soon as a sync adds it. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     s51_set_empty_library(&app, NULL);
     {
         tui_open_target_t target;
@@ -11043,7 +11082,7 @@ static void test_v51_preload_margin(void)
 
     /* A detail list asks for its next page only when the cursor gets within TUI_PRELOAD_MARGIN of what is loaded
      * (the root lists are the library and have no pages). */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     s51_set_empty_library(&app, NULL);
     v43_ch(&app, 'c');
     CHECK(v43_feed(&app, TUI_WEB_SHOWS, "", 0U, 2U, false));
@@ -11071,7 +11110,7 @@ static void test_v51_play_only_404(void)
     unsigned i;
 
     for (i = 0U; i < 3U; ++i) {
-        tui_app_init(&app, 80U, 24U, false);
+        v43_app_init(&app, 80U, 24U, false);
         s51_set_empty_library(&app, NULL);
         v43_ch(&app, 'p');
         CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 2U, false));
@@ -11090,7 +11129,7 @@ static void test_v51_play_only_404(void)
         tui_app_free(&app);
     }
     /* The 404 of any other list is an error, not a play-only state. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     s51_set_empty_library(&app, NULL);
     CHECK(v43_feed(&app, TUI_WEB_ARTISTS, "", 0U, 2U, false));
     CHECK(v43_enter_none(&app));
@@ -13661,7 +13700,7 @@ static void test_w55_views_cycle(void)
 
     /* No cache directory: nothing is read and nothing is written. */
     (void)platform_remove_dir_recursive(dir);
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     v43_ch(&app, 'c');
     CHECK(v43_feed(&app, TUI_WEB_SHOWS, "", 0U, 3U, false));
     CHECK(v43_enter_none(&app));
@@ -13784,7 +13823,7 @@ static void test_w55_stale_copy(void)
 
     /* A failure of the worker itself (queue full) also falls back to the copy. */
     w55_save(dir, TUI_WEB_SHOW_EPISODES, show, old, false, 0U, 4U);
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     tui_views_set_cache_dir(&app.views, dir);
     v43_ch(&app, 'c');
     CHECK(v43_feed(&app, TUI_WEB_SHOWS, "", 0U, 3U, false));
@@ -13800,7 +13839,7 @@ static void test_w55_stale_copy(void)
     tui_app_free(&app);
 
     /* ... and so does a list that cannot even be asked for, because the outbox is full. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     tui_views_set_cache_dir(&app.views, dir);
     v43_ch(&app, 'c');
     CHECK(v43_feed(&app, TUI_WEB_SHOWS, "", 0U, 3U, false));
@@ -14060,7 +14099,7 @@ static void test_w55_not_saved(void)
     w55_dirs("w55_nosave", base, sizeof(base), dir, sizeof(dir));
 
     /* A playlist that cannot be listed is a state of the run, not a list: no file. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     tui_views_set_cache_dir(&app.views, dir);
     v43_ch(&app, 'p');
     CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 2U, false));
@@ -14071,7 +14110,7 @@ static void test_w55_not_saved(void)
     tui_app_free(&app);
 
     /* The playlist items are saved page by page like any other list, with their local files. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     tui_views_set_cache_dir(&app.views, dir);
     v43_ch(&app, 'p');
     CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 2U, false));
@@ -14158,7 +14197,7 @@ static void test_w55_reload_key(void)
     tui_app_free(&app);
 
     /* While the search box has the focus E is text; with results on screen it does nothing. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     v43_ch(&app, 'f');
     v43_ch(&app, 'e');
     CHECK(strcmp(app.search.text, "e") == 0 && app.views.outbox_count == 0U);
@@ -14174,7 +14213,7 @@ static void test_w55_reload_key(void)
     tui_app_free(&app);
 
     /* A playlist whose items cannot be listed has nothing to reload. */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     v43_ch(&app, 'p');
     CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 3U, false)); /* the third one is restricted */
     v43_tap(&app, TUI_KEY_DOWN);
@@ -14188,7 +14227,7 @@ static void test_w55_reload_key(void)
     {
         char pid[SPOTIFY_ID_CAP];
 
-        tui_app_init(&app, 80U, 24U, false);
+        v43_app_init(&app, 80U, 24U, false);
         v43_ch(&app, 'p');
         CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 3U, false));
         CHECK(v43_enter_none(&app)); /* the first playlist is readable as far as the library knows */
@@ -14200,7 +14239,7 @@ static void test_w55_reload_key(void)
     }
 
     /* It also works with no cache directory (nothing on disk to protect). */
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     v43_ch(&app, 'c');
     CHECK(v43_feed(&app, TUI_WEB_SHOWS, "", 0U, 3U, false));
     CHECK(v43_enter_none(&app));
@@ -15082,7 +15121,7 @@ static void test_loading_row_keeps_the_cursor_visible(void)
     char id[SPOTIFY_ID_CAP];
     unsigned i;
 
-    tui_app_init(&app, 80U, 24U, false);
+    v43_app_init(&app, 80U, 24U, false);
     v43_ch(&app, 'p');
     CHECK(v43_feed(&app, TUI_WEB_PLAYLISTS, "", 0U, 2U, false));
     CHECK(v43_enter_none(&app));

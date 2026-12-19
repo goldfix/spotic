@@ -1719,6 +1719,7 @@ void tui_views_init(tui_views_t *v, unsigned cols, unsigned rows, uint64_t now_m
     memset(v, 0, sizeof(*v));
     v->cols = cols;
     v->rows = rows;
+    v->artists_sorted = true; /* A-Z from the start; `A` or `R` again brings back the order of the library */
     for (i = 0U; i < 4U; ++i) {
         v->nav[i].level = 1U;
         v->nav[i].open_idx[0] = TUI_IDX_NONE;
