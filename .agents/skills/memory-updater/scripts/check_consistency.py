@@ -443,6 +443,7 @@ def check_memory(root: Path, memory_text: str | None, files: list[str], rep: Rep
     if lines > STATE_WARN_LINES:
         rep.add("WARN", f"MEMORY.md '{state[0]}': {lines} righe (soglia {STATE_WARN_LINES}): la sezione si sovrascrive a ogni checkpoint, "
                         "la cronologia va nel log e le scelte nelle decisioni")
+    check_uncommitted(root, state[1], rep)
     newer = changed_since(root, checkpoint, files)
     if newer:
         names = ", ".join(str(p.relative_to(root)) for p in newer[:3])
@@ -488,13 +489,42 @@ def check_size(agents_text: str | None, memory_text: str | None, readme_text: st
         rep.add("WARN", f"{len(hits)} numeri fragili (conteggi che invecchiano): " + "; ".join(hits[:3]) + ("; ..." if len(hits) > 3 else ""))
 
 
-def report_git_state(root: Path, rep: Report) -> None:
-    """Riepilogo informativo da riportare in 'Modifiche non committate'."""
+def git_changes(root: Path) -> list[str] | None:
+    """Righe di `git status --short` (i file ignorati non compaiono); None se git non e' disponibile."""
     res = run_git(root, "status", "--short")
     if res is None or res.returncode != 0:
+        return None
+    return [line for line in res.stdout.splitlines() if line]
+
+
+def changed_path(status_line: str) -> str:
+    """Il percorso di una riga di `git status --short` (per un rename, quello nuovo)."""
+    return status_line[3:].split(" -> ")[-1].strip().strip('"')
+
+
+def check_uncommitted(root: Path, state_text: str, rep: Report) -> None:
+    """L'etichetta 'Modifiche non committate' deve dire il vero: con il working tree pulito non puo' elencare file,
+    con modifiche in corso non puo' dire 'nessuna' ne' ignorarle tutte."""
+    changes = git_changes(root)
+    found = re.search(r"\*\*Modifiche non committate[^*]*\*\*(.*?)(?=\n\s*- \*\*|\Z)", state_text, re.DOTALL)
+    if changes is None or found is None:
+        return
+    declared = found.group(1)
+    says_none = re.search(r"\b(nessuna|nessun|nulla|pulito)\b", declared, re.IGNORECASE) is not None
+    if not changes and not says_none:
+        rep.add("WARN", "MEMORY.md: lo stato dice che ci sono modifiche non committate ma il working tree git e' pulito (gia' committate?)")
+    elif changes and says_none:
+        rep.add("WARN", f"MEMORY.md: lo stato dice 'nessuna modifica non committata' ma git ne segnala {len(changes)}")
+    elif changes and not any(p in declared or Path(p).name in declared for p in map(changed_path, changes)):
+        rep.add("WARN", "MEMORY.md: nessuno dei file modificati secondo git e' citato in 'Modifiche non committate'")
+
+
+def report_git_state(root: Path, rep: Report) -> None:
+    """Riepilogo informativo da riportare in 'Modifiche non committate'."""
+    changes = git_changes(root)
+    if changes is None:
         rep.add("INFO", "git non disponibile: stato delle modifiche non rilevato")
         return
-    changes = [line for line in res.stdout.splitlines() if line]
     if not changes:
         rep.add("INFO", "git: working tree pulito")
         return

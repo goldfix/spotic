@@ -100,6 +100,16 @@ Procedura da eseguire per intero, in quest'ordine, quando l'utente chiede di com
 
 Limite: la skill funziona solo se viene ingaggiata *prima* della compressione. Una compattazione automatica o lanciata direttamente dall'utente senza passare dall'agente non puo' essere intercettata dalla skill.
 
+## Condensare i documenti
+
+Quando l'utente chiede di "svecchiare" o ottimizzare `AGENTS.md` / `MEMORY.md` (il controllo di dimensione e' scattato, o la lettura a freddo e' diventata lenta):
+
+1. **Copia di sicurezza prima di toccare:** una copia di ciascun file in `tmp/` (o dove il progetto tiene i file temporanei), con la data nel nome; `MEMORY.md` e' spesso ignorato da git, quindi senza copia non c'e' ritorno. Si cancella solo quando l'utente ha riletto i documenti nuovi.
+2. **Si condensa la cronaca, non le regole.** `MEMORY.md`: il log dal piu' recente, una voce per iterazione o sessione con *perche'*, decisioni dell'utente, scostamenti dalla specifica, lezioni durevoli e limiti noti; gli elenchi di nomi di test, di mutanti, di funzioni e di file toccati escono (stanno nel codice e in `AGENTS.md`); le righe della tabella delle decisioni sullo stesso argomento si accorpano. `AGENTS.md`: la storia per fasi diventa un paragrafo per fase con rimando alle regole; la strategia di test si organizza per area; ogni regola resta, piu' corta.
+3. **Non cambiare i numeri** delle regole numerate: commenti nel codice, altri documenti e il log le citano. Prima di fondere o togliere una voce cerca i riferimenti ("regola N") con `grep`.
+4. **Nulla di cio' che esiste solo li' si perde in silenzio:** una trappola, una preferenza dell'utente o una decisione aperta si sposta (stato corrente o decisioni), non si cancella.
+5. Esegui il controllo di coerenza (percorsi, albero, ordine del log, dimensione) e riporta all'utente le dimensioni prima e dopo e cio' che resta sopra soglia, senza tagliare oltre il ragionevole per rientrarci.
+
 ## Controllo di coerenza
 
 ```bash
@@ -116,7 +126,7 @@ Lo script (solo libreria standard) usa come root la cartella che contiene la ski
 - `MEMORY.md`: sezioni obbligatorie, sezione di stato corrente completa e non oltre soglia di righe, data del checkpoint non nel futuro, non anteriore al log e non anteriore alle modifiche ai file del progetto (con git: commit successivi alla data piu' file non committati con mtime recente; senza git: solo mtime), log senza date future e in ordine, roadmap con checkbox;
 - segreti nei documenti (chiavi private, token GitHub/AWS/Slack/`sk-`, assegnazioni `token=<valore lungo>`): solo file, riga e tipo, il valore non viene mai stampato;
 - dimensione di `AGENTS.md` e `MEMORY.md` (lettura a freddo) e numeri fragili;
-- riepilogo informativo delle modifiche git non committate, da riportare in *Modifiche non committate*.
+- riepilogo informativo delle modifiche git non committate, da riportare in *Modifiche non committate*; la veridicita' di quell'etichetta e' un `WARN` (working tree pulito ma lo stato elenca file, "nessuna" con modifiche in corso, nessun file modificato citato).
 
 Gli `ERR` vanno corretti (un percorso legittimamente assente va nel file `.ignore`, non lasciato come errore); i `WARN` vanno valutati caso per caso.
 
