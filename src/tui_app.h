@@ -25,6 +25,13 @@
  * returns to the box, Esc closes, A/P/C/R close and choose a section, and Space, Left/Right, S, T, H, F1, Q
  * keep working. Esc always leaves the focus on the left panel of the section underneath.
  *
+ * Local search (Iteration 5.7, tui_quick.h): G opens a popup that finds, as the user types, anything saved on
+ * disk (the library and the lists of the webcache) with no request to Spotify. The first G builds the index
+ * (tui_app_pump_index(), the loop waits for it); a saved list or a change of the library drops it. While the popup
+ * is open every printable key is text; Up/Down/PgUp/PgDn select, Enter shows the result in its place of the library
+ * (the popup closes) and Esc closes it. It does nothing during a sync, a dialog or Help; G in the
+ * `Search:` box or in a dialog is a letter, and with search results open it closes the search first.
+ *
  * Library sync (Iteration 5.1): Y starts a manual, additive sync of the followed artists, the playlists and the
  * saved podcasts from the Web API into the local library (library.json, see library_store.h) behind a modal
  * "Syncing Library" box. Pages are fetched one at a time (artists, playlists, podcasts); only when all of
@@ -49,6 +56,7 @@
 #include "platform_tui.h"
 #include "soloist_proc.h"
 #include "tui_modal.h"
+#include "tui_quick.h"
 #include "tui_search.h"
 #include "tui_soloist.h"
 #include "tui_views.h"
@@ -88,6 +96,7 @@ typedef struct {
     tui_sync_t sync;       /**< The manual library sync (phase IDLE when none runs). */
     tui_modal_t modal;     /**< The Add / Delete dialog of the library (kind NONE when none is open). */
     tui_search_t search;   /**< The search box and its results (mode OFF when closed). */
+    tui_quick_t quick;     /**< The local search popup (G), closed when `quick.open` is false. */
     uint64_t now_ms;       /**< Clock of the loop, refreshed before every key (the views age their cache by it). */
     bool help_open;
     unsigned help_scroll;  /**< First visible Help line. */
@@ -152,6 +161,13 @@ void tui_app_request_not_sent(tui_app_t *app, const tui_web_request_t *req);
  * @return true when the picture may have changed.
  */
 bool tui_app_pump_web(tui_app_t *app, tui_web_t *web);
+
+/**
+ * @brief Builds the local search index when the popup waits for it (the UI is blocked until it is done: the frame that
+ *        says "Indexing..." was drawn before), then runs the search. Does nothing otherwise.
+ * @return true when it did something (the screen changed).
+ */
+bool tui_app_pump_index(tui_app_t *app);
 
 /** @brief Records a new terminal size (Help geometry follows it; a scrolled Help is clamped). */
 void tui_app_resize(tui_app_t *app, unsigned cols, unsigned rows);

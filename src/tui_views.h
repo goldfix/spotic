@@ -36,6 +36,7 @@
  */
 
 #include "library_store.h"
+#include "local_index.h"
 #include "platform.h"
 #include "spotify_api.h"
 #include "tui_web.h"
@@ -74,7 +75,7 @@ typedef enum {
 /** A list whose `total` changes while it downloads is started again from zero, at most this many times. */
 #define TUI_LIST_MAX_RESTARTS 2U
 /** Albums an artist "appears on" that are kept, after the artist's own ones (they can be thousands). */
-#define TUI_ALBUMS_APPEARS_MAX 100U
+#define TUI_ALBUMS_APPEARS_MAX 500U
 #define TUI_VIEWS_OUTBOX_CAP 8U
 #define TUI_VIEWS_NOTICE_CAP 160U
 #define TUI_MAX_LEVELS 3U
@@ -170,6 +171,7 @@ typedef struct {
     char artist_name[SPOTIFY_NAME_CAP];
     bool restricted;                   /**< TUI_OPEN_PLAYLIST: its items are not readable (Development Mode). */
     char want_id[SPOTIFY_ID_CAP];      /**< Track or episode to put the cursor on (may be empty). */
+    bool local;                        /**< The lists come from the saved copies of any age (the local search): an old copy is used, not asked again. */
 } tui_open_target_t;
 
 /** What a panel shows at the current level. */
@@ -197,6 +199,10 @@ typedef struct {
     unsigned outbox_count;
     char notice[TUI_VIEWS_NOTICE_CAP];        /**< A short message for the user (taken with tui_views_take_notice()). */
     char cache_dir[SPOTIC_PATH_CAP];          /**< Where the lists are kept on disk; empty = nowhere (unit tests). */
+    li_index_t index;                         /**< The local search index: built at the first search, dropped whenever a list is saved or the library changes. */
+    bool index_held;                          /**< The popup of the local search is open: a drop waits for it to close (tui_views_index_hold()). */
+    bool index_stale;                         /**< A drop came while the index was held: it happens at the release. */
+    bool open_any_age;                        /**< Only while tui_views_open() runs with a `local` target: a saved copy of any age is good. */
 } tui_views_t;
 
 /* ------------------------------------------------------------------- cache */
@@ -311,6 +317,25 @@ bool tui_views_albums_busy(tui_views_t *v, const char *artist_id);
 
 /** @brief Frees the cache. */
 void tui_views_free(tui_views_t *v);
+
+/** @brief True when the local search index exists (it is dropped by every saved list and every change of the library). */
+bool tui_views_index_ready(const tui_views_t *v);
+
+/**
+ * @brief Builds the local search index from the root lists (the library) and the lists saved in the cache directory
+ *        (li_index_build()). Blocks until it is done; the previous index, if any, is replaced.
+ * @return true when the index is ready (it may be partial: `index.truncated`).
+ */
+bool tui_views_index_build(tui_views_t *v);
+
+/**
+ * @brief Drops the local search index (a later search builds it again). Idempotent. While the index is held (the
+ *        popup is open) the drop waits for the release, so the index is never built again under the popup.
+ */
+void tui_views_index_drop(tui_views_t *v);
+
+/** @brief `hold` true while the popup of the local search is open; false releases it (a drop that waited happens then). */
+void tui_views_index_hold(tui_views_t *v, bool hold);
 
 /** @brief New terminal size: scrolling is recomputed and missing pages are requested. */
 void tui_views_resize(tui_views_t *v, tui_section_t section, unsigned cols, unsigned rows);

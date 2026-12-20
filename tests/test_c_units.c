@@ -5813,7 +5813,7 @@ static void test_tui_render(void)
         check_frame_borders(&scr);
 
         /* Menu, section title, Now Playing and footer are where the layout says. */
-        CHECK(row_has(&scr, 1U, "(F)ind / Search:") && row_has(&scr, 2U, "(A)rtist - (P)laylist") &&
+        CHECK(row_has(&scr, 1U, "(F)ind / (G)o To:") && row_has(&scr, 2U, "(A)rtist - (P)laylist") &&
               row_has(&scr, 3U, "Pod(C)ast - (R)adio"));
         row_text(&scr, 1U, row, sizeof(row));
         CHECK(strstr(row, "\xE2\x94\x82 Artists") != NULL);
@@ -5858,11 +5858,11 @@ static void test_tui_render(void)
     app.section = TUI_SECTION_RADIO;
     tui_render(&app, &scr, 1000U);
     CHECK(cell_at(&scr, 14U, 3U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 2U, 3U)->style.attr == TUI_ATTR_NONE);
-    /* An open search highlights "(F)ind / Search:" and only that entry of the menu. */
+    /* An open search highlights "(F)ind" and nothing else of the menu; the popup of G highlights "(G)o To:". */
     tui_search_open(&app.search);
     tui_render(&app, &scr, 1000U);
-    CHECK(cell_at(&scr, 2U, 1U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 17U, 1U)->style.attr == TUI_ATTR_REVERSE);
-    CHECK(cell_at(&scr, 18U, 1U)->style.attr == TUI_ATTR_NONE);
+    CHECK(cell_at(&scr, 2U, 1U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 7U, 1U)->style.attr == TUI_ATTR_REVERSE);
+    CHECK(cell_at(&scr, 8U, 1U)->style.attr == TUI_ATTR_NONE && cell_at(&scr, 11U, 1U)->style.attr == TUI_ATTR_NONE);
     CHECK(cell_at(&scr, 14U, 3U)->style.attr == TUI_ATTR_NONE && cell_at(&scr, 2U, 2U)->style.attr == TUI_ATTR_NONE);
     CHECK(row_has(&scr, 1U, "Search: [") && row_has(&scr, 5U, "Type a search and press Enter"));
     tui_search_close(&app.search);
@@ -9357,7 +9357,7 @@ static void test_v44_render(void)
             }
             CHECK(cursor_seen);
         }
-        CHECK(cell_at(&scr, 2U, 1U)->style.attr == TUI_ATTR_REVERSE); /* "(F)ind / Search:" lit */
+        CHECK(cell_at(&scr, 2U, 1U)->style.attr == TUI_ATTR_REVERSE); /* "(F)ind" lit */
         CHECK(cell_at(&scr, 2U, lay.body_y + 2U)->style.attr != TUI_ATTR_REVERSE); /* the left list is not focused */
         row_text(&scr, rows - 2U, row, sizeof(row));
         CHECK(strstr(row, "(Enter)Search") != NULL && strstr(row, "(Q)uit") == NULL);
@@ -15289,6 +15289,1017 @@ static void test_one_artist_search_is_refused(void)
     tui_app_free(&app);
 }
 
+/* =============================================================================================== Iteration 5.7 */
+/* The local search: the index of the saved lists, the popup and what Enter does. */
+
+static void y57_album(spotify_album_t *a, const char *id, const char *name, const char *artists, const char *date,
+                      bool appears)
+{
+    memset(a, 0, sizeof(*a));
+    (void)snprintf(a->id, sizeof(a->id), "%s", id);
+    (void)snprintf(a->uri, sizeof(a->uri), "spotify:album:%s", id);
+    (void)snprintf(a->name, sizeof(a->name), "%s", name);
+    (void)snprintf(a->artists, sizeof(a->artists), "%s", artists);
+    (void)snprintf(a->release_date, sizeof(a->release_date), "%s", date);
+    (void)snprintf(a->album_type, sizeof(a->album_type), "%s", "album");
+    a->total_tracks = 10U;
+    a->appears_on = appears;
+}
+
+static void y57_track(spotify_track_t *t, const char *id, const char *name, const char *artists)
+{
+    memset(t, 0, sizeof(*t));
+    (void)snprintf(t->id, sizeof(t->id), "%s", id);
+    (void)snprintf(t->uri, sizeof(t->uri), "spotify:track:%s", id);
+    (void)snprintf(t->name, sizeof(t->name), "%s", name);
+    (void)snprintf(t->artists, sizeof(t->artists), "%s", artists);
+    t->duration_ms = 200000U;
+}
+
+static void y57_item(spotify_playlist_item_t *e, const char *type, const char *id, const char *name, const char *artists)
+{
+    memset(e, 0, sizeof(*e));
+    (void)snprintf(e->item_type, sizeof(e->item_type), "%s", type);
+    (void)snprintf(e->name, sizeof(e->name), "%s", name);
+    (void)snprintf(e->subtitle, sizeof(e->subtitle), "%s", artists);
+    if (id[0] != '\0') {
+        (void)snprintf(e->id, sizeof(e->id), "%s", id);
+        (void)snprintf(e->uri, sizeof(e->uri), "spotify:%s:%s", type, id);
+    } else {
+        e->is_local = true;
+    }
+    e->duration_ms = 100000U;
+}
+
+static void y57_episode(spotify_episode_t *e, const char *id, const char *name, const char *date)
+{
+    memset(e, 0, sizeof(*e));
+    (void)snprintf(e->id, sizeof(e->id), "%s", id);
+    (void)snprintf(e->uri, sizeof(e->uri), "spotify:episode:%s", id);
+    (void)snprintf(e->name, sizeof(e->name), "%s", name);
+    (void)snprintf(e->release_date, sizeof(e->release_date), "%s", date);
+    e->duration_ms = 1000000U;
+}
+
+/** Saves `count` elements of `items` as the list (`kind`, `id`), dated `fetched`. */
+static void y57_save(const char *dir, tui_web_kind_t kind, const char *id, const void *items, size_t count, int64_t fetched)
+{
+    web_cache_list_t list;
+
+    memset(&list, 0, sizeof(list));
+    list.fetched_at = fetched;
+    list.total = (uint32_t)count;
+    list.complete = true;
+    list.items = (void *)items;
+    list.count = count;
+    CHECK(web_cache_save(dir, kind, id, &list, NULL, 0U) == SPOTIFY_OK);
+}
+
+/** The library of the tests: two artists, two playlists (one hidden), one podcast. */
+static void y57_library(library_store_t *lib)
+{
+    spotify_artist_t a;
+    spotify_playlist_t p;
+    spotify_show_t s;
+
+    library_store_init(lib);
+    memset(&a, 0, sizeof(a));
+    (void)snprintf(a.id, sizeof(a.id), "%s", "ArBeatles");
+    (void)snprintf(a.uri, sizeof(a.uri), "%s", "spotify:artist:ArBeatles");
+    (void)snprintf(a.name, sizeof(a.name), "%s", "The Beatles");
+    (void)snprintf(a.genres, sizeof(a.genres), "%s", "rock");
+    CHECK(library_store_add_artist(lib, &a) == LIBRARY_ADD_NEW);
+    (void)snprintf(a.id, sizeof(a.id), "%s", "ArZed");
+    (void)snprintf(a.uri, sizeof(a.uri), "%s", "spotify:artist:ArZed");
+    (void)snprintf(a.name, sizeof(a.name), "%s", "Z\xC3\xA9" "d Band"); /* Zéd Band */
+    a.genres[0] = '\0';
+    CHECK(library_store_add_artist(lib, &a) == LIBRARY_ADD_NEW);
+    memset(&p, 0, sizeof(p));
+    (void)snprintf(p.id, sizeof(p.id), "%s", "PlRoad");
+    (void)snprintf(p.uri, sizeof(p.uri), "%s", "spotify:playlist:PlRoad");
+    (void)snprintf(p.name, sizeof(p.name), "%s", "Road Trip");
+    (void)snprintf(p.owner, sizeof(p.owner), "%s", "Me");
+    CHECK(library_store_add_playlist(lib, &p) == LIBRARY_ADD_NEW);
+    (void)snprintf(p.id, sizeof(p.id), "%s", "PlHid");
+    (void)snprintf(p.uri, sizeof(p.uri), "%s", "spotify:playlist:PlHid");
+    (void)snprintf(p.name, sizeof(p.name), "%s", "Hidden Mix");
+    p.items_restricted = true;
+    CHECK(library_store_add_playlist(lib, &p) == LIBRARY_ADD_NEW);
+    memset(&s, 0, sizeof(s));
+    (void)snprintf(s.id, sizeof(s.id), "%s", "ShCook");
+    (void)snprintf(s.uri, sizeof(s.uri), "%s", "spotify:show:ShCook");
+    (void)snprintf(s.name, sizeof(s.name), "%s", "Cooking Show");
+    CHECK(library_store_add_podcast(lib, &s) == LIBRARY_ADD_NEW);
+}
+
+/** The saved lists of the tests (see test_y57_index() for what they hold); `fetched` dates every file. */
+static void y57_files(const char *dir, int64_t fetched)
+{
+    spotify_album_t al[3];
+    spotify_track_t tr[2];
+    spotify_playlist_item_t it[4];
+    spotify_episode_t ep[2];
+
+    y57_album(&al[0], "AlAbbey", "Abbey Road", "The Beatles", "1969-09-26", false);
+    y57_album(&al[1], "AlHelp", "Help!", "The Beatles", "1965-08-06", false);
+    y57_album(&al[2], "AlLove", "Love Songs", "Various", "", true);
+    y57_save(dir, TUI_WEB_ARTIST_ALBUMS, "ArBeatles", al, 3U, fetched);
+    y57_album(&al[0], "AlAbbey", "Abbey Road", "The Beatles", "1969-09-26", true); /* also listed under Zed Band */
+    y57_save(dir, TUI_WEB_ARTIST_ALBUMS, "ArZed", al, 1U, fetched);
+    /* An artist the library does not know: its own album names it, also for the album before it that it only
+     * appears on (whose first artist is somebody else). */
+    y57_album(&al[0], "AlGuest", "Guest Spot", "Other Act, Ghost Act", "2001", true);
+    (void)snprintf(al[0].artist_id, sizeof(al[0].artist_id), "%s", "ArOther");
+    (void)snprintf(al[0].artist_name, sizeof(al[0].artist_name), "%s", "Other Act");
+    y57_album(&al[1], "AlGhost", "Ghost Album", "", "", false);
+    (void)snprintf(al[1].artist_id, sizeof(al[1].artist_id), "%s", "ArGhost");
+    (void)snprintf(al[1].artist_name, sizeof(al[1].artist_name), "%s", "Ghost Act");
+    y57_save(dir, TUI_WEB_ARTIST_ALBUMS, "ArGhost", al, 2U, fetched);
+    y57_track(&tr[0], "TrCome", "Come Together", "The Beatles");
+    y57_track(&tr[1], "TrSun", "Here Comes the Sun", "The Beatles");
+    y57_save(dir, TUI_WEB_ALBUM_TRACKS, "AlAbbey", tr, 2U, fetched);
+    y57_track(&tr[0], "TrOrph", "Lonely Song", "Nobody");
+    y57_save(dir, TUI_WEB_ALBUM_TRACKS, "AlOrphan", tr, 1U, fetched); /* an album no saved artist lists */
+    y57_item(&it[0], "track", "TrCome", "Come Together", "The Beatles");
+    y57_item(&it[1], "episode", "EpTalk", "Road Talk", "Some Show");
+    y57_item(&it[2], "track", "", "Local Song", "");
+    y57_item(&it[3], "unknown", "", "Weird", ""); /* an item of another kind has no playable URI */
+    y57_save(dir, TUI_WEB_PLAYLIST_ITEMS, "PlRoad", it, 4U, fetched);
+    y57_episode(&ep[0], "EpPasta", "Pasta l\xC3\xA0", "2024-01-02"); /* Pasta là */
+    y57_episode(&ep[1], "EpEgg", "Egg Basics", "2024-02-03");
+    y57_save(dir, TUI_WEB_SHOW_EPISODES, "ShCook", ep, 2U, fetched);
+}
+
+/** Looks for `query` and returns how many hits came out (`hits` holds them). */
+static size_t y57_find(const li_index_t *idx, const char *query, li_hit_t *hits, size_t max)
+{
+    return li_index_search(idx, query, hits, max);
+}
+
+static bool y57_has(const li_hit_t *hits, size_t n, li_type_t type, li_place_t place, const char *name)
+{
+    size_t i;
+
+    for (i = 0U; i < n; ++i) {
+        if (hits[i].type == type && hits[i].place == place && strcmp(hits[i].name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void test_y57_fold(void)
+{
+    char out[64];
+    char tiny[6];
+
+    CHECK(li_fold("Hello WORLD 123", out, sizeof(out)) == 15U && strcmp(out, "hello world 123") == 0);
+    (void)li_fold("Beyonc\xC3\xA9", out, sizeof(out));
+    CHECK(strcmp(out, "beyonce") == 0);
+    (void)li_fold("\xC3\x80\xC3\x89\xC3\x8E\xC3\x95\xC3\x9C \xC3\xA0\xC3\xA8\xC3\xAC\xC3\xB2\xC3\xB9", out, sizeof(out));
+    CHECK(strcmp(out, "aeiou aeiou") == 0);
+    (void)li_fold("Stra\xC3\x9F" "e \xC3\x86sir \xC5\x92uvre \xC3\x98l", out, sizeof(out));
+    CHECK(strcmp(out, "strasse aesir oeuvre ol") == 0);
+    (void)li_fold("\xC5\x81\xC3\xB3" "d\xC5\xBA \xC4\x8C" "apek \xC5\x9E" "ahin", out, sizeof(out)); /* Łódź Čapek Şahin */
+    CHECK(strcmp(out, "lodz capek sahin") == 0);
+    (void)li_fold("e\xCC\x81" "a\xCC\x88", out, sizeof(out)); /* e + combining acute, a + combining diaeresis */
+    CHECK(strcmp(out, "ea") == 0);
+    (void)li_fold("\xD0\x9F\xD0\xA0\xD0\x98\xD0\x92\xD0\x95\xD0\xA2 \xCE\x91\xCE\x92\xCE\x93", out, sizeof(out));
+    CHECK(strcmp(out, "\xD0\xBF\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82 \xCE\xB1\xCE\xB2\xCE\xB3") == 0);
+    /* The ends of the ranges: Cyrillic \u0401 \u0410 \u042F, Greek \u0391 \u03A9, and what lies just outside. */
+    (void)li_fold("\xD0\x81\xD0\x90\xD0\xAF \xCE\x91\xCE\xA9 \xCE\x90\xD0\xB0", out, sizeof(out));
+    CHECK(strcmp(out, "\xD1\x91\xD0\xB0\xD1\x8F \xCE\xB1\xCF\x89 \xCE\x90\xD0\xB0") == 0);
+    (void)li_fold("\xE3\x82\xB5\xE3\x83\xB3", out, sizeof(out)); /* other scripts pass through */
+    CHECK(strcmp(out, "\xE3\x82\xB5\xE3\x83\xB3") == 0);
+    (void)li_fold("", out, sizeof(out));
+    CHECK(out[0] == '\0' && li_fold(NULL, out, sizeof(out)) == 0U && out[0] == '\0');
+    /* A small buffer is always terminated and never cuts a character in half. */
+    memset(tiny, 'X', sizeof(tiny));
+    CHECK(li_fold("abcdefghij", tiny, sizeof(tiny)) == 5U && strcmp(tiny, "abcde") == 0);
+    memset(tiny, 'X', sizeof(tiny));
+    CHECK(li_fold("ab\xE3\x82\xB5" "cd", tiny, 4U) == 2U && strcmp(tiny, "ab") == 0 && tiny[4] == 'X' && tiny[5] == 'X');
+    CHECK(li_fold("abc", tiny, 0U) == 0U && tiny[0] == 'a');
+}
+
+static void test_y57_index(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    char path[SPOTIC_PATH_CAP];
+    library_store_t lib;
+    li_index_t idx;
+    li_hit_t hits[LI_MAX_WORDS * 8U];
+    size_t n;
+    size_t before;
+    size_t i;
+
+    w55_dirs("y57_index", base, sizeof(base), dir, sizeof(dir));
+    y57_library(&lib);
+    y57_files(dir, platform_unix_time_s() - 100 * 86400); /* every copy is long expired: it counts all the same */
+
+    /* Nothing built yet: a zeroed index finds nothing. */
+    memset(&idx, 0, sizeof(idx));
+    CHECK(!li_index_ready(&idx) && y57_find(&idx, "abbey", hits, 8U) == 0U);
+    CHECK(li_index_build(&idx, &lib, dir) && li_index_ready(&idx) && !idx.truncated);
+    /* 2 artists + 2 playlists + 1 podcast, 6 albums, 3 tracks, 3 items (Come Together, Road Talk, Local Song), 2 episodes */
+    CHECK(idx.count == 5U + 6U + 3U + 3U + 2U);
+    n = y57_find(&idx, "ghost album", hits, 16U);
+    CHECK(n == 1U && strcmp(hits[0].parent_id, "ArGhost") == 0 && strcmp(hits[0].parent_name, "Ghost Act") == 0);
+    CHECK(hits[0].context[0] == '\0' && !hits[0].appears_on);
+    n = y57_find(&idx, "guest spot", hits, 16U); /* an album it only appears on: the artist is named by its own one */
+    CHECK(n == 1U && strcmp(hits[0].parent_id, "ArGhost") == 0 && strcmp(hits[0].parent_name, "Ghost Act") == 0);
+    CHECK(hits[0].appears_on && strcmp(hits[0].context, "Other Act, Ghost Act / 2001 (appears on Ghost Act)") == 0);
+
+    /* Anywhere in the name or in the context, without case, in any order. */
+    n = y57_find(&idx, "ABBEY", hits, 16U);
+    CHECK(n == 4U); /* the two places of the album, then the two tracks that name it as their album */
+    CHECK(hits[0].type == LI_ALBUM && hits[1].type == LI_ALBUM && hits[2].type == LI_TRACK && hits[3].type == LI_TRACK);
+    CHECK(y57_has(hits, n, LI_ALBUM, LI_IN_ARTIST, "Abbey Road") && y57_has(hits, n, LI_TRACK, LI_IN_ALBUM, "Come Together"));
+    CHECK(hits[0].parent_id[0] != '\0' && hits[1].parent_id[0] != '\0' && strcmp(hits[0].parent_id, hits[1].parent_id) != 0);
+    for (i = 0U; i < 2U; ++i) { /* the album of the artist itself, and the one listed because the artist appears on it */
+        if (strcmp(hits[i].parent_id, "ArZed") == 0) {
+            CHECK(hits[i].appears_on && strstr(hits[i].context, "appears on Z\xC3\xA9" "d Band") != NULL);
+            CHECK(strcmp(hits[i].parent_name, "Z\xC3\xA9" "d Band") == 0);
+        } else {
+            CHECK(strcmp(hits[i].parent_id, "ArBeatles") == 0 && !hits[i].appears_on);
+            CHECK(strcmp(hits[i].context, "The Beatles / 1969") == 0 && strcmp(hits[i].parent_name, "The Beatles") == 0);
+            CHECK(strcmp(hits[i].id, "AlAbbey") == 0);
+        }
+    }
+    n = y57_find(&idx, "bbe", hits, 16U); /* inside a word */
+    CHECK(n == 4U);
+    n = y57_find(&idx, "road abbey", hits, 16U); /* any order */
+    CHECK(n == 4U);
+    n = y57_find(&idx, "abbey sun", hits, 16U); /* every word must be there */
+    CHECK(n == 1U && strcmp(hits[0].name, "Here Comes the Sun") == 0);
+    n = y57_find(&idx, "  ", hits, 16U);
+    CHECK(n == 0U);
+    n = y57_find(&idx, "", hits, 16U);
+    CHECK(n == 0U);
+    n = y57_find(&idx, "nothing like this", hits, 16U);
+    CHECK(n == 0U);
+
+    /* Accents and case do not matter, on either side. */
+    n = y57_find(&idx, "zed BAND", hits, 16U);
+    CHECK(n >= 1U && hits[0].type == LI_ARTIST && strcmp(hits[0].id, "ArZed") == 0 && hits[0].place == LI_IN_LIBRARY);
+    n = y57_find(&idx, "Z\xC3\x89" "D", hits, 16U);
+    CHECK(n >= 1U && strcmp(hits[0].id, "ArZed") == 0);
+    n = y57_find(&idx, "pasta la", hits, 16U);
+    CHECK(n == 1U && hits[0].type == LI_EPISODE && hits[0].place == LI_IN_SHOW && strcmp(hits[0].id, "EpPasta") == 0);
+    CHECK(strcmp(hits[0].parent_id, "ShCook") == 0 && strcmp(hits[0].parent_name, "Cooking Show") == 0);
+    CHECK(strcmp(hits[0].context, "Cooking Show / 2024-01-02") == 0 && strcmp(hits[0].name, "Pasta l\xC3\xA0") == 0);
+    n = y57_find(&idx, "PASTA L\xC3\x80", hits, 16U);
+    CHECK(n == 1U);
+
+    /* Names that start with the first word come first, then the others; each group by type. */
+    n = y57_find(&idx, "come", hits, 16U);
+    CHECK(n == 3U && hits[0].type == LI_TRACK && hits[1].type == LI_TRACK && strcmp(hits[0].name, "Come Together") == 0 &&
+          strcmp(hits[1].name, "Come Together") == 0 && strcmp(hits[2].name, "Here Comes the Sun") == 0);
+    CHECK(hits[0].place != hits[1].place); /* the same song in two places: one row each */
+    CHECK((hits[0].place == LI_IN_ALBUM && hits[1].place == LI_IN_PLAYLIST) ||
+          (hits[0].place == LI_IN_PLAYLIST && hits[1].place == LI_IN_ALBUM));
+    n = y57_find(&idx, "beatles", hits, 16U); /* nothing starts with it: artist, albums, tracks in type order */
+    CHECK(n >= 6U && hits[0].type == LI_ARTIST && strcmp(hits[0].id, "ArBeatles") == 0);
+    for (i = 1U; i < n; ++i) {
+        CHECK(hits[i - 1U].type <= hits[i].type);
+    }
+    n = y57_find(&idx, "road", hits, 16U); /* "Road Trip" starts with it; "Abbey Road" and the others only contain it */
+    CHECK(n >= 3U && hits[0].type == LI_PLAYLIST && strcmp(hits[0].name, "Road Trip") == 0 && hits[0].place == LI_IN_LIBRARY);
+    CHECK(strcmp(hits[0].context, "Me") == 0 && !hits[0].restricted);
+
+    /* The track of an album is tied to the artist the album is saved under (the artist's own copy wins). */
+    n = y57_find(&idx, "together", hits, 16U);
+    CHECK(n == 2U);
+    for (i = 0U; i < n; ++i) {
+        if (hits[i].place == LI_IN_ALBUM) {
+            CHECK(strcmp(hits[i].id, "TrCome") == 0 && strcmp(hits[i].parent_id, "AlAbbey") == 0);
+            CHECK(strcmp(hits[i].parent_name, "Abbey Road") == 0 && strcmp(hits[i].artist_id, "ArBeatles") == 0);
+            CHECK(strcmp(hits[i].artist_name, "The Beatles") == 0 && strcmp(hits[i].context, "The Beatles / Abbey Road") == 0);
+        } else {
+            CHECK(hits[i].place == LI_IN_PLAYLIST && strcmp(hits[i].parent_id, "PlRoad") == 0);
+            CHECK(strcmp(hits[i].parent_name, "Road Trip") == 0 && hits[i].artist_id[0] == '\0');
+            CHECK(strcmp(hits[i].context, "The Beatles / Road Trip") == 0);
+        }
+    }
+    n = y57_find(&idx, "lonely", hits, 16U); /* its album is in no list of albums: no artist to show it under */
+    CHECK(n == 1U && hits[0].place == LI_IN_ALBUM && hits[0].artist_id[0] == '\0' && hits[0].artist_name[0] == '\0');
+    CHECK(strcmp(hits[0].parent_id, "AlOrphan") == 0 && strcmp(hits[0].context, "Nobody") == 0);
+
+    /* Playlist items: tracks, episodes and local files count, other kinds do not. */
+    n = y57_find(&idx, "local song", hits, 16U);
+    CHECK(n == 1U && hits[0].type == LI_TRACK && hits[0].place == LI_IN_PLAYLIST && hits[0].id[0] == '\0');
+    n = y57_find(&idx, "road talk", hits, 16U);
+    CHECK(n == 1U && hits[0].type == LI_EPISODE && hits[0].place == LI_IN_PLAYLIST && strcmp(hits[0].id, "EpTalk") == 0);
+    CHECK(y57_find(&idx, "weird", hits, 16U) == 0U);
+    /* The library: a playlist whose items are hidden, a podcast, an album that only lists the artist. */
+    n = y57_find(&idx, "hidden", hits, 16U);
+    CHECK(n == 1U && hits[0].type == LI_PLAYLIST && hits[0].restricted && strcmp(hits[0].id, "PlHid") == 0);
+    n = y57_find(&idx, "cooking", hits, 16U);
+    CHECK(n >= 1U && hits[0].type == LI_PODCAST && strcmp(hits[0].id, "ShCook") == 0);
+    n = y57_find(&idx, "love songs", hits, 16U);
+    CHECK(n == 1U && hits[0].appears_on && strcmp(hits[0].parent_id, "ArBeatles") == 0);
+    CHECK(strcmp(hits[0].context, "Various (appears on The Beatles)") == 0);
+    n = y57_find(&idx, "rock", hits, 16U); /* the genres of an artist are its context */
+    CHECK(n == 1U && hits[0].type == LI_ARTIST);
+
+    /* A hit does not depend on the index: it is a copy. */
+    n = y57_find(&idx, "come together", hits, 16U);
+    CHECK(n == 2U);
+    li_index_free(&idx);
+    CHECK(!li_index_ready(&idx) && idx.count == 0U && strcmp(hits[0].name, "Come Together") == 0);
+    li_index_free(&idx);
+    CHECK(y57_find(&idx, "come", hits, 16U) == 0U);
+
+    /* A limit smaller than the matches keeps the best ones; the rest of the order is the same. */
+    CHECK(li_index_build(&idx, &lib, dir));
+    CHECK(y57_find(&idx, "come", hits, 2U) == 2U && strcmp(hits[0].name, "Come Together") == 0);
+    CHECK(y57_find(&idx, "come", hits, 0U) == 0U && y57_find(&idx, "come", hits, 100000U) == 0U);
+    CHECK(li_index_search(&idx, NULL, hits, 4U) == 0U && li_index_search(&idx, "come", NULL, 4U) == 0U);
+    before = idx.count;
+    li_index_free(&idx);
+
+    /* A damaged file, a foreign one and a name that is not a list are skipped; the others count. */
+    make_path(path, sizeof(path), dir, "albums_ArBad.json");
+    CHECK(write_file(path, "{ this is not json"));
+    make_path(path, sizeof(path), dir, "notes.txt");
+    CHECK(write_file(path, "albums_ArBeatles.json"));
+    make_path(path, sizeof(path), dir, "albums_Ar-Bad.json");
+    CHECK(write_file(path, "{}"));
+    CHECK(li_index_build(&idx, &lib, dir) && idx.count == before && !idx.truncated);
+    li_index_free(&idx);
+
+    /* No cache directory, one that does not exist, none at all: the library alone is indexed. */
+    CHECK(li_index_build(&idx, &lib, NULL) && idx.count == 5U);
+    CHECK(li_index_build(&idx, &lib, "") && idx.count == 5U);
+    make_path(path, sizeof(path), base, "nowhere");
+    CHECK(li_index_build(&idx, &lib, path) && idx.count == 5U && y57_find(&idx, "cooking", hits, 4U) == 1U);
+    CHECK(li_index_build(&idx, NULL, NULL) && li_index_ready(&idx) && idx.count == 0U && y57_find(&idx, "a", hits, 4U) == 0U);
+    CHECK(!li_index_build(NULL, &lib, dir));
+    li_index_free(&idx);
+    library_store_free(&lib);
+    (void)platform_remove_dir_recursive(base);
+}
+
+static void test_y57_index_many(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    spotify_album_t *al = (spotify_album_t *)calloc(300U, sizeof(*al));
+    li_index_t idx;
+    li_hit_t *hits = (li_hit_t *)malloc(300U * sizeof(*hits));
+    unsigned i;
+    size_t n;
+
+    CHECK(al != NULL && hits != NULL);
+    if (al == NULL || hits == NULL) {
+        free(al);
+        free(hits);
+        return;
+    }
+    w55_dirs("y57_many", base, sizeof(base), dir, sizeof(dir));
+    for (i = 0U; i < 300U; ++i) {
+        char id[SPOTIFY_ID_CAP];
+        char name[SPOTIFY_NAME_CAP];
+
+        (void)snprintf(id, sizeof(id), "AlMany%u", i);
+        (void)snprintf(name, sizeof(name), "%s %u", (i % 2U == 0U) ? "Mass" : "The Mass", i);
+        y57_album(&al[i], id, name, "Crowd", "2000-01-01", false);
+    }
+    y57_save(dir, TUI_WEB_ARTIST_ALBUMS, "ArCrowd", al, 300U, platform_unix_time_s());
+    memset(&idx, 0, sizeof(idx));
+    CHECK(li_index_build(&idx, NULL, dir) && idx.count == 300U);
+    n = li_index_search(&idx, "mass", hits, 200U);
+    CHECK(n == 200U);
+    for (i = 0U; i < 150U; ++i) {
+        CHECK(strncmp(hits[i].name, "Mass", 4U) == 0); /* the 150 whose name starts with it first */
+    }
+    CHECK(strncmp(hits[150].name, "The Mass", 8U) == 0);
+    n = li_index_search(&idx, "mass", hits, 300U);
+    CHECK(n == 300U);
+    n = li_index_search(&idx, "mass 29", hits, 300U); /* 29, 129, 229 and 290..299 */
+    CHECK(n == 3U + 10U);
+    li_index_free(&idx);
+    free(al);
+    free(hits);
+    (void)platform_remove_dir_recursive(base);
+}
+
+static int y57_visit(tui_web_kind_t kind, const char *id, void *ctx)
+{
+    unsigned *seen = (unsigned *)ctx;
+
+    (void)id;
+    seen[kind] += 1U;
+    return 0;
+}
+
+static int y57_visit_first(tui_web_kind_t kind, const char *id, void *ctx)
+{
+    (void)kind;
+    (void)id;
+    ++*(unsigned *)ctx;
+    return 1;
+}
+
+static void test_y57_cache_visit(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    char path[SPOTIC_PATH_CAP];
+    unsigned seen[TUI_WEB_KIND_COUNT];
+    unsigned stopped = 0U;
+
+    w55_dirs("y57_visit", base, sizeof(base), dir, sizeof(dir));
+    memset(seen, 0, sizeof(seen));
+    CHECK(web_cache_visit(dir, y57_visit, seen) == SPOTIFY_OK && seen[TUI_WEB_ARTIST_ALBUMS] == 0U); /* no directory yet */
+    y57_files(dir, platform_unix_time_s());
+    make_path(path, sizeof(path), dir, "albums_Bad Id.json");
+    CHECK(write_file(path, "{}"));
+    make_path(path, sizeof(path), dir, "readme.txt");
+    CHECK(write_file(path, "x"));
+    make_path(path, sizeof(path), dir, "tracks_AlAbbey.json.tmp");
+    CHECK(write_file(path, "x"));
+    memset(seen, 0, sizeof(seen));
+    CHECK(web_cache_visit(dir, y57_visit, seen) == SPOTIFY_OK);
+    CHECK(seen[TUI_WEB_ARTIST_ALBUMS] == 3U && seen[TUI_WEB_ALBUM_TRACKS] == 2U && seen[TUI_WEB_PLAYLIST_ITEMS] == 1U &&
+          seen[TUI_WEB_SHOW_EPISODES] == 1U && seen[TUI_WEB_ARTISTS] == 0U && seen[TUI_WEB_SEARCH] == 0U);
+    CHECK(web_cache_visit(dir, y57_visit_first, &stopped) == SPOTIFY_OK && stopped == 1U); /* a non-zero return stops */
+    CHECK(web_cache_visit("", y57_visit, seen) == SPOTIFY_ERR_USAGE && web_cache_visit(NULL, y57_visit, seen) == SPOTIFY_ERR_USAGE);
+    CHECK(web_cache_visit(dir, NULL, seen) == SPOTIFY_ERR_USAGE);
+    (void)platform_remove_dir_recursive(base);
+}
+
+/** An app with the library and the saved lists of the tests, a roomy terminal and the key that opens the popup ready to press. */
+static void y57_app(tui_app_t *app, const char *dir, int64_t fetched, unsigned cols, unsigned rows, bool ascii)
+{
+    library_store_t lib;
+
+    y57_files(dir, fetched);
+    y57_library(&lib);
+    v43_app_init(app, cols, rows, ascii);
+    tui_app_set_library(app, &lib, NULL);
+    tui_views_set_cache_dir(&app->views, dir);
+}
+
+static tui_input_event_t key_utf8(const char *text)
+{
+    tui_input_event_t ev = key_of(TUI_KEY_CHAR);
+
+    ev.utf8_len = (uint8_t)strlen(text);
+    memcpy(ev.utf8, text, ev.utf8_len);
+    return ev;
+}
+
+/** Types `text` into the popup, one key at a time (a space is the Space key). */
+static void y57_type(tui_app_t *app, const char *text)
+{
+    size_t i;
+
+    for (i = 0U; text[i] != '\0'; ++i) {
+        if (text[i] == ' ') {
+            CHECK(press_none(app, key_of(TUI_KEY_SPACE)));
+        } else {
+            CHECK(press_none(app, key_char(text[i])));
+        }
+    }
+}
+
+static void test_y57_popup(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    tui_app_t app;
+    tui_scmd_t cmd;
+    tui_input_event_t ev;
+    size_t i;
+
+    w55_dirs("y57_popup", base, sizeof(base), dir, sizeof(dir));
+    y57_app(&app, dir, platform_unix_time_s() - 30 * 86400, 100U, 30U, false);
+
+    /* G opens the popup; there is no index yet, so it waits for the loop (which draws "Indexing..." first). */
+    CHECK(!app.quick.open && !tui_views_index_ready(&app.views));
+    CHECK(press_none(&app, key_char('g')));
+    CHECK(app.quick.open && app.quick.indexing && !tui_views_index_ready(&app.views) && app.dirty);
+    CHECK(app.quick.count == 0U && app.quick.text[0] == '\0');
+    CHECK(tui_app_pump_index(&app) && tui_views_index_ready(&app.views) && !app.quick.indexing);
+    CHECK(!tui_app_pump_index(&app)); /* nothing to do any more */
+    CHECK(app.quick.open && app.quick.count == 0U); /* an empty query has no results */
+
+    /* Every printable key is text: no shortcut fires (Q does not quit, H is not Help, Y does not sync). */
+    y57_type(&app, "qhsytxdaprcef/");
+    CHECK(!app.should_quit && !app.help_open && !tui_library_sync_active(&app) && app.modal.kind == TUI_MODAL_NONE);
+    CHECK(app.section == TUI_SECTION_ARTISTS && strcmp(app.quick.text, "qhsytxdaprcef/") == 0 && app.quick.count == 0U);
+    for (i = 0U; i < 14U; ++i) {
+        CHECK(press_none(&app, key_of(TUI_KEY_BACKSPACE)));
+    }
+    CHECK(app.quick.text[0] == '\0' && app.quick.count == 0U);
+
+    /* The results follow the text, key by key. */
+    y57_type(&app, "ab");
+    CHECK(app.quick.count == 4U && strcmp(app.quick.text, "ab") == 0); /* two albums + two tracks that name Abbey Road */
+    y57_type(&app, "bey");
+    CHECK(app.quick.count == 4U);
+    y57_type(&app, "x");
+    CHECK(app.quick.count == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_BACKSPACE)) && app.quick.count == 4U);
+    for (i = 0U; i < 5U; ++i) {
+        CHECK(press_none(&app, key_of(TUI_KEY_BACKSPACE)));
+    }
+    CHECK(app.quick.text[0] == '\0' && app.quick.count == 0U);
+    ev = key_utf8("\xC3\xA8"); /* è */
+    CHECK(press_none(&app, ev) && app.quick.count > 0U); /* "e" in a name: found without the accent */
+    CHECK(press_none(&app, key_of(TUI_KEY_BACKSPACE)) && app.quick.count == 0U);
+
+    /* Selection: Up and Down stay inside the list, Tab does nothing. */
+    y57_type(&app, "abbey");
+    CHECK(app.quick.selected == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_UP)) && app.quick.selected == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_DOWN)) && app.quick.selected == 1U);
+    CHECK(press_none(&app, key_of(TUI_KEY_LEFT)) && app.quick.selected == 1U); /* moving the text cursor keeps the results */
+    CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && app.quick.selected == 3U);
+    CHECK(press_none(&app, key_of(TUI_KEY_DOWN)) && app.quick.selected == 3U);
+    CHECK(press_none(&app, key_of(TUI_KEY_PGUP)) && app.quick.selected == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_TAB)) && app.quick.open);
+    CHECK(press_none(&app, key_of(TUI_KEY_LEFT)) && press_none(&app, key_of(TUI_KEY_HOME)) && press_none(&app, key_of(TUI_KEY_END)));
+
+    /* F1 opens Help over the popup; the popup is still there afterwards. */
+    CHECK(press_none(&app, key_of(TUI_KEY_F1)) && app.help_open && app.quick.open);
+    CHECK(press_none(&app, key_char('g')) && press_none(&app, key_of(TUI_KEY_DOWN)) && app.quick.selected == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.help_open && app.quick.open && strcmp(app.quick.text, "abbey") == 0);
+
+    /* Esc closes it and forgets the text; the index stays for the next time. */
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.quick.open && app.quick.text[0] == '\0' && app.quick.count == 0U);
+    CHECK(tui_views_index_ready(&app.views) && app.section == TUI_SECTION_ARTISTS);
+    CHECK(press_none(&app, key_char('g')) && app.quick.open && !app.quick.indexing); /* no waiting this time */
+    CHECK(app.quick.count == 0U);
+    y57_type(&app, "abbey");
+    CHECK(app.quick.count == 4U);
+    /* A list saved while the popup is open does not take the index away from it (it is never built again under the
+     * popup): the drop waits for the popup to close. */
+    tui_views_index_drop(&app.views);
+    CHECK(tui_views_index_ready(&app.views) && app.views.index_stale);
+    y57_type(&app, "x");
+    CHECK(!app.quick.indexing && app.quick.count == 0U && !tui_app_pump_index(&app)); /* searched at once */
+    CHECK(press_none(&app, key_of(TUI_KEY_BACKSPACE)) && app.quick.count == 4U);
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !tui_views_index_ready(&app.views) && !app.views.index_stale);
+    /* The next G builds it again, and Enter waits for it (there is nothing to go to yet). */
+    CHECK(press_none(&app, key_char('g')) && app.quick.indexing);
+    y57_type(&app, "abbey");
+    CHECK(app.quick.indexing && app.quick.count == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && app.quick.open && app.section == TUI_SECTION_ARTISTS); /* not yet */
+    CHECK(tui_app_pump_index(&app) && app.quick.count == 4U && !app.quick.indexing);
+    for (i = 0U; i < 5U; ++i) {
+        CHECK(press_none(&app, key_of(TUI_KEY_BACKSPACE)));
+    }
+    CHECK(app.quick.text[0] == '\0' && app.quick.count == 0U);
+
+    /* Ctrl+C still quits. */
+    CHECK(press_none(&app, key_of(TUI_KEY_CTRL_C)) && app.should_quit);
+    app.should_quit = false;
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)));
+
+    /* G is a letter where text is typed, and what Y is with the search results open. */
+    CHECK(press_none(&app, key_char('g')) && app.quick.open);
+    CHECK(press_none(&app, key_char('g')) && app.quick.open && strcmp(app.quick.text, "g") == 0); /* text in the popup */
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.quick.open);
+    CHECK(press_none(&app, key_char('f')) && app.search.mode == TUI_SEARCH_INPUT);
+    CHECK(press_none(&app, key_char('g')) && app.search.mode == TUI_SEARCH_INPUT && !app.quick.open); /* a letter in the box */
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && app.search.mode == TUI_SEARCH_OFF);
+    app.search.mode = TUI_SEARCH_RESULTS; /* with results on screen, like Y: the search closes and the popup opens */
+    CHECK(press_none(&app, key_char('g')) && app.search.mode == TUI_SEARCH_OFF && app.quick.open);
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.quick.open);
+    CHECK(press_none(&app, key_char('d')) && app.modal.kind == TUI_MODAL_ADD);
+    CHECK(press_none(&app, key_char('g')) && !app.quick.open && app.modal.kind == TUI_MODAL_ADD); /* text in the dialog */
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && app.modal.kind == TUI_MODAL_NONE);
+    CHECK(press_none(&app, key_of(TUI_KEY_F1)) && press_none(&app, key_char('g')) && !app.quick.open);
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.help_open);
+    (void)cmd;
+    tui_app_free(&app);
+    (void)platform_remove_dir_recursive(base);
+}
+
+static void test_y57_enter(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    tui_app_t app;
+    tui_scmd_t cmd;
+    const tui_nav_t *nav;
+    char toast[TUI_SOLOIST_ERROR_CAP];
+
+    w55_dirs("y57_enter", base, sizeof(base), dir, sizeof(dir));
+    y57_app(&app, dir, platform_unix_time_s() - 30 * 86400, 100U, 30U, false); /* copies a month old: past the TTL */
+
+    /* A track of an album: the album opens under its artist with the cursor on the track, and nothing is asked of
+     * Spotify although the copies are expired. It does not play. */
+    CHECK(press_none(&app, key_char('g')) && tui_app_pump_index(&app));
+    y57_type(&app, "come together");
+    CHECK(app.quick.count == 2U);
+    if (app.quick.hits[app.quick.selected].place != LI_IN_ALBUM) {
+        CHECK(press_none(&app, key_of(TUI_KEY_DOWN)));
+    }
+    CHECK(app.quick.hits[app.quick.selected].place == LI_IN_ALBUM);
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)));
+    CHECK(!app.quick.open && app.section == TUI_SECTION_ARTISTS && app.focus == TUI_FOCUS_RIGHT);
+    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+    CHECK(nav->level == 3U && strcmp(nav->open_id[0], "ArBeatles") == 0 && strcmp(nav->open_id[1], "AlAbbey") == 0);
+    CHECK(app.views.outbox_count == 0U && nav->open_idx[0] == 0U && nav->open_idx[1] == 0U);
+    CHECK(w55_right_on(&app, TUI_SECTION_ARTISTS, 0U));
+    {
+        const tui_dataset_t *tracks = w55_ds(&app, TUI_WEB_ALBUM_TRACKS, "AlAbbey");
+
+        CHECK(tracks != NULL && tracks->state == TUI_DS_READY && tracks->count == 2U && !tracks->has_next);
+    }
+
+    /* The same song in the playlist: Playlists, level 2, cursor on the song. */
+    CHECK(press_none(&app, key_char('g')) && !app.quick.indexing); /* the index is still there */
+    y57_type(&app, "come together");
+    if (app.quick.hits[app.quick.selected].place != LI_IN_PLAYLIST) {
+        CHECK(press_none(&app, key_of(TUI_KEY_DOWN)));
+    }
+    CHECK(app.quick.hits[app.quick.selected].place == LI_IN_PLAYLIST);
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && !app.quick.open && app.section == TUI_SECTION_PLAYLISTS);
+    nav = tui_views_nav(&app.views, TUI_SECTION_PLAYLISTS);
+    CHECK(nav->level == 2U && strcmp(nav->open_id[0], "PlRoad") == 0 && app.views.outbox_count == 0U);
+    CHECK(w55_right_on(&app, TUI_SECTION_PLAYLISTS, 0U));
+
+    /* An episode of a show, a hidden playlist, an artist, a podcast. */
+    CHECK(press_none(&app, key_char('g')));
+    y57_type(&app, "egg");
+    CHECK(app.quick.count == 1U && press_none(&app, key_of(TUI_KEY_ENTER)) && app.section == TUI_SECTION_PODCASTS);
+    nav = tui_views_nav(&app.views, TUI_SECTION_PODCASTS);
+    CHECK(nav->level == 2U && strcmp(nav->open_id[0], "ShCook") == 0 && app.views.outbox_count == 0U);
+    CHECK(w55_right_on(&app, TUI_SECTION_PODCASTS, 1U));
+    CHECK(press_none(&app, key_char('g')));
+    y57_type(&app, "hidden");
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && app.section == TUI_SECTION_PLAYLISTS);
+    nav = tui_views_nav(&app.views, TUI_SECTION_PLAYLISTS);
+    CHECK(nav->level == 2U && strcmp(nav->open_id[0], "PlHid") == 0 && nav->open_restricted && app.views.outbox_count == 0U);
+    CHECK(press_none(&app, key_char('g')));
+    y57_type(&app, "zed");
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && app.section == TUI_SECTION_ARTISTS);
+    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+    CHECK(nav->level == 2U && strcmp(nav->open_id[0], "ArZed") == 0 && app.views.outbox_count == 0U);
+    CHECK(w55_ds(&app, TUI_WEB_ARTIST_ALBUMS, "ArZed") != NULL && w55_ds(&app, TUI_WEB_ARTIST_ALBUMS, "ArZed")->count == 1U);
+
+    /* An album listed under an artist the artist only appears on, found by its other place. */
+    CHECK(press_none(&app, key_char('g')));
+    y57_type(&app, "love songs");
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && app.section == TUI_SECTION_ARTISTS);
+    nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+    CHECK(nav->level == 3U && strcmp(nav->open_id[0], "ArBeatles") == 0 && strcmp(nav->open_id[1], "AlLove") == 0);
+
+    /* A track whose album no saved artist lists: it plays, a message says why, and nothing opens. */
+    CHECK(press_none(&app, key_char('g')));
+    y57_type(&app, "lonely");
+    CHECK(app.quick.count == 1U);
+    CHECK(press(&app, key_of(TUI_KEY_ENTER), &cmd) && cmd.kind == TUI_SCMD_PLAY_URI && strcmp(cmd.uri, "spotify:track:TrOrph") == 0);
+    CHECK(!app.quick.open && app.section == TUI_SECTION_ARTISTS && nav->level == 3U);
+    (void)snprintf(toast, sizeof(toast), "%s", app.toast);
+    CHECK(app.toast_until_ms != 0U && strstr(toast, "Artist of this album not found") != NULL);
+
+    /* Enter with no result does nothing; the popup stays. */
+    CHECK(press_none(&app, key_char('g')));
+    y57_type(&app, "zzzz");
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && app.quick.open);
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && !app.quick.open);
+    tui_app_free(&app);
+    (void)platform_remove_dir_recursive(base);
+}
+
+static void test_y57_index_is_dropped(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    tui_app_t app;
+    library_store_t lib;
+    spotify_artist_t extra;
+    tui_focus_t focus = TUI_FOCUS_LEFT;
+
+    w55_dirs("y57_drop", base, sizeof(base), dir, sizeof(dir));
+    y57_app(&app, dir, platform_unix_time_s(), 100U, 30U, false);
+
+    /* A change of the library drops the index... */
+    CHECK(tui_views_index_build(&app.views) && tui_views_index_ready(&app.views));
+    library_store_init(&lib);
+    memset(&extra, 0, sizeof(extra));
+    (void)snprintf(extra.id, sizeof(extra.id), "%s", "ArNew");
+    (void)snprintf(extra.name, sizeof(extra.name), "%s", "New Band");
+    CHECK(library_store_clone(&lib, &app.library) && library_store_add_artist(&lib, &extra) == LIBRARY_ADD_NEW);
+    tui_views_load_library(&app.views, &lib, 0U);
+    CHECK(!tui_views_index_ready(&app.views));
+    CHECK(tui_views_index_build(&app.views));
+    {
+        li_hit_t hit;
+
+        CHECK(li_index_search(&app.views.index, "new band", &hit, 1U) == 1U && hit.type == LI_ARTIST);
+    }
+    /* ... so does removing an entry... */
+    CHECK(tui_views_remove_root_item(&app.views, TUI_SECTION_ARTISTS, 0U, &focus) && !tui_views_index_ready(&app.views));
+    /* ... and so does a list that is saved (a page arrived). */
+    CHECK(tui_views_index_build(&app.views));
+    {
+        tui_open_target_t target;
+
+        memset(&target, 0, sizeof(target));
+        target.kind = TUI_OPEN_SHOW;
+        (void)snprintf(target.id, sizeof(target.id), "%s", "ShFresh"); /* no copy on disk: the first page is asked */
+        (void)snprintf(target.name, sizeof(target.name), "%s", "Fresh");
+        (void)tui_views_open(&app.views, &target, &focus, 0U);
+        CHECK(tui_views_index_ready(&app.views) && app.views.outbox_count == 1U); /* asking is not saving */
+        CHECK(v43_feed(&app, TUI_WEB_SHOW_EPISODES, "ShFresh", 0U, 2U, false));
+        CHECK(!tui_views_index_ready(&app.views));
+
+        /* A save that fails changed nothing on disk: the index stays. */
+        {
+            char file[SPOTIC_PATH_CAP];
+            char keep[SPOTIC_PATH_CAP];
+
+            CHECK(tui_views_index_build(&app.views));
+            (void)snprintf(file, sizeof(file), "%s/not_a_dir", base);
+            CHECK(platform_write_file_atomic(file, "x", 1U, true) == 0);
+            (void)snprintf(keep, sizeof(keep), "%s", app.views.cache_dir);
+            (void)snprintf(app.views.cache_dir, sizeof(app.views.cache_dir), "%s", file);
+            (void)snprintf(target.id, sizeof(target.id), "%s", "ShOther");
+            (void)tui_views_open(&app.views, &target, &focus, 0U);
+            CHECK(v43_feed(&app, TUI_WEB_SHOW_EPISODES, "ShOther", 0U, 2U, false));
+            CHECK(tui_views_index_ready(&app.views));
+            (void)snprintf(app.views.cache_dir, sizeof(app.views.cache_dir), "%s", keep);
+        }
+    }
+    CHECK(tui_views_index_build(&app.views) && tui_views_index_ready(&app.views));
+    tui_views_index_drop(&app.views);
+    tui_views_index_drop(&app.views);
+    CHECK(!tui_views_index_ready(&app.views));
+
+    /* Held (the popup is open): a drop waits for the release; a build meanwhile reads the files as they are now, so
+     * a drop that came before it is no reason to drop the new index at the release. */
+    tui_views_index_hold(&app.views, true);
+    CHECK(tui_views_index_build(&app.views));
+    tui_views_index_drop(&app.views);
+    CHECK(tui_views_index_ready(&app.views));
+    tui_views_index_hold(&app.views, false);
+    CHECK(!tui_views_index_ready(&app.views));
+    tui_views_index_hold(&app.views, true);
+    tui_views_index_drop(&app.views);
+    CHECK(tui_views_index_build(&app.views));
+    tui_views_index_hold(&app.views, false);
+    CHECK(tui_views_index_ready(&app.views));
+    tui_views_index_hold(&app.views, false); /* releasing twice changes nothing */
+    CHECK(tui_views_index_ready(&app.views));
+    library_store_free(&lib);
+    tui_app_free(&app);
+    (void)platform_remove_dir_recursive(base);
+}
+
+/** A copy that is older than its TTL is asked of Spotify by a normal open and used by the local one. */
+static void test_y57_old_copies(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    tui_open_target_t target;
+    tui_app_t app;
+    const int64_t old = platform_unix_time_s() - (int64_t)WEB_CACHE_TTL_S - 5 * 86400;
+    int round;
+
+    w55_dirs("y57_old", base, sizeof(base), dir, sizeof(dir));
+    y57_files(dir, old);
+    for (round = 0; round < 2; ++round) {
+        const bool local = (round == 1);
+        const tui_nav_t *nav;
+
+        memset(&target, 0, sizeof(target));
+        target.kind = TUI_OPEN_ALBUM;
+        target.local = local;
+        (void)snprintf(target.id, sizeof(target.id), "%s", "AlAbbey");
+        (void)snprintf(target.name, sizeof(target.name), "%s", "Abbey Road");
+        (void)snprintf(target.artist_id, sizeof(target.artist_id), "%s", "ArBeatles");
+        (void)snprintf(target.artist_name, sizeof(target.artist_name), "%s", "The Beatles");
+        (void)snprintf(target.want_id, sizeof(target.want_id), "%s", "TrSun");
+        w55_open_target(&app, dir, &target);
+        nav = tui_views_nav(&app.views, TUI_SECTION_ARTISTS);
+        CHECK(nav->level == 3U);
+        if (local) {
+            const tui_dataset_t *tracks = w55_ds(&app, TUI_WEB_ALBUM_TRACKS, "AlAbbey");
+            const tui_dataset_t *albums = w55_ds(&app, TUI_WEB_ARTIST_ALBUMS, "ArBeatles");
+
+            CHECK(app.views.outbox_count == 0U && !app.views.open_any_age);
+            CHECK(tracks != NULL && tracks->state == TUI_DS_READY && tracks->count == 2U && !tracks->stale);
+            CHECK(albums != NULL && albums->state == TUI_DS_READY && albums->count == 3U);
+            CHECK(w55_right_on(&app, TUI_SECTION_ARTISTS, 1U)); /* the cursor is on the wanted track */
+        } else {
+            CHECK(app.views.outbox_count == 2U); /* both copies are too old: Spotify is asked, as ever */
+        }
+        tui_app_free(&app);
+    }
+    /* A copy already in memory and expired is used as it is (the files are gone: only the memory can answer). */
+    target.local = true;
+    w55_open_target(&app, dir, &target);
+    CHECK(app.views.outbox_count == 0U);
+    (void)platform_remove_dir_recursive(dir);
+    {
+        tui_focus_t focus = TUI_FOCUS_LEFT;
+
+        (void)tui_views_open(&app.views, &target, &focus, app.now_ms + (uint64_t)WEB_CACHE_TTL_S * 1000U + 2000U);
+        CHECK(app.views.outbox_count == 0U && !app.views.open_any_age);
+        target.local = false;
+        (void)tui_views_open(&app.views, &target, &focus, app.now_ms + (uint64_t)WEB_CACHE_TTL_S * 1000U + 3000U);
+        CHECK(app.views.outbox_count == 2U); /* a normal open of an expired list asks again */
+    }
+    tui_app_free(&app);
+    (void)platform_remove_dir_recursive(base);
+}
+
+/** While another artist's albums download the local search will not open an artist or an album: it says so. */
+static void test_y57_one_artist_at_a_time(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    tui_app_t app;
+    tui_open_target_t target;
+    tui_focus_t focus = TUI_FOCUS_LEFT;
+
+    w55_dirs("y57_busy", base, sizeof(base), dir, sizeof(dir));
+    y57_app(&app, dir, platform_unix_time_s(), 100U, 30U, false);
+    memset(&target, 0, sizeof(target));
+    target.kind = TUI_OPEN_ARTIST;
+    (void)snprintf(target.id, sizeof(target.id), "%s", "ArSlow"); /* no copy: its albums are asked, and not answered */
+    (void)snprintf(target.name, sizeof(target.name), "%s", "Slow Band");
+    app.section = tui_views_open(&app.views, &target, &focus, 0U);
+    CHECK(app.views.outbox_count == 1U && app.section == TUI_SECTION_ARTISTS);
+    app.views.outbox_count = 0U;
+    app.section = TUI_SECTION_PLAYLISTS;
+    CHECK(press_none(&app, key_char('g')) && tui_app_pump_index(&app));
+    y57_type(&app, "help");
+    CHECK(app.quick.count == 1U && app.quick.hits[0].place == LI_IN_ARTIST);
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)));
+    CHECK(app.quick.open && app.section == TUI_SECTION_PLAYLISTS && app.views.outbox_count == 0U); /* nothing changed */
+    CHECK(app.toast_until_ms != 0U && strstr(app.toast, "Slow Band") != NULL && strstr(app.toast, "still downloading") != NULL);
+    /* The albums of the same artist can be opened again, and what is not an artist is not affected. */
+    CHECK(press_none(&app, key_of(TUI_KEY_ESC)) && press_none(&app, key_char('g')));
+    y57_type(&app, "cooking");
+    CHECK(press_none(&app, key_of(TUI_KEY_ENTER)) && !app.quick.open && app.section == TUI_SECTION_PODCASTS);
+    tui_app_free(&app);
+    (void)platform_remove_dir_recursive(base);
+}
+
+static void test_y57_popup_list(void)
+{
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    spotify_album_t *al = (spotify_album_t *)calloc(300U, sizeof(*al));
+    tui_app_t app;
+    unsigned i;
+    unsigned x;
+    unsigned y;
+    unsigned w;
+    unsigned h;
+    unsigned rows;
+    tui_scmd_t cmd;
+
+    CHECK(al != NULL);
+    if (al == NULL) {
+        return;
+    }
+    w55_dirs("y57_list", base, sizeof(base), dir, sizeof(dir));
+    for (i = 0U; i < 300U; ++i) {
+        char id[SPOTIFY_ID_CAP];
+        char name[SPOTIFY_NAME_CAP];
+
+        (void)snprintf(id, sizeof(id), "AlMany%u", i);
+        (void)snprintf(name, sizeof(name), "Mass %u", i);
+        y57_album(&al[i], id, name, "Crowd", "2000-01-01", false);
+    }
+    y57_save(dir, TUI_WEB_ARTIST_ALBUMS, "ArCrowd", al, 300U, platform_unix_time_s());
+    free(al);
+    v43_app_init(&app, 80U, 24U, false);
+    s51_set_empty_library(&app, NULL);
+    tui_views_set_cache_dir(&app.views, dir);
+    CHECK(press_none(&app, key_char('g')) && tui_app_pump_index(&app));
+    y57_type(&app, "mass");
+    CHECK(app.quick.count == TUI_QUICK_MAX_HITS); /* 300 match, 200 are kept */
+    tui_quick_geometry(80U, 24U, &x, &y, &w, &h, &rows);
+    CHECK(w == 76U && h == 20U && rows == 15U && x == 2U && y == 2U && app.quick.viewport == rows);
+    {
+        unsigned bx;
+        unsigned by;
+        unsigned bw;
+        unsigned bh;
+        unsigned brows;
+
+        tui_quick_geometry(200U, 60U, &bx, &by, &bw, &bh, &brows); /* a big terminal: the popup does not grow past 100 x 24 */
+        CHECK(bw == 100U && bh == 24U && brows == 19U && bx == 50U && by == 18U);
+        tui_quick_geometry(60U, 16U, &bx, &by, &bw, &bh, &brows);
+        CHECK(bw == 56U && bh == 12U && brows == 7U && bx == 2U && by == 2U);
+        tui_quick_geometry(105U, 29U, &bx, &by, &bw, &bh, &brows); /* the very edge of both limits */
+        CHECK(bw == 100U && bh == 24U && bx == 2U && by == 2U);
+        tui_quick_geometry(104U, 28U, &bx, &by, &bw, &bh, &brows);
+        CHECK(bw == 100U && bh == 24U && bx == 2U && by == 2U);
+        tui_quick_geometry(103U, 27U, &bx, &by, &bw, &bh, &brows);
+        CHECK(bw == 99U && bh == 23U && bx == 2U && by == 2U);
+    }
+    for (i = 0U; i < 500U; ++i) {
+        (void)press(&app, key_of(TUI_KEY_DOWN), &cmd);
+        CHECK(app.quick.selected >= app.quick.scroll_top && app.quick.selected < app.quick.scroll_top + app.quick.viewport);
+    }
+    CHECK(app.quick.selected == TUI_QUICK_MAX_HITS - 1U);
+    for (i = 0U; i < 500U; ++i) {
+        (void)press(&app, key_of(TUI_KEY_PGUP), &cmd);
+        CHECK(app.quick.selected >= app.quick.scroll_top && app.quick.selected < app.quick.scroll_top + app.quick.viewport);
+    }
+    CHECK(app.quick.selected == 0U && app.quick.scroll_top == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && app.quick.selected == rows - 1U && app.quick.scroll_top == 0U);
+    CHECK(press_none(&app, key_of(TUI_KEY_PGDN)) && app.quick.selected == 2U * (rows - 1U));
+    /* A smaller terminal keeps the selection in view. */
+    tui_app_resize(&app, 60U, 16U);
+    tui_quick_geometry(60U, 16U, &x, &y, &w, &h, &rows);
+    CHECK(rows == 7U && app.quick.viewport == rows);
+    CHECK(app.quick.selected >= app.quick.scroll_top && app.quick.selected < app.quick.scroll_top + app.quick.viewport);
+    tui_app_free(&app);
+    (void)platform_remove_dir_recursive(base);
+}
+
+static void test_y57_render(void)
+{
+    static const unsigned sizes[3][2] = {{120U, 30U}, {80U, 24U}, {60U, 16U}};
+    char base[SPOTIC_PATH_CAP];
+    char dir[SPOTIC_PATH_CAP];
+    unsigned s;
+    int ascii;
+
+    w55_dirs("y57_render", base, sizeof(base), dir, sizeof(dir));
+    for (ascii = 0; ascii < 2; ++ascii) {
+        for (s = 0U; s < 3U; ++s) {
+            tui_app_t app;
+            tui_screen_t scr;
+
+            y57_app(&app, dir, platform_unix_time_s(), sizes[s][0], sizes[s][1], ascii != 0);
+            CHECK(tui_screen_init(&scr, sizes[s][0], sizes[s][1]) == 0);
+            CHECK(press_none(&app, key_char('g')));
+            tui_render(&app, &scr, 1000U);
+            CHECK(any_row_has(&scr, "Find in saved lists") && any_row_has(&scr, "Indexing the saved lists..."));
+            /* The menu lights "(G)o To:" (and only it: not "(F)ind", not the section underneath). */
+            CHECK(cell_at(&scr, 11U, 1U)->style.attr == TUI_ATTR_REVERSE && cell_at(&scr, 18U, 1U)->style.attr == TUI_ATTR_REVERSE);
+            CHECK(cell_at(&scr, 19U, 1U)->style.attr == TUI_ATTR_NONE && cell_at(&scr, 2U, 1U)->style.attr == TUI_ATTR_NONE);
+            CHECK(cell_at(&scr, 2U, 2U)->style.attr == TUI_ATTR_NONE || sizes[s][0] < 100U); /* (the popup covers it when narrow) */
+            CHECK(tui_app_pump_index(&app));
+            tui_render(&app, &scr, 1000U);
+            CHECK(any_row_has(&scr, "Type to search everything saved") && !any_row_has(&scr, "Indexing"));
+            y57_type(&app, "abbey");
+            tui_render(&app, &scr, 1000U);
+            CHECK(any_row_has(&scr, "Find: ") && any_row_has(&scr, "4 results") && any_row_has(&scr, "[Album]"));
+            CHECK(any_row_has(&scr, "Abbey Road") && any_row_has(&scr, "[Track]") && any_row_has(&scr, "Come Together"));
+            CHECK(any_row_has(&scr, ascii ? "Abbey Road - The Beatles" : "Abbey Road \xE2\x80\x94 The Beatles") || sizes[s][0] < 70U);
+            CHECK(any_row_has(&scr, "Go to") && any_row_has(&scr, "Close"));
+            y57_type(&app, "zzz");
+            tui_render(&app, &scr, 1000U);
+            CHECK(any_row_has(&scr, "No results for \"abbeyzzz\""));
+            CHECK(press_none(&app, key_of(TUI_KEY_ESC)));
+            tui_render(&app, &scr, 1000U);
+            CHECK(!any_row_has(&scr, "Find in saved lists"));
+            tui_screen_free(&scr);
+            tui_app_free(&app);
+        }
+    }
+    /* One result reads "1 result"; a long name is cut, never overflows the box. */
+    {
+        tui_app_t app;
+        tui_screen_t scr;
+
+        y57_app(&app, dir, platform_unix_time_s(), 80U, 24U, false);
+        CHECK(tui_screen_init(&scr, 80U, 24U) == 0);
+        CHECK(press_none(&app, key_char('g')) && tui_app_pump_index(&app));
+        y57_type(&app, "lonely");
+        tui_render(&app, &scr, 1000U);
+        CHECK(any_row_has(&scr, "1 result") && !any_row_has(&scr, "1 results"));
+        tui_screen_free(&scr);
+        tui_app_free(&app);
+    }
+    (void)platform_remove_dir_recursive(base);
+}
+
+static void test_y57_key_decoding(void)
+{
+    EXPECT_DROP("\x06", 1); /* Ctrl+F is no key of ours: terminals keep it for their own search */
+    EXPECT_DROP("\x07", 1); /* the other control keys are dropped too */
+}
+
+static void run_iteration_5_7_tests(void)
+{
+    test_y57_fold();
+    test_y57_index();
+    test_y57_index_many();
+    test_y57_cache_visit();
+    test_y57_popup();
+    test_y57_enter();
+    test_y57_index_is_dropped();
+    test_y57_old_copies();
+    test_y57_one_artist_at_a_time();
+    test_y57_popup_list();
+    test_y57_render();
+    test_y57_key_decoding();
+}
+
 int main(int argc, char **argv)
 {
     const int child_rc = child_main(argc, argv);
@@ -15307,6 +16318,7 @@ int main(int argc, char **argv)
     run_iteration_5_3_tests();
     run_iteration_5_5_tests();
     run_iteration_5_6_tests();
+    run_iteration_5_7_tests();
     test_one_artist_download_at_a_time();
     test_loading_row_is_kept_at_the_bottom();
     test_loading_row_of_the_left_panel();

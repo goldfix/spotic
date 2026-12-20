@@ -472,7 +472,7 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 
 ```text
 ╭───────────────────────┬──────────────────────────────────────────────╮
-│ (F)ind / Search:      │ Artists                                      │
+│ (F)ind / (G)o To:     │ Artists                                      │
 │ (A)rtist - (P)laylist │     01:12 | Title | 02:54 | ▶ | SHF:OFF | RPT:OFF
 │ Pod(C)ast - (R)adio   │                                              │
 ├───────────────────────┼──────────────────────────────────────────────┤
@@ -497,6 +497,7 @@ Run `spotic` with no command in a real terminal (Windows Terminal, conhost, xter
 | `Y` | Sync the local library from Spotify (see [Local library](#local-library-and-sync)); from the search results it closes the search first; in the search box it is a letter |
 | `A` `P` `C` `R` | Artists, Playlists, Podcasts, Radio (focus returns to the left panel). `A` in Artists (level 1) or `R` in Radio again switches the artists between A-Z order (the default; the title reads `Artists (A-Z)`) and the order of the local library; the choice is shared by the two sections |
 | `F` or `/` | Open the search box (see below); from the results, go back to the box with the same text |
+| `G` | Go to anything saved: opens the local search, which finds anything you have saved (the library and every saved list) as you type, with no request to Spotify (see [Find in saved lists](#find-in-saved-lists-g)); with the Spotify search results open it closes them first; in the `Search:` box, in the popup and in the dialogs `G` is a letter |
 | `Tab` | Move the focus between the two panels |
 | `Up` `Down` | Move the cursor of the focused panel by one row (nothing is played or fetched, except the next page near the end of what is loaded) |
 | `PgUp` `PgDn` | Move it by one visible page |
@@ -549,7 +550,7 @@ from the start. In memory at most 32 lists are kept besides the files.
   says that the list kept changing (Esc and Enter ask again). A file without a total (every file saved by an earlier
   version) is not believed and is downloaded again. Not seen: an item added and another removed during the same
   download, on opposite sides of a page boundary, leave the total as it was.
-- A list that Spotify has more of than `spotic` takes (the 2000 items of a list, the first 100 albums the artist appears
+- A list that Spotify has more of than `spotic` takes (the 2000 items of a list, the first 500 albums the artist appears
   on) is saved as final but not `complete`.
 - If Spotify cannot be asked (HTTP 429 block, no network, an error) and there is a **whole** saved copy, even an expired
   one, you get that copy with a message (`Showing the copy saved 10 days ago. ...`) instead of an error panel. A half
@@ -565,7 +566,7 @@ from the start. In memory at most 32 lists are kept besides the files.
   for a playlist whose items cannot be listed, and at level 1 (use `Y` there).
 - A saved file is only a copy: it is read as untrusted input (at most 8 MiB and 2000 items, ids validated as Base62, texts
   sanitized, URIs rebuilt) and a damaged or edited file is ignored and downloaded again; no error is shown. Delete the
-  folder, or one file, to forget them. At most 300 files are kept (the oldest go first).
+  folder, or one file, to forget them. At most 1000 files are kept (the oldest go first).
 
 `Y` starts the sync from any section and level (the keys `Q` and `Ctrl+C` still quit; everything else waits until it
 finishes, and a box shows `Fetching Artists... (50 loaded)`, then Playlists, then Podcasts). Pages are requested one at a
@@ -637,6 +638,36 @@ for; `[ Load more results ]` (the last row) asks for the next five of every type
 entity opened from the results does not have to be in your library: nothing is highlighted on the left then, `Esc` goes up
 one level at a time as usual, and the highlight appears if the list shows it later. A track that is not on the first
 pages of its album (more than 300 tracks away) leaves the cursor on `Play all`.
+
+#### Find in saved lists (`G`)
+
+`G` opens a popup that looks, while you type, through everything `spotic` has on disk: the library (artists,
+playlists, podcasts) and every list in `webcache/` (the albums of an artist, the tracks of an album, the items of a
+playlist, the episodes of a podcast), whatever the age of the copy. Nothing is asked of Spotify, so it also works while
+Spotify is rate limiting you. The first `G` builds an index in memory (the screen waits, `Indexing the saved
+lists...`; with many large files it can take a moment); it is never saved, and any list that is saved or change of the
+library drops it, so the next `G` builds it again (while the popup is open it keeps searching the index it opened
+with).
+
+Each result is `[Type] Name — context` (Artist, Album, Playlist, Podcast, Track, Episode; the context is the artists, the
+album or the playlist it is in, the show, the year). The same song in an album and in a playlist is two results.
+Letters are compared without case and without the accents of the Latin alphabets (`e`, `è`, `É` are the same; `ß` is
+`ss`); the text is looked for *inside* words and a query of several words needs all of them, in any order, in the name or
+the context (`road abbey` finds `Abbey Road`). The results whose name starts with the first word come first, then the
+others; each group is in the order artists, albums, playlists, podcasts, tracks, episodes. At most 200 are shown.
+
+| Key | What it does |
+| :--- | :--- |
+| Any printable key | Text (so `Q`, `H`, `S`... are letters while the popup is open); the results follow the text |
+| `Left` `Right` `Home` `End` `Backspace` `Delete` | Edit the text |
+| `Up` `Down` `PgUp` `PgDn` | Select a result |
+| `Enter` | Close the popup and go to the result in its place of the library (it does not play): a track opens its album under its artist with the cursor on it, a playlist item or an episode opens its playlist or show, an album opens under its artist. An old copy is used as it is (`E` downloads it again). If another artist's albums are still downloading, the result is refused with the usual message and the popup stays |
+| `Esc` | Close the popup |
+| `F1` | Help (the popup is still there when it closes); `Ctrl+C` quits |
+
+A track of an album whose artist cannot be found in the saved lists has no screen to show it: `Enter` plays it and says so.
+`G` does nothing during a library sync, and is text while a dialog is open; with Help open it does nothing; with the Spotify search results open it closes that
+search first.
 
 Before the screen opens, `spotic` checks, in this order, and stops with a message and an exit code if
 anything is wrong (the terminal is not touched): the Soloist binary (exit `2` missing, `4` expired, `3`
@@ -902,6 +933,8 @@ src/
   tui_panels.h/.c     draws the two panels of the current section (tables, status texts, markers)
   tui_search.h/.c     the search: text box editing (UTF-8), the flat list of results, what Enter does on each type
   tui_search_panel.h/.c  draws the `Search:` box and the results
+  local_index.h/.c    the index of the local search (`G`): the library and the saved lists, folding and matching (never prints, no network)
+  tui_quick.h/.c      the popup of the local search: text, results, what Enter does (pure)
   tui_render.h/.c     draws the TUI skeleton (menu, Now Playing line, footer, Help popup)
   tui_app.h/.c        TUI key map and state, Help text, main loop
   tui_preflight.h/.c  checks run before the terminal is taken over

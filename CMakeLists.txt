@@ -40,6 +40,7 @@ set(SPOTIC_CORE_SOURCES
     src/tui_modal.c
     src/tui_search.c
     src/tui_search_panel.c
+    src/tui_quick.c
     src/tui_render.c
     src/tui_app.c
     src/tui_preflight.c
@@ -50,6 +51,7 @@ set(SPOTIC_CORE_SOURCES
     src/spotify_api.c
     src/spotify_browse.c
     src/library_store.c
+    src/local_index.c
     src/web_cache.c
     src/endpoint.c
     src/uri_parser.c

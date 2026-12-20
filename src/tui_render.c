@@ -4,7 +4,9 @@
 
 #include "tui_render.h"
 
+#include "tui_modal.h"
 #include "tui_panels.h"
+#include "tui_quick.h"
 #include "tui_search_panel.h"
 
 #include "platform_tui.h"
@@ -268,15 +270,20 @@ static void tui_draw_header(const tui_app_t *app, tui_screen_t *scr, const tui_l
     char line[TUI_LINE_CAP];
     char title[SPOTIFY_NAME_CAP * 3U];
     unsigned used;
-    const bool searching = tui_search_active(&app->search); /* the section underneath is not highlighted then */
+    const bool searching = tui_search_active(&app->search);
+    const bool going = app->quick.open;
+    const bool lit = !searching && !going; /* the section underneath is not highlighted while either one is open */
 
-    tui_menu_entry(scr, lx, 1U, lw, "(F)ind / Search:", 0U, 16U, searching);
-    tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 0U, 8U, !searching && app->section == TUI_SECTION_ARTISTS);
-    if (!searching && app->section == TUI_SECTION_PLAYLISTS) {
+    tui_menu_entry(scr, lx, 1U, lw, "(F)ind / (G)o To:", 0U, 6U, searching);
+    if (going) {
+        tui_menu_entry(scr, lx, 1U, lw, "(F)ind / (G)o To:", 9U, 8U, true);
+    }
+    tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 0U, 8U, lit && app->section == TUI_SECTION_ARTISTS);
+    if (lit && app->section == TUI_SECTION_PLAYLISTS) {
         tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 11U, 10U, true);
     }
-    tui_menu_entry(scr, lx, 3U, lw, "Pod(C)ast - (R)adio", 0U, 9U, !searching && app->section == TUI_SECTION_PODCASTS);
-    if (!searching && app->section == TUI_SECTION_RADIO) {
+    tui_menu_entry(scr, lx, 3U, lw, "Pod(C)ast - (R)adio", 0U, 9U, lit && app->section == TUI_SECTION_PODCASTS);
+    if (lit && app->section == TUI_SECTION_RADIO) {
         tui_menu_entry(scr, lx, 3U, lw, "Pod(C)ast - (R)adio", 12U, 7U, true);
     }
 
@@ -307,6 +314,9 @@ static void tui_draw_footer(const tui_app_t *app, tui_screen_t *scr, const tui_l
 
     if (app->modal.kind != TUI_MODAL_NONE) {
         text = tui_modal_footer_text(app->modal.kind);
+    }
+    if (app->quick.open) {
+        text = "(Enter)Go to | (\xE2\x86\x91/\xE2\x86\x93/PgUp/PgDn)Select | (Esc)Close";
     }
 
     if (app->ascii) {
@@ -461,6 +471,75 @@ static void tui_draw_delete(const tui_app_t *app, tui_screen_t *scr)
                               k_plain, true);
 }
 
+/** One row of the local search popup: `[Type] Name - context`, the name first when the row is narrow. */
+static void tui_draw_quick_row(const tui_app_t *app, tui_screen_t *scr, unsigned x, unsigned y, unsigned w,
+                               const li_hit_t *hit, bool selected)
+{
+    const unsigned label_w = 11U; /* "[Playlist]" and a blank */
+    const char *sep = app->ascii ? " - " : " \xE2\x80\x94 ";
+    char label[16];
+    char blanks[TUI_MAX_COLS + 1U];
+    char context[LI_CONTEXT_CAP + 8U];
+    const unsigned fill = (w > TUI_MAX_COLS) ? TUI_MAX_COLS : w;
+    unsigned used;
+
+    if (selected) {
+        memset(blanks, ' ', fill);
+        blanks[fill] = '\0';
+        (void)tui_screen_put_text(scr, x, y, fill, blanks, k_active, false);
+    }
+    (void)snprintf(label, sizeof(label), "[%s]", li_type_label(hit->type));
+    (void)tui_screen_put_text(scr, x, y, label_w - 1U, label, selected ? k_active : k_focus, false);
+    if (w <= label_w) {
+        return;
+    }
+    used = tui_screen_put_text(scr, x + label_w, y, w - label_w, hit->name, selected ? k_active : k_plain, true);
+    if (hit->context[0] != '\0' && used < w - label_w && tui_display_width(hit->name) <= w - label_w) {
+        (void)snprintf(context, sizeof(context), "%s%s", sep, hit->context);
+        (void)tui_screen_put_text(scr, x + label_w + used, y, w - label_w - used, context, selected ? k_active : k_dim, true);
+    }
+}
+
+/** The local search popup (G): the box, the results as they are typed and a line that says what is going on. */
+static void tui_draw_quick(const tui_app_t *app, tui_screen_t *scr)
+{
+    const tui_quick_t *q = &app->quick;
+    char status[TUI_LINE_CAP];
+    char shown[TUI_QUICK_TEXT_MAX + 8U];
+    unsigned x;
+    unsigned y;
+    unsigned w;
+    unsigned h;
+    unsigned rows;
+    unsigned i;
+    const unsigned label_w = 6U; /* "Find: " */
+
+    tui_quick_geometry(scr->cols, scr->rows, &x, &y, &w, &h, &rows);
+    if (w < 24U || h < 8U) {
+        return;
+    }
+    tui_screen_box(scr, x, y, w, h, k_focus, true);
+    (void)tui_screen_put_text(scr, x + 2U, y, w - 4U, " Find in saved lists ", k_focus, true);
+    (void)tui_screen_put_text(scr, x + 2U, y + 1U, label_w, "Find: ", k_bold, false);
+    tui_text_field_draw(scr, x + 2U + label_w, y + 1U, w - 4U - label_w, q->text, q->cursor, true, NULL);
+    tui_screen_hline(scr, x + 1U, y + 2U, w - 2U, k_dim);
+    for (i = 0U; i < rows && q->scroll_top + i < q->count; ++i) {
+        tui_draw_quick_row(app, scr, x + 2U, y + 3U + i, w - 4U, &q->hits[q->scroll_top + i], q->scroll_top + i == q->selected);
+    }
+    if (q->indexing) {
+        (void)snprintf(status, sizeof(status), "%s", "Indexing the saved lists...");
+    } else if (q->text[0] == '\0') {
+        (void)snprintf(status, sizeof(status), "%s", "Type to search everything saved (library and lists)");
+    } else if (q->count == 0U) {
+        (void)tui_fit_text(q->text, (w > 30U) ? w - 30U : 1U, shown, sizeof(shown));
+        (void)snprintf(status, sizeof(status), "No results for \"%s\"", shown);
+    } else {
+        (void)snprintf(status, sizeof(status), "%u result%s%s", (unsigned)q->count, (q->count == 1U) ? "" : "s",
+                       (q->count >= TUI_QUICK_MAX_HITS) ? " (the first ones; type more to narrow)" : "");
+    }
+    (void)tui_screen_put_text(scr, x + 2U, y + h - 2U, w - 4U, status, k_dim, true);
+}
+
 void tui_render(const tui_app_t *app, tui_screen_t *scr, uint64_t now_ms)
 {
     tui_layout_t lay;
@@ -486,6 +565,9 @@ void tui_render(const tui_app_t *app, tui_screen_t *scr, uint64_t now_ms)
         tui_draw_add(app, scr);
     } else if (app->modal.kind == TUI_MODAL_DELETE) {
         tui_draw_delete(app, scr);
+    }
+    if (app->quick.open) {
+        tui_draw_quick(app, scr);
     }
     if (app->help_open) {
         tui_draw_help(app, scr);

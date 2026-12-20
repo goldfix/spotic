@@ -74,14 +74,14 @@ MUTANTS = [
     # --- what tui_views does with them
     (
         V,
-        "    if (age_s >= (int64_t)web_cache_ttl_s(kind) || age_s < -WEB_CACHE_FUTURE_SLACK_S) {",
-        "    if (age_s >= (int64_t)web_cache_ttl_s(kind) + 100000 || age_s < -WEB_CACHE_FUTURE_SLACK_S) {",
+        "    if (!v->open_any_age && (age_s >= (int64_t)web_cache_ttl_s(kind) || age_s < -WEB_CACHE_FUTURE_SLACK_S)) {",
+        "    if (!v->open_any_age && (age_s >= (int64_t)web_cache_ttl_s(kind) + 100000 || age_s < -WEB_CACHE_FUTURE_SLACK_S)) {",
         None,
     ),  # an expired copy is used
     (
         V,
-        "    if (age_s >= (int64_t)web_cache_ttl_s(kind) || age_s < -WEB_CACHE_FUTURE_SLACK_S) {",
-        "    if (age_s >= (int64_t)web_cache_ttl_s(kind)) {",
+        "    if (!v->open_any_age && (age_s >= (int64_t)web_cache_ttl_s(kind) || age_s < -WEB_CACHE_FUTURE_SLACK_S)) {",
+        "    if (!v->open_any_age && (age_s >= (int64_t)web_cache_ttl_s(kind))) {",
         None,
     ),  # a copy from the future is believed
     (
@@ -124,8 +124,8 @@ MUTANTS = [
     ),  # a reload reads the disk
     (
         V,
-        "    if (!force && ds != NULL && tui_cache_fresh(ds, now_ms)) {",
-        "    if (ds != NULL && tui_cache_fresh(ds, now_ms)) {",
+        "    if (!force && ds != NULL && (tui_cache_fresh(ds, now_ms) || (v->open_any_age && ds->state != TUI_DS_ERROR))) {",
+        "    if (ds != NULL && (tui_cache_fresh(ds, now_ms) || (v->open_any_age && ds->state != TUI_DS_ERROR))) {",
         None,
     ),  # a reload takes what is in memory
     (V, "    if (ds->stale) {\n        return false;", "    if (false) {\n        return false;", None),  # a stale copy is never asked again
@@ -204,8 +204,8 @@ MUTANTS = [
     ),  # the underscore is optional
     (
         W,
-        "            return wc_id_ok(id);\n        }\n    }\n    return false;",
-        "            return true;\n        }\n    }\n    return false;",
+        "            if (!wc_id_ok(id)) {\n                return false;\n            }\n            if (kind_out != NULL) {",
+        "            if (kind_out != NULL) {",
         None,
     ),  # the id part is not checked
     (

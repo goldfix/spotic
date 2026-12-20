@@ -48,6 +48,14 @@ static const char *const k_help_lines[] = {
     "  Esc       Close the search",
     "  Space, Left, Right, S, T work on results",
     "",
+    "Find in saved lists",
+    "  G         Go to anything saved: the library and",
+    "            every saved list (no Spotify request)",
+    "  Type      Results appear as you type",
+    "  Up/Down   Select (PgUp/PgDn: page)",
+    "  Enter     Go to it (it does not play)",
+    "  Esc       Close",
+    "",
     "Playback",
     "  Space     Play / Pause",
     "  Left      Previous track",
@@ -180,6 +188,7 @@ void tui_app_init(tui_app_t *app, unsigned cols, unsigned rows, bool ascii)
     tui_views_init(&app->views, cols, rows, 0U);
     tui_search_init(&app->search);
     tui_search_resize(&app->search, cols, rows);
+    tui_quick_init(&app->quick);
     library_store_init(&app->library);
     library_store_init(&app->sync.staged);
 }
@@ -188,6 +197,7 @@ void tui_app_free(tui_app_t *app)
 {
     tui_views_free(&app->views);
     tui_search_free(&app->search);
+    tui_quick_free(&app->quick);
     library_store_free(&app->library);
     library_store_free(&app->sync.staged);
 }
@@ -431,18 +441,138 @@ static void tui_app_send(tui_app_t *app, const tui_web_request_t *req)
     }
 }
 
-/** Shows `target` in its section (the search closes) and gives the focus to the panel that has it. */
-static void tui_app_open_target(tui_app_t *app, const tui_open_target_t *target)
+/**
+ * Shows `target` in its section (the search closes) and gives the focus to the panel that has it.
+ * @return false when another artist's albums are still downloading: nothing changes and the notice says so.
+ */
+static bool tui_app_open_target(tui_app_t *app, const tui_open_target_t *target)
 {
     if (target->kind == TUI_OPEN_ARTIST || target->kind == TUI_OPEN_ALBUM) {
         const char *artist = (target->kind == TUI_OPEN_ALBUM) ? target->artist_id : target->id;
 
         if (tui_views_albums_busy(&app->views, artist)) { /* the search stays open: the loop turns the notice into a toast */
-            return;
+            return false;
         }
     }
     app->section = tui_views_open(&app->views, target, &app->focus, app->now_ms);
     tui_search_close(&app->search);
+    app->dirty = true;
+    return true;
+}
+
+/* ------------------------------------------------------------ local search */
+
+/** Runs the query on the index (a failure says so: "No results" would be a lie). */
+static void tui_app_quick_search(tui_app_t *app)
+{
+    if (!tui_quick_search(&app->quick, &app->views.index)) {
+        tui_app_set_toast(app, "Not enough memory for the results.", app->now_ms);
+    }
+}
+
+/** Runs the query on the index when there is one; otherwise the popup waits for the loop to build it. */
+static void tui_app_quick_refresh(tui_app_t *app)
+{
+    if (!tui_views_index_ready(&app->views)) {
+        app->quick.indexing = true;
+        return;
+    }
+    tui_app_quick_search(app);
+}
+
+/** Closes the popup and releases the index (a list saved meanwhile drops it now). */
+static void tui_app_close_quick(tui_app_t *app)
+{
+    tui_quick_close(&app->quick);
+    tui_views_index_hold(&app->views, false);
+    app->dirty = true;
+}
+
+bool tui_app_pump_index(tui_app_t *app)
+{
+    if (!app->quick.open || !app->quick.indexing) {
+        return false;
+    }
+    if (!tui_views_index_build(&app->views)) {
+        app->quick.indexing = false;
+        tui_app_set_toast(app, "Cannot build the index of the saved lists (out of memory).", app->now_ms);
+    } else {
+        if (app->views.index.truncated) {
+            tui_app_set_toast(app, "The index is incomplete (not enough memory).", app->now_ms);
+        }
+        tui_app_quick_search(app);
+    }
+    app->dirty = true;
+    return true;
+}
+
+/** Enter in the popup: shows the result in the library, or plays it when there is nothing to show it under. */
+static bool tui_app_quick_enter(tui_app_t *app, tui_scmd_t *out_cmd)
+{
+    const tui_quick_action_t act = tui_quick_enter(&app->quick);
+
+    app->dirty = true;
+    switch (act.kind) {
+    case TUI_QA_OPEN:
+        if (tui_app_open_target(app, &act.target)) {
+            tui_app_close_quick(app);
+        } else {
+            tui_app_take_notice(app); /* the popup stays: another artist's albums are still downloading */
+        }
+        return false;
+    case TUI_QA_PLAY:
+        out_cmd->kind = TUI_SCMD_PLAY_URI;
+        (void)snprintf(out_cmd->uri, sizeof(out_cmd->uri), "%s", act.uri);
+        tui_app_close_quick(app);
+        tui_app_set_toast(app, act.notice, app->now_ms);
+        return true;
+    case TUI_QA_NONE:
+    default:
+        return false;
+    }
+}
+
+/** Keys of the popup: text, selection, Enter and Esc; nothing else does anything (Q, Ctrl+C and F1 were taken earlier). */
+static bool tui_app_quick_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t *out_cmd)
+{
+    switch (ev->kind) {
+    case TUI_KEY_ESC:
+        tui_app_close_quick(app);
+        return false;
+    case TUI_KEY_ENTER:
+        return tui_app_quick_enter(app, out_cmd); /* while it indexes there is no result yet: nothing happens */
+    case TUI_KEY_UP:
+    case TUI_KEY_DOWN:
+    case TUI_KEY_PGUP:
+    case TUI_KEY_PGDN:
+        if (tui_quick_move(&app->quick, (ev->kind == TUI_KEY_UP)     ? TUI_MOVE_UP
+                                        : (ev->kind == TUI_KEY_DOWN) ? TUI_MOVE_DOWN
+                                        : (ev->kind == TUI_KEY_PGUP) ? TUI_MOVE_PAGE_UP
+                                                                     : TUI_MOVE_PAGE_DOWN)) {
+            app->dirty = true;
+        }
+        return false;
+    case TUI_KEY_TAB:
+        return false;
+    default:
+        if (tui_quick_edit(&app->quick, ev)) {
+            tui_app_quick_refresh(app);
+        }
+        app->dirty = true; /* the cursor moves too */
+        return false;
+    }
+}
+
+/** G: the popup opens over the screen (an open search closes: the two never share the keyboard). */
+static void tui_app_open_quick(tui_app_t *app)
+{
+    if (app->quick.open) {
+        return;
+    }
+    tui_search_close(&app->search);
+    tui_quick_open(&app->quick, app->cols, app->rows);
+    tui_views_index_hold(&app->views, true); /* the popup searches the index it opened with */
+    tui_app_quick_refresh(app);
     app->dirty = true;
 }
 
@@ -795,6 +925,7 @@ void tui_app_resize(tui_app_t *app, unsigned cols, unsigned rows)
     app->rows = rows;
     tui_views_resize(&app->views, app->section, cols, rows);
     tui_search_resize(&app->search, cols, rows);
+    tui_quick_resize(&app->quick, cols, rows);
     max_scroll = tui_app_help_max_scroll(app);
     if (app->help_scroll > max_scroll) {
         app->help_scroll = max_scroll;
@@ -1088,7 +1219,7 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
 {
     const char letter = tui_key_letter(ev);
     const soloist_playback_t *pb = &app->snap.playback;
-    const bool typing = (app->search.mode == TUI_SEARCH_INPUT) && !app->help_open;
+    const bool typing = (app->search.mode == TUI_SEARCH_INPUT || app->quick.open) && !app->help_open;
     const bool dialog = (app->modal.kind != TUI_MODAL_NONE);
 
     memset(out_cmd, 0, sizeof(*out_cmd));
@@ -1125,6 +1256,9 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
     if (ev->kind == TUI_KEY_F1 || (letter == 'h' && !typing)) {
         tui_app_toggle_help(app);
         return false;
+    }
+    if (app->quick.open) {
+        return tui_app_quick_key(app, ev, out_cmd);
     }
     if (typing) {
         tui_app_search_typing(app, ev);
@@ -1218,6 +1352,9 @@ bool tui_app_handle_key(tui_app_t *app, const tui_input_event_t *ev, tui_scmd_t 
     case '/':
         tui_search_open(&app->search);
         app->dirty = true;
+        break;
+    case 'g':
+        tui_app_open_quick(app); /* closes the Spotify search, like Y */
         break;
     case 'd':
         tui_app_open_add(app);
@@ -1338,6 +1475,9 @@ int tui_app_run(const tui_app_env_t *env)
                 break;
             }
             tui_app_mark_drawn(&app, now);
+        }
+        if (tui_app_pump_index(&app)) {
+            continue; /* the frame that said "Indexing..." is on the screen: show the results at once */
         }
 
         poll_rc = platform_tui_poll_event(TUI_POLL_MS, &ev);

@@ -674,7 +674,7 @@ static tui_dataset_t *tui_disk_open(tui_views_t *v, tui_web_kind_t kind, const c
         return NULL;
     }
     age_s = now_s - list.fetched_at;
-    if (age_s >= (int64_t)web_cache_ttl_s(kind) || age_s < -WEB_CACHE_FUTURE_SLACK_S) {
+    if (!v->open_any_age && (age_s >= (int64_t)web_cache_ttl_s(kind) || age_s < -WEB_CACHE_FUTURE_SLACK_S)) {
         web_cache_list_free(&list); /* expired, or dated in the future: not believed */
         return NULL;
     }
@@ -801,7 +801,10 @@ static void tui_disk_save(tui_views_t *v, tui_dataset_t *ds)
         list.appears_total = ds->appears_total;
         list.complete = !ds->truncated;
     }
-    (void)web_cache_save(v->cache_dir, ds->kind, ds->id, &list, NULL, 0U); /* best effort: not kept is not an error */
+    /* Best effort: not kept is not an error, and then nothing on disk changed. */
+    if (web_cache_save(v->cache_dir, ds->kind, ds->id, &list, NULL, 0U) == SPOTIFY_OK) {
+        tui_views_index_drop(v); /* a file changed (and the oldest may be gone): the local search index is out of date */
+    }
     free(joined);
 }
 
@@ -822,7 +825,7 @@ static tui_dataset_t *tui_ensure_ex(tui_views_t *v, tui_web_kind_t kind, const c
         return tui_root_ensure(v, kind, now_ms);
     }
     ds = tui_cache_get(&v->cache, kind, id);
-    if (!force && ds != NULL && tui_cache_fresh(ds, now_ms)) {
+    if (!force && ds != NULL && (tui_cache_fresh(ds, now_ms) || (v->open_any_age && ds->state != TUI_DS_ERROR))) {
         return ds;
     }
     if (!force && ds != NULL && kind == TUI_WEB_ARTIST_ALBUMS && ds->state == TUI_DS_ERROR && ds->series == SPOTIFY_ALBUM_GROUPS_OWN &&
@@ -1057,7 +1060,7 @@ static bool tui_albums_commit(tui_dataset_t *ds)
     size_t i;
 
     if (take > 0U) {
-        keys = (tui_album_key_t *)malloc(n * sizeof(*keys)); /* n <= TUI_LIST_MAX_ITEMS + 100: no overflow */
+        keys = (tui_album_key_t *)malloc(n * sizeof(*keys)); /* n <= TUI_LIST_MAX_ITEMS + TUI_ALBUMS_APPEARS_MAX: no overflow */
         ok = keys != NULL && tui_grow(&ds->items, &ds->capacity, base + take, sizeof(spotify_album_t)) == 0;
     }
     if (ok && take > 0U) {
@@ -1468,7 +1471,7 @@ void tui_views_request_failed(tui_views_t *v, const tui_web_request_t *req)
 
 static const tui_section_t k_library_sections[3] = {TUI_SECTION_ARTISTS, TUI_SECTION_PLAYLISTS, TUI_SECTION_PODCASTS};
 
-/** The id of an element of a list of `kind` (NULL for the playlist items, which are not looked up by id). */
+/** The id of an element of a list of `kind` (a local file of a playlist has none: ""). NULL for kinds that are no lists. */
 static const char *tui_item_id(tui_web_kind_t kind, const void *item)
 {
     switch (kind) {
@@ -1485,6 +1488,7 @@ static const char *tui_item_id(tui_web_kind_t kind, const void *item)
     case TUI_WEB_SHOW_EPISODES:
         return ((const spotify_episode_t *)item)->id;
     case TUI_WEB_PLAYLIST_ITEMS:
+        return ((const spotify_playlist_item_t *)item)->id;
     case TUI_WEB_SEARCH:
     case TUI_WEB_EPISODE_SHOW:
     case TUI_WEB_GET_ARTIST:
@@ -1561,7 +1565,7 @@ static void tui_apply_want(tui_views_t *v)
             continue;
         }
         if (nav->level < 2U || !tui_views_panel(v, section, TUI_FOCUS_RIGHT, &desc) ||
-            (desc.kind != TUI_WEB_ALBUM_TRACKS && desc.kind != TUI_WEB_SHOW_EPISODES)) {
+            (desc.kind != TUI_WEB_ALBUM_TRACKS && desc.kind != TUI_WEB_SHOW_EPISODES && desc.kind != TUI_WEB_PLAYLIST_ITEMS)) {
             nav->want_id[0] = '\0';
             continue;
         }
@@ -1770,6 +1774,7 @@ void tui_views_load_library(tui_views_t *v, const library_store_t *lib, uint64_t
     tui_load_root(v, TUI_WEB_ARTISTS, lib->artists, lib->artist_count, now_ms);
     tui_load_root(v, TUI_WEB_PLAYLISTS, lib->playlists, lib->playlist_count, now_ms);
     tui_load_root(v, TUI_WEB_SHOWS, lib->podcasts, lib->podcast_count, now_ms);
+    tui_views_index_drop(v);
     if (v->artists_sorted) {
         tui_artists_reorder(v); /* new artists take their place; every cursor follows its artist */
     }
@@ -1923,6 +1928,7 @@ bool tui_views_remove_root_item(tui_views_t *v, tui_section_t section, size_t in
     if (ds == NULL || index >= ds->count) {
         return false;
     }
+    tui_views_index_drop(v);
     elem = tui_web_item_size(ds->kind);
     (void)snprintf(id, sizeof(id), "%s", tui_item_id(ds->kind, ds->items + index * elem));
     left = ds->count - index - 1U;
@@ -2019,7 +2025,55 @@ bool tui_views_refresh(tui_views_t *v, tui_section_t section, uint64_t now_ms)
 void tui_views_free(tui_views_t *v)
 {
     tui_cache_free(&v->cache);
+    li_index_free(&v->index);
     v->outbox_count = 0U;
+}
+
+bool tui_views_index_ready(const tui_views_t *v)
+{
+    return li_index_ready(&v->index);
+}
+
+void tui_views_index_drop(tui_views_t *v)
+{
+    if (v->index_held) {
+        v->index_stale = true; /* the popup searches it: it goes when the popup closes */
+        return;
+    }
+    li_index_free(&v->index);
+}
+
+void tui_views_index_hold(tui_views_t *v, bool hold)
+{
+    v->index_held = hold;
+    if (!hold && v->index_stale) {
+        v->index_stale = false;
+        li_index_free(&v->index);
+    }
+}
+
+bool tui_views_index_build(tui_views_t *v)
+{
+    const tui_dataset_t *artists = tui_cache_peek(&v->cache, TUI_WEB_ARTISTS, "");
+    const tui_dataset_t *playlists = tui_cache_peek(&v->cache, TUI_WEB_PLAYLISTS, "");
+    const tui_dataset_t *shows = tui_cache_peek(&v->cache, TUI_WEB_SHOWS, "");
+    library_store_t lib; /* a read-only view of the three root lists: they are the library */
+
+    memset(&lib, 0, sizeof(lib));
+    if (artists != NULL) {
+        lib.artists = (spotify_artist_t *)(void *)artists->items;
+        lib.artist_count = artists->count;
+    }
+    if (playlists != NULL) {
+        lib.playlists = (spotify_playlist_t *)(void *)playlists->items;
+        lib.playlist_count = playlists->count;
+    }
+    if (shows != NULL) {
+        lib.podcasts = (spotify_show_t *)(void *)shows->items;
+        lib.podcast_count = shows->count;
+    }
+    v->index_stale = false; /* what is on disk now is what goes in */
+    return li_index_build(&v->index, &lib, v->cache_dir);
 }
 
 void tui_views_resize(tui_views_t *v, tui_section_t section, unsigned cols, unsigned rows)
@@ -2324,6 +2378,7 @@ tui_section_t tui_views_open(tui_views_t *v, const tui_open_target_t *target, tu
         break;
     }
     nav = tui_nav_mut(v, section);
+    v->open_any_age = target->local;
     (void)tui_ensure(v, tui_root_kind(section), "", now_ms);
     nav->open_restricted = (target->kind == TUI_OPEN_PLAYLIST) && target->restricted;
     (void)snprintf(nav->want_id, sizeof(nav->want_id), "%s", target->want_id);
@@ -2353,6 +2408,7 @@ tui_section_t tui_views_open(tui_views_t *v, const tui_open_target_t *target, tu
             (void)tui_ensure(v, TUI_WEB_PLAYLIST_ITEMS, target->id, now_ms);
         }
     }
+    v->open_any_age = false;
     *focus = TUI_FOCUS_RIGHT;
     tui_resolve_open(v); /* a list read from disk is there at once: the entity may be in it */
     tui_apply_want(v);

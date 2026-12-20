@@ -673,8 +673,11 @@ typedef struct {
     bool failed;
 } wc_scan_t;
 
-/** A name that web_cache_save() could have written (`<tag>_<Base62 id>.json`): only those are ever removed. */
-static bool wc_name_ours(const char *name, size_t len)
+/**
+ * A name that web_cache_save() could have written (`<tag>_<Base62 id>.json`): only those are ever removed or listed.
+ * `kind_out` and `id_out` (SPOTIFY_ID_CAP bytes) are optional.
+ */
+static bool wc_name_parse(const char *name, size_t len, tui_web_kind_t *kind_out, char *id_out)
 {
     static const tui_web_kind_t kinds[] = {TUI_WEB_ARTIST_ALBUMS, TUI_WEB_ALBUM_TRACKS, TUI_WEB_PLAYLIST_ITEMS,
                                            TUI_WEB_SHOW_EPISODES};
@@ -692,10 +695,24 @@ static bool wc_name_ours(const char *name, size_t len)
             len - tag_len - 6U < sizeof(id)) {
             memcpy(id, name + tag_len + 1U, len - tag_len - 6U);
             id[len - tag_len - 6U] = '\0';
-            return wc_id_ok(id);
+            if (!wc_id_ok(id)) {
+                return false;
+            }
+            if (kind_out != NULL) {
+                *kind_out = kinds[k];
+            }
+            if (id_out != NULL) {
+                memcpy(id_out, id, strlen(id) + 1U);
+            }
+            return true;
         }
     }
     return false;
+}
+
+static bool wc_name_ours(const char *name, size_t len)
+{
+    return wc_name_parse(name, len, NULL, NULL);
 }
 
 static int wc_visit(const char *name, platform_entry_kind_t kind, void *ctx)
@@ -781,6 +798,38 @@ static void wc_trim(const char *dir, const char *keep)
 cleanup:
     free(buf);
     free(scan.v);
+}
+
+typedef struct {
+    web_cache_visit_fn fn;
+    void *ctx;
+} wc_visit_ctx_t;
+
+static int wc_visit_lists(const char *name, platform_entry_kind_t kind, void *ctx)
+{
+    const wc_visit_ctx_t *v = (const wc_visit_ctx_t *)ctx;
+    const size_t len = strlen(name);
+    tui_web_kind_t list_kind = TUI_WEB_KIND_COUNT;
+    char id[SPOTIFY_ID_CAP];
+
+    if (kind != PLATFORM_ENTRY_FILE || len >= WC_NAME_CAP || !wc_name_parse(name, len, &list_kind, id)) {
+        return 0; /* somebody else's file, or a name no list of ours has */
+    }
+    return v->fn(list_kind, id, v->ctx);
+}
+
+spotify_status_t web_cache_visit(const char *dir, web_cache_visit_fn fn, void *ctx)
+{
+    wc_visit_ctx_t v;
+    int rc;
+
+    if (dir == NULL || dir[0] == '\0' || fn == NULL) {
+        return SPOTIFY_ERR_USAGE;
+    }
+    v.fn = fn;
+    v.ctx = ctx;
+    rc = platform_list_dir(dir, wc_visit_lists, &v);
+    return (rc < 0) ? SPOTIFY_ERR_PROTOCOL : SPOTIFY_OK; /* 1 = no directory yet: nothing is cached */
 }
 
 spotify_status_t web_cache_save(const char *dir, tui_web_kind_t kind, const char *id, const web_cache_list_t *l,

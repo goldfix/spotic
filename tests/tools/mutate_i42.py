@@ -128,7 +128,7 @@ MUTANTS = [
     ),
     (
         "src/tui_render.c",
-        '    if (!searching && app->section == TUI_SECTION_PLAYLISTS) {\n        tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 11U, 10U, true);\n    }',
+        '    if (lit && app->section == TUI_SECTION_PLAYLISTS) {\n        tui_menu_entry(scr, lx, 2U, lw, "(A)rtist - (P)laylist", 11U, 10U, true);\n    }',
         "",
         None,
     ),

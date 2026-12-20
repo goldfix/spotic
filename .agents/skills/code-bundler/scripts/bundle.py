@@ -21,10 +21,10 @@ ROOT = Path(__file__).resolve().parents[4]
 GROUPS: list[tuple[str, list[str]]] = [
     # La TUI e' divisa per responsabilita': "--only tui" li prende tutti (vedi match_group).
     ("tui_views", ["tui_views*", "tui_panels*"]),  # stato di navigazione, cache in RAM/disco, pannelli
-    ("tui_search", ["tui_search*", "tui_modal*"]),  # ricerca, campo di testo, dialoghi Add/Delete
+    ("tui_search", ["tui_search*", "tui_modal*", "tui_quick*"]),  # ricerca Spotify e locale, campo di testo, dialoghi Add/Delete
     ("tui_workers", ["tui_web*", "tui_soloist*"]),  # i due thread (Web API, WebSocket di Soloist)
     ("tui_shell", ["tui_*"]),  # app, render, screen, preflight
-    ("library", ["library_store*", "web_cache*"]),  # file su disco: library.json e webcache/
+    ("library", ["library_store*", "web_cache*", "local_index*"]),  # file su disco: library.json, webcache/ e l'indice che li legge
     ("spotify", ["spotify_*"]),
     ("soloist", ["soloist_*"]),
     ("platform", ["platform*"]),

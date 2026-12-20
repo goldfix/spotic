@@ -40,8 +40,8 @@
 #define WEB_CACHE_MAX_ITEMS 2000U
 #define WEB_CACHE_FILE_MAX_BYTES (8U * 1024U * 1024U)
 /** More files than this and the oldest are removed until WEB_CACHE_KEEP_FILES are left. */
-#define WEB_CACHE_MAX_FILES 300U
-#define WEB_CACHE_KEEP_FILES 250U
+#define WEB_CACHE_MAX_FILES 1000U
+#define WEB_CACHE_KEEP_FILES 900U
 /** A file saying it was downloaded more than this many seconds in the future is not believed (the clock went back). */
 #define WEB_CACHE_FUTURE_SLACK_S 3600
 
@@ -101,6 +101,17 @@ spotify_status_t web_cache_from_json(const char *json, size_t len, tui_web_kind_
  */
 spotify_status_t web_cache_load(const char *dir, tui_web_kind_t kind, const char *id, web_cache_list_t *out,
                                 bool *existed, char *err, size_t err_cap);
+
+/** Called by web_cache_visit() for each saved list; a non-zero return stops the walk. */
+typedef int (*web_cache_visit_fn)(tui_web_kind_t kind, const char *id, void *ctx);
+
+/**
+ * @brief Calls `fn` for every file of `dir` that is a saved list (`<tag>_<Base62 id>.json`; other files are skipped),
+ *        in no particular order. The files are not opened (see web_cache_load()). A directory that does not exist is
+ *        an empty cache.
+ * @return SPOTIFY_OK, SPOTIFY_ERR_USAGE (no directory or no callback) or SPOTIFY_ERR_PROTOCOL (the directory cannot be read).
+ */
+spotify_status_t web_cache_visit(const char *dir, web_cache_visit_fn fn, void *ctx);
 
 /**
  * @brief Writes the file of a list into `dir` (created when needed) and trims the directory.

@@ -255,7 +255,7 @@ async def test_start_shows_the_skeleton_and_quit_restores_the_terminal(sdir: Pat
     lines = text.split("\n")
     assert lines[0].startswith("\u256d") and lines[0].endswith("\u256e")  # rounded corners
     assert lines[29].startswith("\u2570") and lines[29].endswith("\u256f")
-    assert "(F)ind / Search:" in lines[1] and "(A)rtist - (P)laylist" in lines[2] and "Pod(C)ast - (R)adio" in lines[3]
+    assert "(F)ind / (G)o To:" in lines[1] and "(A)rtist - (P)laylist" in lines[2] and "Pod(C)ast - (R)adio" in lines[3]
     assert "Artists" in lines[1].split("\u2502")[2]  # the section title opens the header on the right
     assert re.search(r"00:00 \| Mock Song - Mock Artist \| 03:30 \| \u23f8 \| SHF:OFF \| RPT:OFF", lines[2])
     assert "(Space)Play/Pause" in lines[28] or "Play/Pause(Space)" in lines[28]
@@ -290,7 +290,7 @@ async def test_escape_and_navigation_keys_never_quit(sdir: Path, soloist: MockSo
     await asyncio.sleep(0.4)
 
     assert await exit_code(session, 0.2) is None, "still running"
-    assert "Mock Song" in session.snapshot() and "(F)ind / Search:" in session.snapshot()
+    assert "Mock Song" in session.snapshot() and "(F)ind / (G)o To:" in session.snapshot()
     assert await commands(soloist, 0, 0.1) == []  # none of them is a playback command
 
 
@@ -425,7 +425,7 @@ async def test_resize_adapts_the_layout_and_reports_too_small(sdir: Path, solois
     assert "(F)ind" not in session.snapshot()
 
     session.resize(120, 40)
-    assert await until(session, lambda t: "(F)ind / Search:" in t and "Terminal too small" not in t)
+    assert await until(session, lambda t: "(F)ind / (G)o To:" in t and "Terminal too small" not in t)
     assert "Prev.(\u2191/PgUp)" in row(session, 38)
 
     session.send(b"q")
@@ -503,7 +503,7 @@ async def test_unreachable_soloist_is_reported_inside_the_ui_and_recovers(sdir: 
 async def test_supervised_start_runs_soloist_and_q_stops_it(installed: Path, sessions: list[PtySession]) -> None:
     session = launch(sessions, installed)
 
-    assert await until(session, lambda t: "(F)ind / Search:" in t and "No Song" in t, 15.0)
+    assert await until(session, lambda t: "(F)ind / (G)o To:" in t and "No Song" in t, 15.0)
     pid = int((installed / "data" / "pid.record").read_text(encoding="utf-8").strip())
     assert pid_alive(pid)
     assert (installed / "data" / "ws.port").exists()
@@ -723,7 +723,7 @@ async def test_a_and_r_again_switch_between_a_z_and_the_library_order(sdir: Path
     session.send(b"R")  # already in Radio: A-Z again
     assert await until(session, lambda t: "Artists (A-Z)" in t and artist_rows_in_order(t, "Artist 10", "Artist 2"))
     session.send(b"a")  # a different section's key: selects Artists, does not change the order
-    assert await until(session, lambda t: "(F)ind / Search:" in t and "Artists (A-Z)" in t)
+    assert await until(session, lambda t: "(F)ind / (G)o To:" in t and "Artists (A-Z)" in t)
     assert webapi.requests_to("/v1/me/following") == []  # sorting is local and the list is the library
     assert await exit_code(session, 0.2) is None
 
@@ -1995,3 +1995,53 @@ async def test_albums_are_grouped_by_type_newest_first_with_a_line_between_the_g
         session.send(KEY_DOWN)
     session.send(b"\r")
     assert await until(session, "Artist 1 / Album 3 / Tracks")
+
+
+async def test_g_finds_what_is_saved_and_goes_there_without_asking_spotify(
+    sdir: Path, soloist: MockSoloist, sessions: list[PtySession], webapi: MockWebApi
+) -> None:
+    session = launch_explicit(sessions, sdir, soloist, rows=40)
+    assert await until(session, "Artist 14")
+    session.send(KEY_DOWN)
+    session.send(b"\r")
+    assert await until(session, "Appears 2")
+    assert await until(session, lambda t: "Loading" not in t)
+    session.send(KEY_DOWN)  # Album 0 (row 0 is "Play all"): its tracks
+    session.send(b"\r")
+    assert await until(session, "Artist 1 / Album 0 / Tracks")
+    assert await until(session, lambda t: "Track 0" in t and "Loading" not in t)
+    asked = len(webapi.api_requests())
+    session.send(KEY_ESC)
+    session.send(KEY_ESC)
+    assert await until(session, lambda t: "Tracks" not in t)
+
+    # G builds the index (nothing is sent anywhere), and the results follow the typing.
+    session.send(b"g")
+    assert await until(session, "Find in saved lists")
+    assert await until(session, "Type to search everything saved")
+    session.send(b"qhtrack 2")  # every key is text: Q does not quit and H does not open Help
+    assert await until(session, lambda t: "Find: [ qhtrack 2" in t and "No results" in t)
+    for _ in range(9):
+        session.send(b"\x7f")
+    session.send(b"track 2")
+    assert await until(session, lambda t: "[Track]" in t and "Track 2" in t and "result" in t)
+    assert "Sections" not in session.snapshot()
+
+    # Enter goes to the track (it does not play): its album under its artist, the cursor on it.
+    session.send(b"\r")
+    assert await until(session, lambda t: "Find in saved lists" not in t and "Artist 1 / Album 0 / Tracks" in t)
+    assert await until(session, "Track 2")
+    assert [m for m in soloist.received if str(m.get("command", "")).startswith("play")] == []
+    assert len(webapi.api_requests()) == asked
+
+    # An artist, found by a piece of its name; Esc closes the popup and leaves the screen as it was.
+    session.send(b"g")
+    assert await until(session, "Find in saved lists")
+    session.send(b"rtist 1")
+    assert await until(session, lambda t: "[Artist]" in t and "Artist 14" in t)
+    session.send(KEY_ESC)
+    assert await until(session, lambda t: "Find in saved lists" not in t)
+    assert "Artist 1 / Album 0 / Tracks" in session.snapshot()
+    assert len(webapi.api_requests()) == asked
+    session.send(b"q")
+    assert await exit_code(session) == 0

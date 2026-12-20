@@ -191,7 +191,7 @@ prima di lanciare la skill `release-packager`.
 - Un file di una versione precedente (senza `total` e `complete`) e' sbagliato e la lista si riscarica da zero; il codec rifiuta
   anche una lista "intera" con una pagina successiva, una lista parziale senza elementi e un `next_offset` che non segue gli
   elementi o che esce dal `total` (ripetuti o saltati alla ripresa). Una lista che Spotify ha piu' lunga di quanto `spotic`
-  prende (tetto di 2000 elementi, i primi 100 album "appare in", una pagina vuota che dice di averne altre) si salva finale ma
+  prende (tetto di 2000 elementi, i primi 500 album "appare in" (100 fino al 2026-12-19), una pagina vuota che dice di averne altre) si salva finale ma
   non `complete`.
 - Una copia **parziale** non si mostra mai al posto della lista: quando Spotify non risponde (429, rete, errore) il pannello
   d'errore dice perche' e che la copia salvata e' incompleta (`... The saved copy of this list is incomplete.`), e il file resta
@@ -207,6 +207,28 @@ prima di lanciare la skill `release-packager`.
   `complete`.
 - Superata la scelta C del 2026-12-06: gli album non si salvano piu' solo a serie complete, quindi chiudere durante la seconda
   serie non perde piu' la discografia gia' scaricata.
+
+### Aggiunto (2026-12-20: ricerca locale `G`, Iterazione 5.7)
+
+- Il menu in alto a sinistra dice `(F)ind / (G)o To:` (era `(F)ind / Search:`): con la ricerca di Spotify aperta si evidenzia `(F)ind`, con il popup di `G` `(G)o To:`; in entrambi i casi la sezione sotto non e' evidenziata.
+- `G` (una lettera e non `Ctrl+F`, che alcuni terminali tengono per la propria ricerca) apre un popup che cerca, mentre si scrive, in tutto cio' che e' salvato su disco: la libreria (`library.json`) e
+  tutte le liste di `webcache/` (album di un artista, brani di un album, elementi di una playlist, episodi), di qualunque
+  eta'. Nessuna richiesta a Spotify. I risultati sono `[Tipo] Nome — contesto` (Artist, Album, Playlist, Podcast, Track,
+  Episode); `Enter` chiude il popup e porta la TUI sull'entita' senza suonare, `Esc` chiude.
+- L'indice sta solo in memoria: si costruisce alla prima apertura (la TUI aspetta, "Indexing the saved lists...") e si butta a
+  ogni lista salvata o modifica della libreria. Il confronto ignora maiuscole e accenti latini, cerca dentro le parole e
+  accetta piu' parole in qualsiasi ordine (nel nome o nel contesto). Prima i nomi che iniziano con la prima parola, poi gli
+  altri, per tipo; al massimo 200 risultati mostrati.
+- Un brano di un album si apre sotto l'artista a cui l'album e' salvato; se non si trova, `Enter` lo suona e lo dice. Le
+  copie scadute si usano senza chiedere nulla a Spotify (`tui_open_target_t::local`). Vale la regola dell'artista unico.
+- Nuovi moduli `local_index.*` e `tui_quick.*`,
+  `web_cache_visit()` per elencare i file della cache, e il cursore si posiziona anche su un elemento di una playlist.
+
+### Modificato (2026-12-20: piu' file nella cache su disco e piu' album "appare in")
+
+- La cartella `webcache/` tiene fino a 1000 file (prima 300); quando li supera i piu' vecchi vanno via fino a 900 (prima 250).
+  La potatura legge tutti i file per leggere `fetched_at`: con molti file grandi puo' durare qualche secondo, ma scatta una
+  volta ogni circa 100 liste nuove.
 
 ### Modificato (2026-12-17: artisti in ordine alfabetico)
 
@@ -262,7 +284,7 @@ prima di lanciare la skill `release-packager`.
   globale: nessuna richiesta parte verso Spotify finche' non e' scaduto e ogni richiesta riceve subito `waiting 4h 44m
   before the next request`. Il messaggio di Spotify mostra anche il tempo leggibile (`Retry after 17098s (about 4h
   44m).`, anche nella CLI e nel rinnovo del token) quando l'attesa e' di un minuto o piu'.
-- Gli album di un artista sono raggruppati per tipologia (Album, Single, Compilation e, in fondo, quelli in cui l'artista compare soltanto: al massimo 100) e ordinati dal piu' recente al piu' vecchio dentro ogni gruppo, con una riga di separazione tra i gruppi. Per poterli ordinare si scaricano **tutte** le pagine prima di mostrare la lista (`Loading albums... N`): due serie di richieste, `include_groups=album,single,compilation` e poi `include_groups=appears_on` (Spotify non manda piu' `album_group`); la seconda arriva in coda, a lista gia' visibile. Se una pagina fallisce, Esc e Invio sull'artista riprendono da quella pagina. La CLI `artist-albums` non cambia.
+- Gli album di un artista sono raggruppati per tipologia (Album, Single, Compilation e, in fondo, quelli in cui l'artista compare soltanto: al massimo 500) e ordinati dal piu' recente al piu' vecchio dentro ogni gruppo, con una riga di separazione tra i gruppi. Per poterli ordinare si scaricano **tutte** le pagine prima di mostrare la lista (`Loading albums... N`): due serie di richieste, `include_groups=album,single,compilation` e poi `include_groups=appears_on` (Spotify non manda piu' `album_group`); la seconda arriva in coda, a lista gia' visibile. Se una pagina fallisce, Esc e Invio sull'artista riprendono da quella pagina. La CLI `artist-albums` non cambia.
 - Gli album di un artista hanno le colonne `Title | Type | Tracks | Year`: tipologia (`Album`, `Single`, `Compil.`) e numero di tracce (`n/a` se mancano). In un pannello stretto spariscono prima `Tracks` poi `Type` (il titolo ha sempre almeno 10 colonne); `tui_panels_columns()` gestisce fino a 4 colonne, una larghezza 0 e' una colonna nascosta.
 - Playlists e Podcasts sono mostrati in ordine alfabetico (maiuscole ASCII ignorate, lettere accentate dopo la `z`, parita' nell'ordine
   del file): `library_store_sort_names()` ordina la libreria in memoria una sola volta, dopo il caricamento del preflight. Una voce
