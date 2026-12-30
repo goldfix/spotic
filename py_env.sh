@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Helper script to create and activate virtual environment using uv
 
-# Determine directory of this script (compatible with bash and zsh)
 if [ -n "${ZSH_VERSION:-}" ]; then
     _SCRIPT_SRC="${(%):-%x}"
 else
@@ -18,15 +17,8 @@ usage() {
     echo "Commands:"
     echo "  init [version]      - Remove existing environment and create fresh .venv (default: 3.12)"
     echo "  active | activate   - Activate existing .venv and load environment variables"
-    echo ""
-    echo "Examples:"
-    echo "  source py_env.sh init 3.12"
-    echo "  source py_env.sh init 3.11"
-    echo "  source py_env.sh active"
-    echo "  source py_env.sh activate"
 }
 
-# Warn if script is executed directly instead of sourced
 if [ -n "${BASH_VERSION:-}" ] && [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     echo "Warning: py_env.sh is being executed instead of sourced."
     echo "To activate the environment in your current shell, run:"
@@ -34,33 +26,120 @@ if [ -n "${BASH_VERSION:-}" ] && [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     echo ""
 fi
 
-# Show usage if no command provided or help requested
 if [[ -z "${ACTION}" || "${ACTION}" == "-h" || "${ACTION}" == "--help" || "${ACTION}" == "help" ]]; then
     usage
     return 1 2>/dev/null || exit 1
 fi
 
-# 1. Carica le variabili da .env subito, in modo che PATH/MSVC siano disponibili per uv/build
-if [ -f "${SCRIPT_DIR}/.env" ]; then
-    set -a
-    source "${SCRIPT_DIR}/.env"
-    set +a
-    echo "--> Environment variables loaded from .env"
-fi
+_trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "$s"
+}
 
-# Helper function to activate venv across Windows (Scripts/activate) and Unix (bin/activate)
+_prepend_path_unique() {
+    local target="$1"
+    [ -n "$target" ] || return 0
+
+    local parts=() part new_path=""
+    if [ -n "${ZSH_VERSION:-}" ]; then
+        parts=("${(@s/:/)PATH}")
+    else
+        IFS=':' read -ra parts <<< "${PATH}"
+    fi
+
+    for part in "${parts[@]}"; do
+        [ -z "$part" ] && continue
+        [ "$part" = "$target" ] && continue
+        if [ -z "$new_path" ]; then
+            new_path="$part"
+        else
+            new_path="${new_path}:${part}"
+        fi
+    done
+
+    if [ -n "$new_path" ]; then
+        export PATH="${target}:${new_path}"
+    else
+        export PATH="${target}"
+    fi
+}
+
+_load_dotenv() {
+    local env_file="${SCRIPT_DIR}/.env"
+    [ -f "$env_file" ] || return 0
+
+    local dq='"' sq="'"
+    local line key val p
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\r'}"
+        line="$(_trim "$line")"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        [[ "$line" == *"="* ]] || continue
+
+        key="$(_trim "${line%%=*}")"
+        val="$(_trim "${line#*=}")"
+
+        if [ "${#val}" -ge 2 ]; then
+            if [ "${val:0:1}" = "$dq" ] && [ "${val: -1}" = "$dq" ]; then
+                val="${val:1:${#val}-2}"
+            elif [ "${val:0:1}" = "$sq" ] && [ "${val: -1}" = "$sq" ]; then
+                val="${val:1:${#val}-2}"
+            fi
+        fi
+
+        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
+
+        if [ "$key" = "MSVC_BIN_PATHS" ]; then
+            local paths=()
+            if [ -n "${ZSH_VERSION:-}" ]; then
+                paths=("${(@s:;:)val}")
+            else
+                IFS=';' read -ra paths <<< "$val"
+            fi
+
+            local i
+            for (( i=${#paths[@]}-1; i>=0; i-- )); do
+                p="$(_trim "${paths[$i]}")"
+                [ -z "$p" ] && continue
+                if command -v cygpath >/dev/null 2>&1; then
+                    p="$(cygpath -u "$p")"
+                fi
+                _prepend_path_unique "$p"
+            done
+        else
+            export "${key}=${val}"
+        fi
+    done < "$env_file"
+
+    echo "--> Environment variables loaded from .env"
+}
+
+_load_dotenv
+
 _activate_venv() {
-    local ACTIVATE_SCRIPT=""
+    local ACTIVATE_SCRIPT="" VENV_BIN_DIR=""
     if [ -f "${VENV_DIR}/Scripts/activate" ]; then
         ACTIVATE_SCRIPT="${VENV_DIR}/Scripts/activate"
+        VENV_BIN_DIR="${VENV_DIR}/Scripts"
     elif [ -f "${VENV_DIR}/bin/activate" ]; then
         ACTIVATE_SCRIPT="${VENV_DIR}/bin/activate"
+        VENV_BIN_DIR="${VENV_DIR}/bin"
     fi
 
     if [ -n "${ACTIVATE_SCRIPT}" ]; then
         # shellcheck source=/dev/null
         source "${ACTIVATE_SCRIPT}"
         echo "--> Virtual environment (.venv) activated."
+
+        if [ -n "${VENV_BIN_DIR}" ]; then
+            local norm_bin="$VENV_BIN_DIR"
+            if command -v cygpath >/dev/null 2>&1; then
+                norm_bin="$(cygpath -u "$VENV_BIN_DIR")"
+            fi
+            _prepend_path_unique "$norm_bin"
+        fi
         return 0
     else
         echo "--> Error: Activation script not found in ${VENV_DIR}/Scripts/activate or ${VENV_DIR}/bin/activate."
@@ -68,7 +147,6 @@ _activate_venv() {
     fi
 }
 
-# Helper to load py_var.sh if present
 _load_py_var() {
     if [ -f "${SCRIPT_DIR}/py_var.sh" ]; then
         # shellcheck source=/dev/null
