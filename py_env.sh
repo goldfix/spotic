@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Helper script to create and activate virtual environment using uv
+# Helper script to create/sync and activate .venv using uv
+# Compatible with macOS/Linux (zsh, bash) and Windows (MSYS2 / Git Bash)
 
 if [ -n "${ZSH_VERSION:-}" ]; then
     _SCRIPT_SRC="${(%):-%x}"
@@ -7,193 +8,266 @@ else
     _SCRIPT_SRC="${BASH_SOURCE[0]:-$0}"
 fi
 SCRIPT_DIR="$(cd "$(dirname "${_SCRIPT_SRC}")" && pwd)"
-ACTION="${1:-}"
-PYTHON_VERSION="${2:-"3.12"}"
-VENV_DIR="${SCRIPT_DIR}/.venv"
-
-usage() {
-    echo "Usage: source py_env.sh [init|active|activate] [python_version]"
-    echo ""
-    echo "Commands:"
-    echo "  init [version]      - Remove existing environment and create fresh .venv (default: 3.12)"
-    echo "  active | activate   - Activate existing .venv and load environment variables"
-}
-
-if [ -n "${BASH_VERSION:-}" ] && [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-    echo "Warning: py_env.sh is being executed instead of sourced."
-    echo "To activate the environment in your current shell, run:"
-    echo "  source py_env.sh [init|active|activate] [python_version]"
-    echo ""
-fi
-
-if [[ -z "${ACTION}" || "${ACTION}" == "-h" || "${ACTION}" == "--help" || "${ACTION}" == "help" ]]; then
-    usage
+if [ -z "${SCRIPT_DIR}" ]; then
+    echo "Error: cannot find the folder of py_env.sh."
     return 1 2>/dev/null || exit 1
 fi
+ACTION="${1:-}"
+PYTHON_VERSION="${2:-3.12}"
+VENV_DIR="${SCRIPT_DIR}/.venv"
+
+# Sourced or executed? It must be decided here, at the top level of the script: inside a function
+# "(return 0)" always succeeds, so the test would say "sourced" even when the script is executed.
+_SOURCED=0
+if [ -n "${ZSH_VERSION:-}" ]; then
+    case "${ZSH_EVAL_CONTEXT:-}" in
+        *:file*) _SOURCED=1 ;;
+    esac
+elif [ -n "${BASH_VERSION:-}" ]; then
+    (return 0 2>/dev/null) && _SOURCED=1
+fi
+
+# True when the script is sourced, false when it is executed.
+_is_sourced() {
+    [ "${_SOURCED}" -eq 1 ]
+}
+
+# Ends the script with a status. A "return" inside a function only leaves the function, so a
+# sourced script must also run "return" at its top level (see _stop below): "_py_return N" alone
+# does not stop the script when it is sourced.
+_py_return() {
+    local code="${1:-0}"
+    if _is_sourced; then
+        return "${code}"
+    else
+        exit "${code}"
+    fi
+}
+
+usage() {
+    echo "Usage: source py_env.sh [init|active] [python_version]"
+    echo "  init [version]   - Recreate .venv, sync dependencies, activate, load .env (default: 3.12)"
+    echo "  active           - Activate .venv and load .env"
+}
+
+_is_windows() {
+    case "$(uname -s 2>/dev/null)" in
+        MINGW*|MSYS*|CYGWIN*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+_venv_activate_script() {
+    if _is_windows; then
+        printf '%s' "${VENV_DIR}/Scripts/activate"
+    else
+        printf '%s' "${VENV_DIR}/bin/activate"
+    fi
+}
+
+_venv_python() {
+    if _is_windows; then
+        printf '%s' "${VENV_DIR}/Scripts/python.exe"
+    else
+        printf '%s' "${VENV_DIR}/bin/python"
+    fi
+}
 
 _trim() {
     local s="$1"
     s="${s#"${s%%[![:space:]]*}"}"
     s="${s%"${s##*[![:space:]]}"}"
-    printf '%s' "$s"
+    printf '%s' "${s}"
 }
 
-_prepend_path_unique() {
-    local target="$1"
-    [ -n "$target" ] || return 0
+# Adds the folders of MSVC_BIN_PATHS (Windows only) in front of PATH, once each. The value is
+# a list separated by ';' with Windows paths ("d:/..."); they are written in the MSYS form
+# ("/d/...") that the shell needs. Spaces in folder names are kept.
+_add_msvc_bin_paths() {
+    local list="$1" entry drive add=""
+    while IFS= read -r entry; do
+        entry="$(_trim "${entry}")"
+        [ -z "${entry}" ] && continue
+        entry="${entry//\\//}"
+        case "${entry}" in
+            [A-Za-z]:/*)
+                drive="$(printf '%s' "${entry:0:1}" | tr '[:upper:]' '[:lower:]')"
+                entry="/${drive}${entry:2}"
+                ;;
+        esac
+        entry="${entry%/}"
+        case ":${PATH}:${add}:" in
+            *":${entry}:"*) continue ;;
+        esac
+        add="${add:+${add}:}${entry}"
+    done <<EOF
+$(printf '%s' "${list}" | tr ';' '\n')
+EOF
+    [ -n "${add}" ] && export PATH="${add}:${PATH}"
+    return 0
+}
 
-    local parts=() part new_path=""
-    if [ -n "${ZSH_VERSION:-}" ]; then
-        parts=("${(@s/:/)PATH}")
-    else
-        IFS=':' read -ra parts <<< "${PATH}"
-    fi
-
-    for part in "${parts[@]}"; do
-        [ -z "$part" ] && continue
-        [ "$part" = "$target" ] && continue
-        if [ -z "$new_path" ]; then
-            new_path="$part"
-        else
-            new_path="${new_path}:${part}"
-        fi
-    done
-
-    if [ -n "$new_path" ]; then
-        export PATH="${target}:${new_path}"
-    else
-        export PATH="${target}"
-    fi
+_is_valid_var_name() {
+    local name="$1"
+    case "${name}" in
+        ""|[0-9]*|*[!A-Za-z0-9_]*|*-*|*.*|*" "*|*"	"*) return 1 ;;
+        *) return 0 ;;
+    esac
 }
 
 _load_dotenv() {
     local env_file="${SCRIPT_DIR}/.env"
-    [ -f "$env_file" ] || return 0
+    [ -f "${env_file}" ] || return 0
 
-    local dq='"' sq="'"
-    local line key val p
-    while IFS= read -r line || [ -n "$line" ]; do
-        line="${line%$'\r'}"
-        line="$(_trim "$line")"
-        [[ -z "$line" || "$line" == \#* ]] && continue
-        [[ "$line" == *"="* ]] || continue
+    local is_win=0
+    _is_windows && is_win=1
+
+    local line key val
+    while IFS= read -r line || [ -n "${line}" ]; do
+        case "${line}" in
+            *"$(printf '\r')") line="${line%$'\r'}" ;;
+        esac
+        line="$(_trim "${line}")"
+        [ -z "${line}" ] && continue
+        case "${line}" in
+            \#*) continue ;;
+            export\ *) line="$(_trim "${line#export }")" ;;
+        esac
+
+        if [ "${is_win}" -eq 0 ]; then
+            case "${line}" in
+                INCLUDE=*|LIB=*|LIBPATH=*|VCINSTALLDIR=*|WindowsSdkDir=*) continue ;;
+            esac
+        fi
+
+        case "${line}" in
+            *=*) ;;
+            *) continue ;;
+        esac
 
         key="$(_trim "${line%%=*}")"
         val="$(_trim "${line#*=}")"
 
+        _is_valid_var_name "${key}" || continue
+
         if [ "${#val}" -ge 2 ]; then
-            if [ "${val:0:1}" = "$dq" ] && [ "${val: -1}" = "$dq" ]; then
-                val="${val:1:${#val}-2}"
-            elif [ "${val:0:1}" = "$sq" ] && [ "${val: -1}" = "$sq" ]; then
-                val="${val:1:${#val}-2}"
-            fi
+            case "${val}" in
+                \"*\"|\'*\')
+                    if [ "${val:0:1}" = "${val#${val%?}}" ]; then
+                        val="${val#?}"
+                        val="${val%?}"
+                    fi
+                    ;;
+            esac
         fi
 
-        [[ "$key" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || continue
-
-        if [ "$key" = "MSVC_BIN_PATHS" ]; then
-            local paths=()
-            if [ -n "${ZSH_VERSION:-}" ]; then
-                paths=("${(@s:;:)val}")
-            else
-                IFS=';' read -ra paths <<< "$val"
-            fi
-
-            local i
-            for (( i=${#paths[@]}-1; i>=0; i-- )); do
-                p="$(_trim "${paths[$i]}")"
-                [ -z "$p" ] && continue
-                if command -v cygpath >/dev/null 2>&1; then
-                    p="$(cygpath -u "$p")"
-                fi
-                _prepend_path_unique "$p"
-            done
-        else
-            export "${key}=${val}"
+        if [ "${key}" = "MSVC_BIN_PATHS" ] && [ "${is_win}" -eq 1 ]; then
+            _add_msvc_bin_paths "${val}"
         fi
-    done < "$env_file"
 
-    echo "--> Environment variables loaded from .env"
+        if [ "${key}" = "PATH" ]; then
+            [ -z "${val}" ] && continue
+            if [ "${is_win}" -eq 0 ]; then
+                case "${val}" in
+                    *\\*|*";"*) continue ;;
+                esac
+            fi
+            case ":${PATH}:" in
+                *":${val}:"*) ;;
+                *) export PATH="${val}:${PATH}" ;;
+            esac
+            continue
+        fi
+
+        export "${key}=${val}"
+    done < "${env_file}"
+
+    echo "--> Loaded ${env_file}"
 }
 
-_load_dotenv
+_sync_deps() {
+    local py_bin
+    py_bin="$(_venv_python)"
+    if [ -f "${SCRIPT_DIR}/pyproject.toml" ]; then
+        echo "--> Syncing dependencies with uv..."
+        UV_PROJECT_ENVIRONMENT="${VENV_DIR}" uv sync --python "${PYTHON_VERSION}" || return 1
+    elif [ -f "${SCRIPT_DIR}/requirements.txt" ]; then
+        echo "--> Installing requirements.txt..."
+        uv pip install --python "${py_bin}" -r "${SCRIPT_DIR}/requirements.txt" || return 1
+    fi
+}
 
-_activate_venv() {
-    local ACTIVATE_SCRIPT="" VENV_BIN_DIR=""
-    if [ -f "${VENV_DIR}/Scripts/activate" ]; then
-        ACTIVATE_SCRIPT="${VENV_DIR}/Scripts/activate"
-        VENV_BIN_DIR="${VENV_DIR}/Scripts"
-    elif [ -f "${VENV_DIR}/bin/activate" ]; then
-        ACTIVATE_SCRIPT="${VENV_DIR}/bin/activate"
-        VENV_BIN_DIR="${VENV_DIR}/bin"
+_init_env() {
+    command -v uv >/dev/null 2>&1 || {
+        echo "Error: 'uv' not found in PATH."
+        return 1
+    }
+
+    # Leave any active environment before the folder is removed. On Windows VIRTUAL_ENV is written
+    # as D:\..., VENV_DIR as /d/..., so the two cannot be compared; our environment is activated
+    # again right after, so leaving another one is harmless.
+    if [ -n "${VIRTUAL_ENV:-}" ] && command -v deactivate >/dev/null 2>&1; then
+        deactivate
     fi
 
-    if [ -n "${ACTIVATE_SCRIPT}" ]; then
-        # shellcheck source=/dev/null
-        source "${ACTIVATE_SCRIPT}"
-        echo "--> Virtual environment (.venv) activated."
+    if [ -d "${VENV_DIR}" ]; then
+        echo "--> Removing existing .venv..."
+        rm -rf "${VENV_DIR}" || return 1
+    fi
 
-        if [ -n "${VENV_BIN_DIR}" ]; then
-            local norm_bin="$VENV_BIN_DIR"
-            if command -v cygpath >/dev/null 2>&1; then
-                norm_bin="$(cygpath -u "$VENV_BIN_DIR")"
-            fi
-            _prepend_path_unique "$norm_bin"
-        fi
-        return 0
-    else
-        echo "--> Error: Activation script not found in ${VENV_DIR}/Scripts/activate or ${VENV_DIR}/bin/activate."
+    echo "--> Creating .venv (Python ${PYTHON_VERSION})..."
+    uv venv --python "${PYTHON_VERSION}" "${VENV_DIR}" || return 1
+    _sync_deps || return 1
+}
+
+_activate_env() {
+    local act_script
+    act_script="$(_venv_activate_script)"
+
+    if [ ! -d "${VENV_DIR}" ] || [ ! -f "${act_script}" ]; then
+        echo "Error: .venv not found. Run 'source py_env.sh init [version]'."
         return 1
     fi
-}
 
-_load_py_var() {
-    if [ -f "${SCRIPT_DIR}/py_var.sh" ]; then
-        # shellcheck source=/dev/null
-        source "${SCRIPT_DIR}/py_var.sh"
-        echo "--> Environment variables loaded from py_var.sh"
+    # shellcheck disable=SC1090
+    source "${act_script}"
+
+    if ! command -v uv >/dev/null 2>&1; then
+        for d in "/opt/homebrew/bin" "${HOME}/.local/bin" "/usr/local/bin" "${USERPROFILE:-}/.local/bin"; do
+            if [ -x "${d}/uv" ] || [ -x "${d}/uv.exe" ]; then
+                export PATH="${PATH}:${d}"
+                break
+            fi
+        done
     fi
 }
 
-if [[ "${ACTION}" == "init" || "${ACTION}" == "init_py" ]]; then
-    if ! command -v uv > /dev/null 2>&1; then
-        echo "Error: 'uv' is not installed in system."
-        echo "Please install uv (e.g. 'brew install uv' or 'curl -LsSf https://astral.sh/uv/install.sh | sh')."
-        return 1 2>/dev/null || exit 1
-    fi
+# Stops the script with status 1 (the "return" must be at the top level, not in a function).
+# Use as: command || { _stop; return $? 2>/dev/null || true; }
+_stop() {
+    _py_return 1
+}
 
-    echo "--> Creating fresh virtual environment in .venv using Python ${PYTHON_VERSION} (uv --clear removes any existing one)..."
-    if ! uv venv --clear --python "${PYTHON_VERSION}" "${VENV_DIR}"; then
-        echo "--> Error: 'uv venv' failed for Python ${PYTHON_VERSION}."
-        return 1 2>/dev/null || exit 1
-    fi
-
-    if ! _activate_venv; then
-        return 1 2>/dev/null || exit 1
-    fi
-
-    echo "--> Syncing project dependencies (including dev group) with uv..."
-    if ! uv sync --group dev --python "${PYTHON_VERSION}"; then
-        echo "--> Error: 'uv sync' failed for Python ${PYTHON_VERSION}."
-        echo "--> Check that 'requires-python' in pyproject.toml allows this version."
-        return 1 2>/dev/null || exit 1
-    fi
-
-    _load_py_var
-
-elif [[ "${ACTION}" == "active" || "${ACTION}" == "activate" ]]; then
-    if [ -d "${VENV_DIR}" ]; then
-        if ! _activate_venv; then
-            return 1 2>/dev/null || exit 1
+case "${ACTION}" in
+    ""|"-h"|"--help"|"help")
+        usage
+        _stop
+        return $? 2>/dev/null || true
+        ;;
+    init|active|activate)
+        if ! _is_sourced; then
+            echo "Warning: run it with 'source py_env.sh ${ACTION}'; executed, it cannot activate the environment in your shell."
         fi
-    else
-        echo "--> No virtual environment found at .venv. Run 'source py_env.sh init [version]' first."
-        return 1 2>/dev/null || exit 1
-    fi
-
-    _load_py_var
-
-else
-    usage
-    return 1 2>/dev/null || exit 1
-fi
+        if [ "${ACTION}" = "init" ]; then
+            _init_env || { _stop; return $? 2>/dev/null || true; }
+        fi
+        _activate_env || { _stop; return $? 2>/dev/null || true; }
+        _load_dotenv
+        ;;
+    *)
+        echo "Unknown action: ${ACTION}"
+        usage
+        _stop
+        return $? 2>/dev/null || true
+        ;;
+esac
